@@ -32,6 +32,7 @@ jobs:
       - name: Run Ghidra headless symbol export
         env:
           MAXMEM: 12G
+          JAVA_TOOL_OPTIONS: "-Xmx12g -XX:+UseG1GC"
         run: |
           mkdir -p build /tmp/ghidra_proj
           /tmp/ghidra_dist/support/analyzeHeadless /tmp/ghidra_proj OutlastProj \

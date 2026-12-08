@@ -1,10 +1,20 @@
-# Pre-script: disable heavy analyzers that cause Java heap OOM on large UE3 binaries
-opts = currentProgram.getOptions("Analyzers")
-for name in [
-    "Decompiler Parameter ID",
-    "Decompiler Switch Analysis",
-    "Address Table Analyzer",
-    "Aggressive Instruction Finder"
-]:
-    if opts.contains(name):
-        opts.setBoolean(name, False)
+# Pre-script: disable OOM-prone and noisy analyzers using GhidraScript's native API
+opts = getCurrentAnalysisOptionsAndValues(currentProgram)
+disable_keywords = [
+    "Address Table",
+    "Demangler",
+    "Decompiler",
+    "Aggressive Instruction",
+    "PDB",
+    "DWARF",
+    "RTTI",
+    "Scalar Operand",
+    "Stack",
+    "Propagate External"
+]
+
+for key in opts.keySet():
+    if any(kw.lower() in key.lower() for kw in disable_keywords):
+        if opts.get(key) == "true":
+            setAnalysisOption(currentProgram, key, "false")
+            print("[fast_analysis] Disabled: " + key)
