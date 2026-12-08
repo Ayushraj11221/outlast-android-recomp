@@ -1,0 +1,205 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <sys/mman.h>
+
+namespace outlast {
+
+constexpr uint64_t OL_IMAGE_BASE = 0x140000000ULL;
+constexpr size_t OL_DEFAULT_IMAGE_SPAN = 0x04000000ULL;  // 64 MiB covers OLGame.exe sections
+
+struct alignas(16) XMMReg {
+    union {
+        uint8_t u8[16];
+        uint16_t u16[8];
+        uint32_t u32[4];
+        uint64_t u64[2];
+        float f32[4];
+        double f64[2];
+    };
+};
+
+// x86_64 architectural state passed to every lifted function (Win64 ABI).
+struct alignas(64) CPUContext {
+    // General-purpose 64-bit registers
+    uint64_t rax = 0;
+    uint64_t rcx = 0;
+    uint64_t rdx = 0;
+    uint64_t rbx = 0;
+    uint64_t rsp = 0;
+    uint64_t rbp = 0;
+    uint64_t rsi = 0;
+    uint64_t rdi = 0;
+    uint64_t r8  = 0;
+    uint64_t r9  = 0;
+    uint64_t r10 = 0;
+    uint64_t r11 = 0;
+    uint64_t r12 = 0;
+    uint64_t r13 = 0;
+    uint64_t r14 = 0;
+    uint64_t r15 = 0;
+
+    uint64_t rip = 0;
+    uint64_t rflags = 0x202ULL;
+
+    // Fast scalar condition flags (materialized into rflags on demand)
+    uint8_t cf = 0;
+    uint8_t zf = 0;
+    uint8_t sf = 0;
+    uint8_t of = 0;
+    uint8_t pf = 0;
+    uint8_t df = 0;
+
+    uint32_t mxcsr = 0x1F80U;
+    uint64_t gs_base = 0;
+    uint64_t fs_base = 0;
+
+    XMMReg xmm[16]{};
+
+    inline void update_flags_sub64(uint64_t a, uint64_t b, uint64_t res) noexcept {
+        cf = (a < b) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> 63) & 1U);
+        of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> 63) & 1U);
+    }
+
+    inline void update_flags_add64(uint64_t a, uint64_t b, uint64_t res) noexcept {
+        cf = (res < a) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> 63) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> 63) & 1U);
+    }
+
+    inline void update_flags_logic64(uint64_t res) noexcept {
+        cf = 0;
+        of = 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> 63) & 1U);
+    }
+};
+
+// Flat virtual memory base mapping OLGame.exe sections starting at OL_IMAGE_BASE (0x140000000).
+inline uint8_t* g_mem_base = nullptr;
+inline size_t g_mem_span = 0;
+
+inline bool init_virtual_memory(size_t span = OL_DEFAULT_IMAGE_SPAN) noexcept {
+    if (g_mem_base != nullptr) {
+        return true;
+    }
+    void* mem = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
+        return false;
+    }
+    g_mem_base = static_cast<uint8_t*>(mem);
+    g_mem_span = span;
+    return true;
+}
+
+inline void shutdown_virtual_memory() noexcept {
+    if (g_mem_base != nullptr) {
+        ::munmap(g_mem_base, g_mem_span);
+        g_mem_base = nullptr;
+        g_mem_span = 0;
+    }
+}
+
+// Translates a guest virtual address into a host pointer.
+// Addresses within [OL_IMAGE_BASE, OL_IMAGE_BASE + g_mem_span) map into g_mem_base;
+// native heap/stack/shim pointers pass through directly.
+inline uint8_t* mem_translate(uint64_t va) noexcept {
+    if (__builtin_expect(va >= OL_IMAGE_BASE && va < OL_IMAGE_BASE + g_mem_span, 1)) {
+        return g_mem_base + (va - OL_IMAGE_BASE);
+    }
+    return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+}
+
+template <typename T>
+inline T mem_read(uint64_t va) noexcept {
+    T val{};
+    std::memcpy(&val, mem_translate(va), sizeof(T));
+    return val;
+}
+
+template <typename T>
+inline void mem_write(uint64_t va, const T& val) noexcept {
+    std::memcpy(mem_translate(va), &val, sizeof(T));
+}
+
+// Runtime indirect call dispatch table for UE3 vtable jumps & function pointers.
+using LiftedFunc = void (*)(CPUContext*);
+
+class FuncDispatchTable {
+public:
+    static constexpr size_t kTableCapacity = 262144;  // 2^18 slots (>2x 127,889 functions)
+    static constexpr size_t kIndexMask = kTableCapacity - 1;
+
+    struct Slot {
+        uint64_t va;
+        LiftedFunc fn;
+    };
+
+    inline void register_func(uint64_t va, LiftedFunc fn) noexcept {
+        if (va == 0 || fn == nullptr) {
+            return;
+        }
+        size_t idx = hash_va(va) & kIndexMask;
+        for (size_t probe = 0; probe < kTableCapacity; ++probe) {
+            Slot& s = slots_[(idx + probe) & kIndexMask];
+            if (s.va == 0 || s.va == va) {
+                s.va = va;
+                s.fn = fn;
+                return;
+            }
+        }
+    }
+
+    inline LiftedFunc lookup(uint64_t va) const noexcept {
+        if (va == 0) {
+            return nullptr;
+        }
+        size_t idx = hash_va(va) & kIndexMask;
+        for (size_t probe = 0; probe < kTableCapacity; ++probe) {
+            const Slot& s = slots_[(idx + probe) & kIndexMask];
+            if (s.va == va) {
+                return s.fn;
+            }
+            if (s.va == 0) {
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    inline bool dispatch(uint64_t target_va, CPUContext* ctx) const noexcept {
+        if (LiftedFunc fn = lookup(target_va)) {
+            fn(ctx);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static inline size_t hash_va(uint64_t x) noexcept {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        return static_cast<size_t>(x);
+    }
+
+    Slot slots_[kTableCapacity]{};
+};
+
+inline FuncDispatchTable g_func_table;
+
+inline void register_lifted_func(uint64_t va, LiftedFunc fn) noexcept {
+    g_func_table.register_func(va, fn);
+}
+
+inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept {
+    return g_func_table.dispatch(target_va, ctx);
+}
+
+}  // namespace outlast

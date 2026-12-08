@@ -23,7 +23,8 @@
 ## Completed Milestones (Compressed)
 - **Phase 0:** Initialized repo, `.gitignore`, `target_info.txt`, and populated `binaries/` with `OLGame.exe` + 19 Win64 DLLs.
 - **Phase 1:** Exported `127,889` functions & `36` DLL import tables (`ImageBase` `0x140000000`) via native Java Ghidra scripts to `build/olgame_symbols.json` (archived in `legacy/2026-12-08_phase1_symbols.md`).
+- **Phase 2 (Scaffold):** Created `runtime/cpu_context.h` (`CPUContext`, `g_mem_base`, `g_func_table`), `lifter/pe_lifter.py` (Capstone+pefile sharded C++20 lifter), `shims/steam_api64_shim.cpp` (24 imports), and `shims/kernel32_shim.cpp` (`mmap` streaming + `clock_gettime` + Cortex-A720 affinity; notes in `legacy/2026-12-08_phase2_scaffold.md`).
 
 ## Active Step & Next Action
-- **Active Step:** Phase 2 — Scaffold `x86_64` -> C++ static lifter (`lifter/`), `CPUContext` + `g_mem_base` memory mapper, indirect `vtable` dispatch table (`g_func_table`), and priority Win64 shims (`shims/`).
-- **Next Action:** Build and syntax-check Phase 2 lifter + core runtime headers, then wire `.github/workflows/phase2-lift-compile.yml` to compile lifted C++ with Android NDK (`arm64-v8a`).
+- **Active Step:** Phase 2 (CI & NDK Build) — Wire `.github/workflows/phase2-lift-compile.yml` to run `lifter/pe_lifter.py` and compile sharded C++20 + shims with Android NDK (`arm64-v8a`).
+- **Next Action:** Create `.github/workflows/phase2-lift-compile.yml`, expand `pe_lifter.py` SSE/x86_64 instruction coverage as needed, and integrate `android-shell/app/src/main/cpp/CMakeLists.txt`.
