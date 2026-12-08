@@ -1,0 +1,21 @@
+total 45M
+-rw-------. 1 u0_a417 u0_a417 920K Dec  8 17:25 APEX_ClothingSHIPPING_x64.dll
+-rw-------. 1 u0_a417 u0_a417 851K Dec  8 17:25 APEX_DestructibleSHIPPING_x64.dll
+-rw-------. 1 u0_a417 u0_a417 1.3M Dec  8 17:25 ApexFrameworkSHIPPING_x64.dll
+-rw-------. 1 u0_a417 u0_a417 118K Dec  8 17:25 NxCharacter64.dll
+-rw-------. 1 u0_a417 u0_a417  33M Dec  8 17:25 OLGame.exe
+-rw-------. 1 u0_a417 u0_a417 398K Dec  8 17:25 PhysXCooking64.dll
+-rw-------. 1 u0_a417 u0_a417 4.2M Dec  8 17:25 PhysXCore64.dll
+-rw-------. 1 u0_a417 u0_a417  72K Dec  8 17:25 PhysXDevice64.dll
+-rw-------. 1 u0_a417 u0_a417 171K Dec  8 17:25 PhysXExtensions64.dll
+-rw-------. 1 u0_a417 u0_a417  57K Dec  8 17:25 PhysXLoader64.dll
+-rw-------. 1 u0_a417 u0_a417  25K Dec  8 17:25 X3DAudio1_7.dll
+-rw-------. 1 u0_a417 u0_a417 303K Dec  8 17:25 binkw64.dll
+-rw-------. 1 u0_a417 u0_a417  90K Dec  8 17:25 libresample_x64.dll
+-rw-------. 1 u0_a417 u0_a417 1.7M Dec  8 17:25 libvorbis_64.dll
+-rw-------. 1 u0_a417 u0_a417  40K Dec  8 17:25 libvorbisfile_64.dll
+-rw-------. 1 u0_a417 u0_a417 987K Dec  8 17:25 steam_api64.dll
+-rw-------. 1 u0_a417 u0_a417 268K Dec  8 17:25 substance_linker.dll
+-rw-------. 1 u0_a417 u0_a417 364K Dec  8 17:25 substance_sse2_blend.dll
+-rw-------. 1 u0_a417 u0_a417 104K Dec  8 17:25 tbbmalloc.dll
+-rw-------. 1 u0_a417 u0_a417 105K Dec  8 17:25 xinput1_3.dll

@@ -1,0 +1,6 @@
+build/
+*.upk
+*.bik
+*.afc
+*.apk
+.gradle/
