@@ -38,13 +38,13 @@ jobs:
           /tmp/ghidra_dist/support/analyzeHeadless /tmp/ghidra_proj OutlastProj \
             -import binaries/OLGame.exe \
             -scriptPath lifter \
-            -preScript fast_analysis.py \
-            -postScript export_symbols.py build/olgame_symbols.json \
+            -preScript FastAnalysis.java \
+            -postScript ExportSymbols.java build/olgame_symbols.json \
             -deleteProject
 
       - name: Print top imported DLL summary
         run: |
-          python3 -c "import json; d=json.load(open('build/olgame_symbols.json')); print('Functions:', len(d.get('functions', []))); print('Jump tables:', len(d.get('jump_tables', d.get('switch_tables', [])))); imps=d.get('imports', {}); print('Imported DLLs:', {k: len(v) for k,v in imps.items()} if isinstance(imps, dict) else len(imps))"
+          python3 -c "import json; d=json.load(open('build/olgame_symbols.json')); print('Functions:', len(d.get('functions', []))); print('Jump tables:', len(d.get('jump_tables', []))); imps=d.get('imports', {}); print('Imported DLLs:', {k: len(v) for k,v in imps.items()})"
 
       - name: Upload symbol export artifact
         uses: actions/upload-artifact@v4
