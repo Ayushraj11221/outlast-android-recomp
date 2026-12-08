@@ -1,10 +1,13 @@
 #include "../runtime/cpu_context.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
 #include <sched.h>
@@ -26,6 +29,134 @@ constexpr uint32_t kFileCurrent = 1;
 constexpr uint32_t kFileEnd = 2;
 constexpr uint64_t kQpcFrequencyHz = 1000000000ULL;  // 1 GHz (nanosecond clock_gettime)
 constexpr const char* kAndroidAssetRoot = "/sdcard/Download/Outlast/";
+
+// Snapdragon 7s Gen 3 default tier masks (overridden if dynamic topology detects fewer/different cores)
+constexpr uint64_t kMaskOsAudioIo = 0x03ULL;       // Efficiency cores 0-1
+constexpr uint64_t kMaskUe3Workers = 0x0CULL;      // Efficiency/mid cores 2-3
+constexpr uint64_t kMaskGameRenderBig = 0xF0ULL;   // Cortex-A720 big cores 4-7
+
+struct CpuTopology {
+    int num_cpus = 8;
+    uint64_t os_audio_mask = kMaskOsAudioIo;
+    uint64_t worker_mask = kMaskUe3Workers;
+    uint64_t big_core_mask = kMaskGameRenderBig;
+    bool initialized = false;
+};
+
+CpuTopology g_topology;
+std::once_flag g_topo_once;
+
+void detect_cpu_topology() noexcept {
+    long ncpu = ::sysconf(_SC_NPROCESSORS_CONF);
+    if (ncpu <= 0) {
+        ncpu = 8;
+    }
+    g_topology.num_cpus = static_cast<int>(std::min<long>(ncpu, 16));
+
+    std::array<uint64_t, 16> max_freq{};
+    uint64_t min_f = UINT64_MAX;
+    uint64_t max_f = 0;
+
+    for (int cpu = 0; cpu < g_topology.num_cpus; ++cpu) {
+        char path[96];
+        std::snprintf(path, sizeof(path),
+                      "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        FILE* f = std::fopen(path, "r");
+        if (f != nullptr) {
+            unsigned long long freq = 0;
+            if (std::fscanf(f, "%llu", &freq) == 1 && freq > 0) {
+                max_freq[cpu] = static_cast<uint64_t>(freq);
+                min_f = std::min(min_f, max_freq[cpu]);
+                max_f = std::max(max_f, max_freq[cpu]);
+            }
+            std::fclose(f);
+        }
+    }
+
+    if (max_f > min_f && min_f != UINT64_MAX) {
+        uint64_t big_mask = 0;
+        uint64_t little_mask = 0;
+        const uint64_t threshold = min_f + (max_f - min_f) / 2;
+        for (int cpu = 0; cpu < g_topology.num_cpus; ++cpu) {
+            if (max_freq[cpu] >= threshold) {
+                big_mask |= (1ULL << cpu);
+            } else {
+                little_mask |= (1ULL << cpu);
+            }
+        }
+        if (big_mask != 0) {
+            g_topology.big_core_mask = big_mask;
+        }
+        if (little_mask != 0) {
+            // Split little/mid cores between OS/audio/background I/O and UE3 workers
+            uint64_t os_mask = little_mask & kMaskOsAudioIo;
+            uint64_t wk_mask = little_mask & ~os_mask;
+            g_topology.os_audio_mask = os_mask ? os_mask : little_mask;
+            g_topology.worker_mask = wk_mask ? wk_mask : little_mask;
+        }
+    } else if (g_topology.num_cpus == 6) {
+        // 6-core fallback topology: 0-1 OS/audio, 2-3 workers, 4-5 big cores
+        g_topology.os_audio_mask = 0x03ULL;
+        g_topology.worker_mask = 0x0CULL;
+        g_topology.big_core_mask = 0x30ULL;
+    }
+
+    g_topology.initialized = true;
+}
+
+const CpuTopology& get_topology() noexcept {
+    std::call_once(g_topo_once, detect_cpu_topology);
+    return g_topology;
+}
+
+// Android ADPF (APerformanceHintManager) dynamic hooks via libandroid.so (API 31+)
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+
+using PfnGetManager = APerformanceHintManager* (*)();
+using PfnCreateSession = APerformanceHintSession* (*)(
+    APerformanceHintManager*, const int32_t*, size_t, int64_t);
+using PfnReportActual = int (*)(APerformanceHintSession*, int64_t);
+using PfnUpdateTarget = int (*)(APerformanceHintSession*, int64_t);
+using PfnCloseSession = void (*)(APerformanceHintSession*);
+
+struct AdpfState {
+    void* libandroid = nullptr;
+    PfnGetManager get_manager = nullptr;
+    PfnCreateSession create_session = nullptr;
+    PfnReportActual report_actual = nullptr;
+    PfnUpdateTarget update_target = nullptr;
+    PfnCloseSession close_session = nullptr;
+    APerformanceHintManager* manager = nullptr;
+    APerformanceHintSession* session = nullptr;
+    std::mutex mutex;
+};
+
+AdpfState g_adpf;
+
+void ensure_adpf_loaded() noexcept {
+    if (g_adpf.libandroid != nullptr) {
+        return;
+    }
+    g_adpf.libandroid = ::dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (g_adpf.libandroid == nullptr) {
+        return;
+    }
+    g_adpf.get_manager = reinterpret_cast<PfnGetManager>(
+        ::dlsym(g_adpf.libandroid, "APerformanceHint_getManager"));
+    g_adpf.create_session = reinterpret_cast<PfnCreateSession>(
+        ::dlsym(g_adpf.libandroid, "APerformanceHint_createSession"));
+    g_adpf.report_actual = reinterpret_cast<PfnReportActual>(
+        ::dlsym(g_adpf.libandroid, "APerformanceHint_reportActualWorkDuration"));
+    g_adpf.update_target = reinterpret_cast<PfnUpdateTarget>(
+        ::dlsym(g_adpf.libandroid, "APerformanceHint_updateTargetWorkDuration"));
+    g_adpf.close_session = reinterpret_cast<PfnCloseSession>(
+        ::dlsym(g_adpf.libandroid, "APerformanceHint_closeSession"));
+
+    if (g_adpf.get_manager != nullptr) {
+        g_adpf.manager = g_adpf.get_manager();
+    }
+}
 
 struct MappedFileHandle {
     int fd = -1;
@@ -53,7 +184,6 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
         raw.push_back(ch == '\\' ? '/' : static_cast<char>(ch & 0x7F));
     }
 
-    // Strip leading Windows drive letter (e.g., "C:/") or relative "../" prefixes.
     if (raw.size() >= 2 && raw[1] == ':') {
         raw = raw.substr(2);
     }
@@ -68,6 +198,69 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
 }
 
 }  // namespace
+
+enum class ThreadRole : uint8_t {
+    OsAudioBackground = 0,
+    Ue3LightWorker = 1,
+    GameRenderBigCore = 2,
+};
+
+bool adpf_init_session(int64_t target_duration_ns, const int32_t* thread_ids, size_t count) noexcept {
+    std::lock_guard<std::mutex> lock(g_adpf.mutex);
+    ensure_adpf_loaded();
+    if (g_adpf.manager == nullptr || g_adpf.create_session == nullptr ||
+        thread_ids == nullptr || count == 0) {
+        return false;
+    }
+    if (g_adpf.session != nullptr && g_adpf.close_session != nullptr) {
+        g_adpf.close_session(g_adpf.session);
+        g_adpf.session = nullptr;
+    }
+    g_adpf.session = g_adpf.create_session(g_adpf.manager, thread_ids, count, target_duration_ns);
+    return g_adpf.session != nullptr;
+}
+
+void adpf_report_actual_work_duration(int64_t actual_ns) noexcept {
+    std::lock_guard<std::mutex> lock(g_adpf.mutex);
+    if (g_adpf.session != nullptr && g_adpf.report_actual != nullptr) {
+        g_adpf.report_actual(g_adpf.session, actual_ns);
+    }
+}
+
+void adpf_update_target_work_duration(int64_t target_ns) noexcept {
+    std::lock_guard<std::mutex> lock(g_adpf.mutex);
+    if (g_adpf.session != nullptr && g_adpf.update_target != nullptr) {
+        g_adpf.update_target(g_adpf.session, target_ns);
+    }
+}
+
+void adpf_shutdown_session() noexcept {
+    std::lock_guard<std::mutex> lock(g_adpf.mutex);
+    if (g_adpf.session != nullptr && g_adpf.close_session != nullptr) {
+        g_adpf.close_session(g_adpf.session);
+        g_adpf.session = nullptr;
+    }
+}
+
+uint64_t apply_thread_role_affinity(ThreadRole role) noexcept {
+    const CpuTopology& topo = get_topology();
+    uint64_t mask = topo.big_core_mask;
+    if (role == ThreadRole::OsAudioBackground) {
+        mask = topo.os_audio_mask;
+    } else if (role == ThreadRole::Ue3LightWorker) {
+        mask = topo.worker_mask;
+    }
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    for (int cpu = 0; cpu < topo.num_cpus; ++cpu) {
+        if ((mask & (1ULL << cpu)) != 0) {
+            CPU_SET(cpu, &cpuset);
+        }
+    }
+    ::sched_setaffinity(0, sizeof(cpuset), &cpuset);
+    return mask;
+}
 
 // Mobile Performance Rule 4: Zero-Copy Streaming via read-only mmap() + MADV_SEQUENTIAL.
 void CreateFileW(CPUContext* ctx) noexcept {
@@ -266,14 +459,23 @@ void Sleep(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
-// Mobile Performance Rule 5: Pin critical UE3 threads to Cortex-A720 big cores (CPUs 4..7).
+// Mobile Performance Rule 5: Dynamic 3-tier CPU affinity (0x03 OS/audio, 0x0C workers, 0xF0 big cores).
 void SetThreadAffinityMask(CPUContext* ctx) noexcept {
     const uint64_t requested_mask = ctx->rdx;
+    const CpuTopology& topo = get_topology();
+
+    uint64_t effective_mask = requested_mask;
+    if (requested_mask == 0 || requested_mask == kMaskGameRenderBig) {
+        effective_mask = topo.big_core_mask;
+    } else if (requested_mask == kMaskOsAudioIo) {
+        effective_mask = topo.os_audio_mask;
+    } else if (requested_mask == kMaskUe3Workers) {
+        effective_mask = topo.worker_mask;
+    }
+
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
-
-    const uint64_t effective_mask = (requested_mask != 0) ? requested_mask : 0xF0ULL;
-    for (int cpu = 0; cpu < 8; ++cpu) {
+    for (int cpu = 0; cpu < topo.num_cpus; ++cpu) {
         if ((effective_mask & (1ULL << cpu)) != 0) {
             CPU_SET(cpu, &cpuset);
         }

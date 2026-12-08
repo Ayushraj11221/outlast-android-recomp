@@ -10,7 +10,7 @@ on:
       - '.github/workflows/phase2-lift-compile.yml'
 
 permissions:
-  contents: read
+  contents: write
   actions: read
 
 jobs:
@@ -28,8 +28,19 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install pefile and capstone
-        run: python3 -m pip install --upgrade pip pefile capstone
+      - name: Install ccache, pefile, and capstone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+          python3 -m pip install --upgrade pip pefile capstone
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-ndk-ccache-${{ hashFiles('runtime/**', 'shims/**', 'lifter/pe_lifter.py') }}
+          restore-keys: |
+            ${{ runner.os }}-ndk-ccache-
 
       - name: Ensure build/olgame_symbols.json exists
         env:
@@ -56,7 +67,10 @@ jobs:
             --shard-size 500
           ls -1 lifter/out/shard_*.cpp | wc -l
 
-      - name: Compile runtime, shims, and sample shards with Android NDK
+      - name: Parallel NDK compile with ccache (-O2 dev build)
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 1G
         run: |
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
@@ -67,27 +81,35 @@ jobs:
             echo "::error::Android NDK clang++ not found in $NDK_DIR"
             exit 1
           fi
-          echo "Using NDK clang++: $CXX"
-          "$CXX" --version
+          echo "Using NDK clang++: $CXX (cores: $(nproc))"
 
-          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O3 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra"
+          # Dev builds use -O2 for fast iteration (-O3 -flto reserved for final release).
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O2 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra"
+          export CXX CXXFLAGS
           mkdir -p build/obj
 
           "$CXX" $CXXFLAGS -fsyntax-only -x c++-header runtime/cpu_context.h
-          "$CXX" $CXXFLAGS -c shims/steam_api64_shim.cpp -o build/obj/steam_api64_shim.o
-          "$CXX" $CXXFLAGS -c shims/kernel32_shim.cpp -o build/obj/kernel32_shim.o
-          "$CXX" $CXXFLAGS -c lifter/out/func_table_init.cpp -o build/obj/func_table_init.o
 
-          SAMPLE_SHARDS=$(ls -1 lifter/out/shard_*.cpp | head -n 10)
-          for shard in $SAMPLE_SHARDS; do
-            base=$(basename "$shard" .cpp)
-            "$CXX" $CXXFLAGS -c "$shard" -o "build/obj/${base}.o"
-          done
+          {
+            echo "shims/steam_api64_shim.cpp"
+            echo "shims/kernel32_shim.cpp"
+            echo "shims/xinput1_3_shim.cpp"
+            echo "lifter/out/func_table_init.cpp"
+            ls -1 lifter/out/shard_*.cpp | head -n 10
+          } | xargs -P "$(nproc)" -I {} bash -c '
+            src="$1"
+            base=$(basename "$src" .cpp)
+            ccache "$CXX" $CXXFLAGS -c "$src" -o "build/obj/${base}.o"
+          ' _ {}
 
           "$CXX" --target=aarch64-linux-android28 -shared -o build/liboutlast_sample.so \
             build/obj/steam_api64_shim.o \
             build/obj/kernel32_shim.o \
-            build/obj/shard_*.o
+            build/obj/xinput1_3_shim.o \
+            build/obj/shard_*.o \
+            -ldl -llog
+
+          ccache -s
 
           {
             echo "=== Phase 2 Lift & NDK Compile Summary ==="
@@ -103,3 +125,18 @@ jobs:
           name: phase2-build-summary
           path: build/phase2_summary.txt
           if-no-files-found: error
+
+      - name: Auto-commit build summary and PROJECT_PLANS.md
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f build/phase2_summary.txt
+          git add PROJECT_PLANS.md
+          if ! git diff --cached --quiet; then
+            git commit -m "ci: update Phase 2 build summary [skip ci]"
+            git push
+          else
+            echo "No changes to commit."
+          fi
