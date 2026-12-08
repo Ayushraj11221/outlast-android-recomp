@@ -1,0 +1,105 @@
+name: Phase 2 - Lift & NDK Compile
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lifter/**'
+      - 'runtime/**'
+      - 'shims/**'
+      - '.github/workflows/phase2-lift-compile.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lift-and-compile:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pefile and capstone
+        run: python3 -m pip install --upgrade pip pefile capstone
+
+      - name: Ensure build/olgame_symbols.json exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f build/olgame_symbols.json ]; then
+            echo "build/olgame_symbols.json missing; downloading olgame-symbols from latest Phase 1 run..."
+            mkdir -p build
+            RUN_ID=$(gh run list --workflow=phase1-analyze.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId')
+            if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+              echo "::error::No successful phase1-analyze.yml run found"
+              exit 1
+            fi
+            gh run download "$RUN_ID" --name olgame-symbols --dir build
+          fi
+          ls -lh build/olgame_symbols.json
+
+      - name: Run pe_lifter.py to generate sharded C++20
+        run: |
+          python3 lifter/pe_lifter.py \
+            --pe binaries/OLGame.exe \
+            --symbols build/olgame_symbols.json \
+            --out-dir lifter/out \
+            --shard-size 500
+          ls -1 lifter/out/shard_*.cpp | wc -l
+
+      - name: Compile runtime, shims, and sample shards with Android NDK
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          if [ ! -x "$CXX" ]; then
+            echo "::error::Android NDK clang++ not found in $NDK_DIR"
+            exit 1
+          fi
+          echo "Using NDK clang++: $CXX"
+          "$CXX" --version
+
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O3 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra"
+          mkdir -p build/obj
+
+          "$CXX" $CXXFLAGS -fsyntax-only -x c++-header runtime/cpu_context.h
+          "$CXX" $CXXFLAGS -c shims/steam_api64_shim.cpp -o build/obj/steam_api64_shim.o
+          "$CXX" $CXXFLAGS -c shims/kernel32_shim.cpp -o build/obj/kernel32_shim.o
+          "$CXX" $CXXFLAGS -c lifter/out/func_table_init.cpp -o build/obj/func_table_init.o
+
+          SAMPLE_SHARDS=$(ls -1 lifter/out/shard_*.cpp | head -n 10)
+          for shard in $SAMPLE_SHARDS; do
+            base=$(basename "$shard" .cpp)
+            "$CXX" $CXXFLAGS -c "$shard" -o "build/obj/${base}.o"
+          done
+
+          "$CXX" --target=aarch64-linux-android28 -shared -o build/liboutlast_sample.so \
+            build/obj/steam_api64_shim.o \
+            build/obj/kernel32_shim.o \
+            build/obj/shard_*.o
+
+          {
+            echo "=== Phase 2 Lift & NDK Compile Summary ==="
+            echo "NDK: $NDK_DIR"
+            echo "Total shards generated: $(ls -1 lifter/out/shard_*.cpp | wc -l)"
+            echo "Sample shards compiled: $(ls -1 build/obj/shard_*.o | wc -l)"
+            echo "Sample shared library:  $(ls -lh build/liboutlast_sample.so)"
+          } | tee build/phase2_summary.txt
+
+      - name: Upload Phase 2 build summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase2-build-summary
+          path: build/phase2_summary.txt
+          if-no-files-found: error
