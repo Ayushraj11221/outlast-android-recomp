@@ -30,11 +30,14 @@ jobs:
           chmod +x /tmp/ghidra_dist/support/analyzeHeadless
 
       - name: Run Ghidra headless symbol export
+        env:
+          MAXMEM: 12G
         run: |
           mkdir -p build /tmp/ghidra_proj
           /tmp/ghidra_dist/support/analyzeHeadless /tmp/ghidra_proj OutlastProj \
             -import binaries/OLGame.exe \
             -scriptPath lifter \
+            -preScript fast_analysis.py \
             -postScript export_symbols.py build/olgame_symbols.json \
             -deleteProject
 
