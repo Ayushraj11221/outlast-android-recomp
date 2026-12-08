@@ -4,3 +4,4 @@ build/
 *.afc
 *.apk
 .gradle/
+__pycache__/
