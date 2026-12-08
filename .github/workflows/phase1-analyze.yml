@@ -5,72 +5,45 @@ on:
   push:
     paths:
       - 'lifter/**'
-      - '.github/workflows/**'
+      - '.github/workflows/phase1-analyze.yml'
 
 jobs:
   analyze:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          lfs: true
 
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '21'
 
       - name: Download headless Ghidra
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          GHIDRA_URL=$(curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
-            | jq -r '.assets[] | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' \
-            | head -n 1)
-          echo "Downloading $GHIDRA_URL"
-          curl -fsSL -o /tmp/ghidra.zip "$GHIDRA_URL"
-          unzip -q /tmp/ghidra.zip -d /tmp/ghidra_dist
-          GHIDRA_HOME=$(find /tmp/ghidra_dist -maxdepth 1 -type d -name 'ghidra_*' | head -n 1)
-          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+          gh release download --repo NationalSecurityAgency/ghidra --pattern 'ghidra_*_PUBLIC_*.zip' -O /tmp/ghidra.zip
+          unzip -q /tmp/ghidra.zip -d /tmp/ghidra_raw
+          mv /tmp/ghidra_raw/ghidra_*_PUBLIC /tmp/ghidra_dist
+          chmod +x /tmp/ghidra_dist/support/analyzeHeadless
 
       - name: Run Ghidra headless symbol export
         run: |
-          if [ ! -f binaries/OLGame.exe ]; then
-            echo "::error::binaries/OLGame.exe not found"
-            exit 1
-          fi
-          mkdir -p /tmp/ghidra_proj build
-          "$GHIDRA_HOME/support/analyzeHeadless" /tmp/ghidra_proj OLGame \
+          mkdir -p build /tmp/ghidra_proj
+          /tmp/ghidra_dist/support/analyzeHeadless /tmp/ghidra_proj OutlastProj \
             -import binaries/OLGame.exe \
             -scriptPath lifter \
-            -postScript export_symbols.py build/olgame_symbols.json
+            -postScript export_symbols.py build/olgame_symbols.json \
+            -deleteProject
 
       - name: Print top imported DLL summary
         run: |
-          python3 - <<'EOF'
-          import json
-
-          with open("build/olgame_symbols.json", "r") as f:
-              data = json.load(f)
-
-          summary = data.get("summary", {})
-          print("=== OLGame.exe Symbol Export Summary ===")
-          print(f"Functions:        {summary.get('function_count', 0)}")
-          print(f"Jump tables:      {summary.get('jump_table_count', 0)}")
-          print(f"External DLLs:    {summary.get('external_dll_count', 0)}")
-          print(f"External imports: {summary.get('external_import_count', 0)}")
-          print("\nTop Imported DLLs:")
-
-          imports = data.get("imports", {})
-          ranked = sorted(imports.items(), key=lambda kv: len(kv[1]), reverse=True)
-          for dll, syms in ranked[:25]:
-              print(f"  {dll:35s} {len(syms):5d}")
-          EOF
+          python3 -c "import json; d=json.load(open('build/olgame_symbols.json')); print('Functions:', len(d.get('functions', []))); print('Jump tables:', len(d.get('jump_tables', d.get('switch_tables', [])))); imps=d.get('imports', {}); print('Imported DLLs:', {k: len(v) for k,v in imps.items()} if isinstance(imps, dict) else len(imps))"
 
       - name: Upload symbol export artifact
         uses: actions/upload-artifact@v4
         with:
           name: olgame-symbols
           path: build/olgame_symbols.json
-          if-no-files-found: error
