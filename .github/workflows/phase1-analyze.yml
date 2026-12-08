@@ -1,0 +1,76 @@
+name: Phase 1 - Analyze OLGame.exe
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lifter/**'
+      - '.github/workflows/**'
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download headless Ghidra
+        run: |
+          GHIDRA_URL=$(curl -fsSL https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' \
+            | head -n 1)
+          echo "Downloading $GHIDRA_URL"
+          curl -fsSL -o /tmp/ghidra.zip "$GHIDRA_URL"
+          unzip -q /tmp/ghidra.zip -d /tmp/ghidra_dist
+          GHIDRA_HOME=$(find /tmp/ghidra_dist -maxdepth 1 -type d -name 'ghidra_*' | head -n 1)
+          echo "GHIDRA_HOME=$GHIDRA_HOME" >> "$GITHUB_ENV"
+
+      - name: Run Ghidra headless symbol export
+        run: |
+          if [ ! -f binaries/OLGame.exe ]; then
+            echo "::error::binaries/OLGame.exe not found"
+            exit 1
+          fi
+          mkdir -p /tmp/ghidra_proj build
+          "$GHIDRA_HOME/support/analyzeHeadless" /tmp/ghidra_proj OLGame \
+            -import binaries/OLGame.exe \
+            -scriptPath lifter \
+            -postScript export_symbols.py build/olgame_symbols.json
+
+      - name: Print top imported DLL summary
+        run: |
+          python3 - <<'EOF'
+          import json
+
+          with open("build/olgame_symbols.json", "r") as f:
+              data = json.load(f)
+
+          summary = data.get("summary", {})
+          print("=== OLGame.exe Symbol Export Summary ===")
+          print(f"Functions:        {summary.get('function_count', 0)}")
+          print(f"Jump tables:      {summary.get('jump_table_count', 0)}")
+          print(f"External DLLs:    {summary.get('external_dll_count', 0)}")
+          print(f"External imports: {summary.get('external_import_count', 0)}")
+          print("\nTop Imported DLLs:")
+
+          imports = data.get("imports", {})
+          ranked = sorted(imports.items(), key=lambda kv: len(kv[1]), reverse=True)
+          for dll, syms in ranked[:25]:
+              print(f"  {dll:35s} {len(syms):5d}")
+          EOF
+
+      - name: Upload symbol export artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: olgame-symbols
+          path: build/olgame_symbols.json
+          if-no-files-found: error
