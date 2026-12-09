@@ -466,24 +466,24 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "abort", &crt_abort);
     register_shim("MSVCR100.DLL", "exit", &crt_exit);
     register_shim("MSVCR100.DLL", "_exit", &crt_exit);
-    register_shim("MSVCR100.DLL", &crt_initterm);
-    register_shim("MSVCR100.DLL", &crt_initterm_e);
-    register_shim("MSVCR100.DLL", &crt_getmainargs);
-    register_shim("MSVCR100.DLL", &crt_ismbblead);
-    register_shim("MSVCR100.DLL", &crt_strncpy);
-    register_shim("MSVCR100.DLL", &crt_strcpy_s);
-    register_shim("MSVCR100.DLL", &crt_strcat_s);
-    register_shim("MSVCR100.DLL", &crt_strncpy_s);
-    register_shim("MSVCR100.DLL", &crt_stricmp);
-    register_shim("MSVCR100.DLL", &crt_wcsncmp);
-    register_shim("MSVCR100.DLL", &crt_wcschr);
-    register_shim("MSVCR100.DLL", &crt_wcsrchr);
-    register_shim("MSVCR100.DLL", &crt_wcsstr);
-    register_shim("MSVCR100.DLL", &crt_wcsnlen);
-    register_shim("MSVCR100.DLL", &crt_wcscpy_s);
-    register_shim("MSVCR100.DLL", &crt_wcscat_s);
-    register_shim("MSVCR100.DLL", &crt_snprintf);
-    register_shim("MSVCR100.DLL", &crt_sprintf_s);
+    register_shim("MSVCR100.DLL", "_initterm", &crt_initterm);
+    register_shim("MSVCR100.DLL", "_initterm_e", &crt_initterm_e);
+    register_shim("MSVCR100.DLL", "__getmainargs", &crt_getmainargs);
+    register_shim("MSVCR100.DLL", "_ismbblead", &crt_ismbblead);
+    register_shim("MSVCR100.DLL", "strncpy", &crt_strncpy);
+    register_shim("MSVCR100.DLL", "strcpy_s", &crt_strcpy_s);
+    register_shim("MSVCR100.DLL", "strcat_s", &crt_strcat_s);
+    register_shim("MSVCR100.DLL", "strncpy_s", &crt_strncpy_s);
+    register_shim("MSVCR100.DLL", "_stricmp", &crt_stricmp);
+    register_shim("MSVCR100.DLL", "wcsncmp", &crt_wcsncmp);
+    register_shim("MSVCR100.DLL", "wcschr", &crt_wcschr);
+    register_shim("MSVCR100.DLL", "wcsrchr", &crt_wcsrchr);
+    register_shim("MSVCR100.DLL", "wcsstr", &crt_wcsstr);
+    register_shim("MSVCR100.DLL", "wcsnlen", &crt_wcsnlen);
+    register_shim("MSVCR100.DLL", "wcscpy_s", &crt_wcscpy_s);
+    register_shim("MSVCR100.DLL", "wcscat_s", &crt_wcscat_s);
+    register_shim("MSVCR100.DLL", "_snprintf", &crt_snprintf);
+    register_shim("MSVCR100.DLL", "sprintf_s", &crt_sprintf_s);
 
     // Remaining MSVCR100 & MSVCP100 symbols registered as clean stubs
     static constexpr const char* kStubZeroSyms[] = {
