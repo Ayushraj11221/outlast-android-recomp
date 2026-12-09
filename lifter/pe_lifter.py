@@ -597,7 +597,7 @@ def lift_instruction(
                 dst = write_op(insn, ops[0], "_r")
                 if dst is not None:
                     out.append(f"        {dst}")
-                    out.append(f"        ctx->update_flags_add(_a, _b + _c, _r, {bits}U);")
+                    out.append(f"        ctx->update_flags_adc(_a, _b, _c, _r, {bits}U);")
                     out.append("    }")
                     return out
             elif mnem == "sbb":
@@ -606,7 +606,7 @@ def lift_instruction(
                 dst = write_op(insn, ops[0], "_r")
                 if dst is not None:
                     out.append(f"        {dst}")
-                    out.append(f"        ctx->update_flags_sub(_a, _b + _c, _r, {bits}U);")
+                    out.append(f"        ctx->update_flags_sbb(_a, _b, _c, _r, {bits}U);")
                     out.append("    }")
                     return out
             else:
@@ -638,17 +638,20 @@ def lift_instruction(
             out.append("        uint64_t _r = _a;")
             out.append("        if (_cnt > 0U) {")
             if mnem in ("shl", "sal"):
-                out.append(f"            ctx->cf = static_cast<uint8_t>((_a >> ({bits}U - _cnt)) & 1ULL);")
-                out.append(f"            _r = (_a << _cnt) & {wmask};")
+                out.append(f"            ctx->cf = (_cnt <= {bits}U) ? static_cast<uint8_t>((_a >> ({bits}U - _cnt)) & 1ULL) : 0;")
+                out.append(f"            _r = (_cnt < {bits}U) ? ((_a << _cnt) & {wmask}) : 0ULL;")
                 out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+                out.append(f"            if (_cnt == 1U) ctx->of = static_cast<uint8_t>(((_r >> ({bits - 1}U)) & 1ULL) ^ ctx->cf);")
             elif mnem == "shr":
-                out.append("            ctx->cf = static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL);")
-                out.append("            _r = _a >> _cnt;")
+                out.append(f"            ctx->cf = (_cnt <= {bits}U) ? static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL) : 0;")
+                out.append(f"            _r = (_cnt < {bits}U) ? (_a >> _cnt) : 0ULL;")
                 out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+                out.append(f"            if (_cnt == 1U) ctx->of = static_cast<uint8_t>((_a >> ({bits - 1}U)) & 1ULL);")
             elif mnem == "sar":
-                out.append("            ctx->cf = static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL);")
-                out.append(f"            _r = static_cast<uint64_t>(static_cast<{stype}>(_a) >> _cnt) & {wmask};")
+                out.append(f"            ctx->cf = (_cnt <= {bits}U) ? static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL) : static_cast<uint8_t>((_a >> {bits - 1}U) & 1ULL);")
+                out.append(f"            _r = (_cnt < {bits}U) ? (static_cast<uint64_t>(static_cast<{stype}>(_a) >> _cnt) & {wmask}) : (((_a >> {bits - 1}U) & 1ULL) ? {wmask} : 0ULL);")
                 out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+                out.append("            if (_cnt == 1U) ctx->of = 0;")
             elif mnem == "rol":
                 out.append(f"            const unsigned _rc = _cnt % {bits}U;")
                 out.append(f"            _r = (_rc == 0U) ? _a : (((_a << _rc) | (_a >> ({bits}U - _rc))) & {wmask});")
@@ -859,6 +862,28 @@ def lift_instruction(
         if func_start <= target < func_end and target in local_labels:
             out.append(f"    if ({cond}) goto L_{target:016x};")
             return out
+        if target in known_funcs:
+            out.append(f"    if ({cond}) {{ {func_symbol(target)}(ctx); return; }}")
+            return out
+        out.append(f"    if ({cond}) {{ outlast::dispatch_indirect_call(0x{target:x}ULL, ctx); return; }}")
+        return out
+
+    if mnem in ("jrcxz", "jecxz", "jcxz", "loop", "loope", "loopz", "loopne", "loopnz") and len(ops) == 1 and ops[0].type == X86_OP_IMM:
+        target = ops[0].imm & 0xFFFFFFFFFFFFFFFF
+        if func_start <= target < func_end and target in local_labels:
+            if mnem == "jrcxz":
+                out.append(f"    if (ctx->rcx == 0) goto L_{target:016x};")
+            elif mnem == "jecxz":
+                out.append(f"    if (static_cast<uint32_t>(ctx->rcx) == 0) goto L_{target:016x};")
+            elif mnem == "jcxz":
+                out.append(f"    if (static_cast<uint16_t>(ctx->rcx) == 0) goto L_{target:016x};")
+            elif mnem == "loop":
+                out.append(f"    --ctx->rcx; if (ctx->rcx != 0) goto L_{target:016x};")
+            elif mnem in ("loope", "loopz"):
+                out.append(f"    --ctx->rcx; if (ctx->rcx != 0 && ctx->zf) goto L_{target:016x};")
+            elif mnem in ("loopne", "loopnz"):
+                out.append(f"    --ctx->rcx; if (ctx->rcx != 0 && !ctx->zf) goto L_{target:016x};")
+            return out
 
     out.append(f"    /* unlifted @ 0x{insn.address:x}: {mnem} {insn.op_str} */")
     return out
@@ -874,9 +899,10 @@ def lift_function(
     func_end = func_va + len(code)
     insn_addrs = {i.address for i in insns}
 
+    loop_jcc = {"jrcxz", "jecxz", "jcxz", "loop", "loope", "loopz", "loopne", "loopnz"}
     local_labels: Set[int] = set()
     for i in insns:
-        if (i.mnemonic == "jmp" or i.mnemonic in JCC_COND_MAP) and len(i.operands) == 1:
+        if (i.mnemonic == "jmp" or i.mnemonic in JCC_COND_MAP or i.mnemonic in loop_jcc) and len(i.operands) == 1:
             if i.operands[0].type == X86_OP_IMM:
                 t = i.operands[0].imm & 0xFFFFFFFFFFFFFFFF
                 if t in insn_addrs:

@@ -93,30 +93,21 @@ jobs:
       - name: Install pefile and capstone
         run: python3 -m pip install --upgrade pip pefile capstone
 
-      - name: Reuse phase3-lifted-sources or download olgame-symbols
-        id: prep
+      - name: Download olgame-symbols
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p build
-          P3_RUN=$(gh run list --workflow=phase3-full-compile.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId' || true)
-          if [ -n "$P3_RUN" ] && [ "$P3_RUN" != "null" ] && gh run download "$P3_RUN" --name phase3-lifted-sources --dir build 2>/dev/null; then
-            echo "Reused phase3-lifted-sources from run $P3_RUN"
-            echo "reused=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "reused=false" >> "$GITHUB_OUTPUT"
-            if [ ! -f build/olgame_symbols.json ]; then
-              RUN_ID=$(gh run list --workflow=phase1-analyze.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId')
-              if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
-                echo "::error::No successful phase1-analyze.yml run found."
-                exit 1
-              fi
-              gh run download "$RUN_ID" --name olgame-symbols --dir build
+          if [ ! -f build/olgame_symbols.json ]; then
+            RUN_ID=$(gh run list --workflow=phase1-analyze.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId')
+            if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+              echo "::error::No successful phase1-analyze.yml run found."
+              exit 1
             fi
+            gh run download "$RUN_ID" --name olgame-symbols --dir build
           fi
 
       - name: Run full binary lift (127,889 functions, shard-size 200)
-        if: steps.prep.outputs.reused != 'true'
         run: |
           python3 lifter/pe_lifter.py \
             --pe binaries/OLGame.exe \

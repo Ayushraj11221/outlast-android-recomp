@@ -85,6 +85,10 @@ struct alignas(64) CPUContext {
         return (bits >= 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
     }
 
+    static inline uint8_t calc_pf(uint64_t res) noexcept {
+        return static_cast<uint8_t>((__builtin_parity(static_cast<unsigned>(res & 0xFFU)) ^ 1) & 1);
+    }
+
     inline void update_flags_sub(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
         const uint64_t mask = width_mask(bits);
         const unsigned shift = bits - 1U;
@@ -95,6 +99,20 @@ struct alignas(64) CPUContext {
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> shift) & 1U);
         of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
+    }
+
+    inline void update_flags_sbb(uint64_t a, uint64_t b, uint64_t c, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        b &= mask;
+        res &= mask;
+        cf = (c ? (a <= b) : (a < b)) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
     }
 
     inline void update_flags_add(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
@@ -107,6 +125,20 @@ struct alignas(64) CPUContext {
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> shift) & 1U);
         of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
+    }
+
+    inline void update_flags_adc(uint64_t a, uint64_t b, uint64_t c, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        b &= mask;
+        res &= mask;
+        cf = (c ? (res <= a) : (res < a)) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
     }
 
     inline void update_flags_logic(uint64_t res, unsigned bits) noexcept {
@@ -117,6 +149,7 @@ struct alignas(64) CPUContext {
         of = 0;
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> shift) & 1U);
+        pf = calc_pf(res);
     }
 
     inline void update_flags_inc(uint64_t a, uint64_t res, unsigned bits) noexcept {
@@ -127,6 +160,7 @@ struct alignas(64) CPUContext {
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> shift) & 1U);
         of = static_cast<uint8_t>((((~(a ^ 1ULL)) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
     }
 
     inline void update_flags_dec(uint64_t a, uint64_t res, unsigned bits) noexcept {
@@ -137,6 +171,7 @@ struct alignas(64) CPUContext {
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> shift) & 1U);
         of = static_cast<uint8_t>((((a ^ 1ULL) & (a ^ res)) >> shift) & 1U);
+        pf = calc_pf(res);
     }
 };
 
