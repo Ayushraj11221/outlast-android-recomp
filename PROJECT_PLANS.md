@@ -26,7 +26,8 @@
 - **Phase 2 (Scaffold):** Created `runtime/cpu_context.h` (`CPUContext`, `g_mem_base`, `g_func_table`), `lifter/pe_lifter.py` (Capstone+pefile sharded C++20 lifter), `shims/steam_api64_shim.cpp` (24 imports), and `shims/kernel32_shim.cpp` (`mmap` streaming + `clock_gettime` + Cortex-A720 affinity; notes in `legacy/2026-12-08_phase2_scaffold.md`).
 - **Phase 2 (Complete):** Tuned `pe_lifter.py` (`--shard-size 200`), `kernel32_shim.cpp` (`0x03`/`0x0C`/`0xF0` + ADPF), `xinput1_3_shim.cpp` (LRA haptics), and verified `liboutlast_sample.so` (804K) on Run #3.
 - **Phase 3 (Full Lift & Shims):** Scoped `phase1-analyze.yml` to `workflow_dispatch`, added non-graphics shims (`msvcr100`/`msvcp100`/`user32`/`imm32`/`win32_misc`/`network_offline`/`media_audio`), updated `pe_lifter.py` to emit `runtime/func_table_init.cpp`, and added 4-group matrix `phase3-full-compile.yml` linking `liboutlast_core.so`.
+- **Phase 4 (Adreno 810 Vulkan Graphics):** Scoped `phase2-lift-compile.yml` & `phase3-full-compile.yml` to `workflow_dispatch`; added `shims/dxvk_adreno_backend.{h,cpp}` & `shims/graphics_vulkan_shim.cpp` (D3D9/D3D11/DXGI/D3DCOMPILER_43/D3DX9_43/D3DX11_43/GDI32) with UMA buffers, TBDR GMEM transient passes, 120Hz `MAILBOX`+`VkTimelineSemaphore`, and `.github/workflows/phase4-vulkan-build.yml`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 3 (Full Build Verification) — Monitor `phase3-full-compile.yml` 4-group matrix compile + `liboutlast_core.so` link on GitHub Actions.
-- **Next Action:** Inspect `phase3-build-summary`, then begin Phase 4 (`dxvk-native` Vulkan/D3D9/D3D11 graphics shims + Android APK shell).
+- **Active Step:** Phase 4 (Vulkan Graphics Verification) — Monitor `phase4-vulkan-build.yml` NDK `-lvulkan` build & `phase4-vulkan-summary` artifact on GitHub Actions.
+- **Next Action:** Begin Phase 5 (Android APK Shell, `ANativeWindow` / `GameActivity` JNI bridge, and `/sdcard/Download/Outlast/` asset mounting).

@@ -2,12 +2,6 @@ name: Phase 3 - Full Binary Lift & Core Link
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'lifter/**'
-      - 'runtime/**'
-      - 'shims/**'
-      - '.github/workflows/phase3-full-compile.yml'
 
 permissions:
   contents: read

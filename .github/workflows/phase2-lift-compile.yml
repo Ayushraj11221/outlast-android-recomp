@@ -2,12 +2,6 @@ name: Phase 2 - Lift & NDK Compile
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'lifter/**'
-      - 'runtime/**'
-      - 'shims/**'
-      - '.github/workflows/phase2-lift-compile.yml'
 
 permissions:
   contents: write

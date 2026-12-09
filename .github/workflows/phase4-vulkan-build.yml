@@ -1,0 +1,71 @@
+name: Phase 4 - Adreno 810 Vulkan Graphics Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'shims/dxvk_adreno_backend.*'
+      - 'shims/graphics_vulkan_shim.cpp'
+      - '.github/workflows/phase4-vulkan-build.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-vulkan-shims:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-ccache-phase4-${{ hashFiles('shims/dxvk_adreno_backend.*', 'shims/graphics_vulkan_shim.cpp') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-phase4-
+
+      - name: Compile Vulkan graphics shims against Android NDK libvulkan (-O2)
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 1G
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O2 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Werror"
+
+          mkdir -p build/obj_vk
+          ccache "$CXX" $CXXFLAGS -c shims/dxvk_adreno_backend.cpp -o build/obj_vk/dxvk_adreno_backend.o
+          ccache "$CXX" $CXXFLAGS -c shims/graphics_vulkan_shim.cpp -o build/obj_vk/graphics_vulkan_shim.o
+
+          "$CXX" --target=aarch64-linux-android28 -shared \
+            build/obj_vk/dxvk_adreno_backend.o \
+            build/obj_vk/graphics_vulkan_shim.o \
+            -o build/liboutlast_vulkan.so -lvulkan -ldl -llog
+
+          ccache -s
+          {
+            echo "=== Phase 4 Adreno 810 Vulkan Graphics Build Summary ==="
+            echo "NDK: $NDK_DIR"
+            echo "Flags: $CXXFLAGS"
+            echo "Vulkan Shared Library: $(ls -lh build/liboutlast_vulkan.so)"
+            echo "Optimizations: Zero-Copy UMA (HOST_VISIBLE|DEVICE_LOCAL), TBDR GMEM (TRANSIENT_ATTACHMENT + DONT_CARE), 120Hz MAILBOX/FIFO_RELAXED + VkTimelineSemaphore"
+          } | tee build/phase4_summary.txt
+
+      - name: Upload Phase 4 summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase4-vulkan-summary
+          path: build/phase4_summary.txt
+          if-no-files-found: error
