@@ -8,7 +8,7 @@
 namespace outlast {
 
 constexpr uint64_t OL_IMAGE_BASE = 0x140000000ULL;
-constexpr size_t OL_DEFAULT_IMAGE_SPAN = 0x04000000ULL;  // 64 MiB covers OLGame.exe sections
+constexpr size_t OL_DEFAULT_IMAGE_SPAN = 0x10000000ULL;  // 256 MiB covers full OLGame.exe sections & .bss
 
 struct alignas(16) XMMReg {
     union {
