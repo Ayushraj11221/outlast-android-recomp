@@ -339,12 +339,34 @@ def build_va_reader(pe: "pefile.PE"):
     return read_va
 
 
+def write_func_table_init(path: str, parsed_funcs: List[Tuple[int, int]], include_header: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    chunk_size = 2000
+    with open(path, "w", encoding="utf-8") as inf:
+        inf.write(f'#include "{include_header}"\n\n')
+        for va, _ in parsed_funcs:
+            inf.write(f"void {func_symbol(va)}(outlast::CPUContext* ctx);\n")
+        inf.write("\nnamespace outlast {\nnamespace {\n")
+        num_chunks = (len(parsed_funcs) + chunk_size - 1) // chunk_size
+        for c_idx in range(num_chunks):
+            batch = parsed_funcs[c_idx * chunk_size : (c_idx + 1) * chunk_size]
+            inf.write(f"void register_chunk_{c_idx}() {{\n")
+            for va, _ in batch:
+                inf.write(f"    register_lifted_func(0x{va:x}ULL, &{func_symbol(va)});\n")
+            inf.write("}\n")
+        inf.write("}  // namespace\n\nvoid register_all_lifted_functions() {\n")
+        for c_idx in range(num_chunks):
+            inf.write(f"    register_chunk_{c_idx}();\n")
+        inf.write("}\n}  // namespace outlast\n")
+
+
 def run_lifter(
     pe_path: str,
     symbols_path: str,
     out_dir: str,
     shard_size: int,
     max_functions: Optional[int],
+    runtime_init_path: str,
 ) -> None:
     if pefile is None or Cs is None:
         raise RuntimeError("pefile and capstone packages are required to run pe_lifter.py")
@@ -392,12 +414,9 @@ def run_lifter(
         shard_count += 1
 
     init_path = os.path.join(out_dir, "func_table_init.cpp")
-    with open(init_path, "w", encoding="utf-8") as inf:
-        inf.write('#include "lifted_decls.h"\n\n')
-        inf.write("namespace outlast {\nvoid register_all_lifted_functions() {\n")
-        for va, _ in parsed_funcs:
-            inf.write(f"    register_lifted_func(0x{va:x}ULL, &{func_symbol(va)});\n")
-        inf.write("}\n}  // namespace outlast\n")
+    write_func_table_init(init_path, parsed_funcs, "lifted_decls.h")
+    if runtime_init_path:
+        write_func_table_init(runtime_init_path, parsed_funcs, "cpu_context.h")
 
     print(f"Lifted {len(parsed_funcs)} functions into {shard_count} shards in {out_dir}")
 
@@ -407,10 +426,11 @@ def main() -> None:
     parser.add_argument("--pe", default="binaries/OLGame.exe")
     parser.add_argument("--symbols", default="build/olgame_symbols.json")
     parser.add_argument("--out-dir", default="lifter/out")
+    parser.add_argument("--runtime-init", default="runtime/func_table_init.cpp")
     parser.add_argument("--shard-size", type=int, default=200)
     parser.add_argument("--max-functions", type=int, default=None)
     args = parser.parse_args()
-    run_lifter(args.pe, args.symbols, args.out_dir, args.shard_size, args.max_functions)
+    run_lifter(args.pe, args.symbols, args.out_dir, args.shard_size, args.max_functions, args.runtime_init)
 
 
 if __name__ == "__main__":

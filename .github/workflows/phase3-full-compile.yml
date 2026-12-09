@@ -1,0 +1,190 @@
+name: Phase 3 - Full Binary Lift & Core Link
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lifter/**'
+      - 'runtime/**'
+      - 'shims/**'
+      - '.github/workflows/phase3-full-compile.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pefile and capstone
+        run: python3 -m pip install --upgrade pip pefile capstone
+
+      - name: Ensure build/olgame_symbols.json exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f build/olgame_symbols.json ]; then
+            mkdir -p build
+            RUN_ID=$(gh run list --workflow=phase1-analyze.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId')
+            if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+              echo "::error::No successful phase1-analyze.yml run found"
+              exit 1
+            fi
+            gh run download "$RUN_ID" --name olgame-symbols --dir build
+          fi
+
+      - name: Lift all 127,889 functions into 200-fn shards
+        run: |
+          python3 lifter/pe_lifter.py \
+            --pe binaries/OLGame.exe \
+            --symbols build/olgame_symbols.json \
+            --out-dir lifter/out \
+            --runtime-init runtime/func_table_init.cpp \
+            --shard-size 200
+          mkdir -p build
+          tar -czf build/lifted_sources.tar.gz lifter/out runtime/func_table_init.cpp
+          ls -lh build/lifted_sources.tar.gz
+
+      - name: Upload lifted sources archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-lifted-sources
+          path: build/lifted_sources.tar.gz
+          retention-days: 1
+
+  compile-shards:
+    needs: lift
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download lifted sources
+        uses: actions/download-artifact@v4
+        with:
+          name: phase3-lifted-sources
+          path: build
+
+      - name: Extract lifted sources
+        run: tar -xzf build/lifted_sources.tar.gz
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+
+      - name: Restore ccache for shard group ${{ matrix.group }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-phase3-ccache-g${{ matrix.group }}-${{ hashFiles('runtime/cpu_context.h', 'lifter/pe_lifter.py') }}
+          restore-keys: |
+            ${{ runner.os }}-phase3-ccache-g${{ matrix.group }}-
+
+      - name: Compile shard group ${{ matrix.group }} (-O1, -P 2)
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O1 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          export CXX CXXFLAGS
+          mkdir -p build/obj
+
+          ls -1 lifter/out/shard_*.cpp | sort | awk -v g="${{ matrix.group }}" '(NR - 1) % 4 == g { print }' > build/group_shards.txt
+          echo "Group ${{ matrix.group }} shard count: $(wc -l < build/group_shards.txt)"
+
+          cat build/group_shards.txt | xargs -P 2 -I {} bash -c '
+            src="$1"
+            base=$(basename "$src" .cpp)
+            ccache "$CXX" $CXXFLAGS -c "$src" -o "build/obj/${base}.o"
+          ' _ {}
+
+          ccache -s
+          tar -cf "build/objs_g${{ matrix.group }}.tar" -C build/obj .
+
+      - name: Upload compiled shard objects (group ${{ matrix.group }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-objs-g${{ matrix.group }}
+          path: build/objs_g${{ matrix.group }}.tar
+          retention-days: 1
+
+  link-core:
+    needs: [lift, compile-shards]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download lifted sources & compiled shard groups
+        uses: actions/download-artifact@v4
+        with:
+          path: build/artifacts
+
+      - name: Extract lifted sources and shard objects
+        run: |
+          tar -xzf build/artifacts/phase3-lifted-sources/lifted_sources.tar.gz
+          mkdir -p build/obj
+          for g in 0 1 2 3; do
+            tar -xf "build/artifacts/phase3-objs-g${g}/objs_g${g}.tar" -C build/obj
+          done
+          echo "Extracted shard object count: $(ls -1 build/obj/shard_*.o | wc -l)"
+
+      - name: Compile runtime & shims and link build/liboutlast_core.so
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O1 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          export CXX CXXFLAGS
+
+          {
+            find runtime -maxdepth 1 -name '*.cpp'
+            find shims -maxdepth 1 -name '*.cpp'
+          } | xargs -P 2 -I {} bash -c '
+            src="$1"
+            base=$(basename "$src" .cpp)
+            "$CXX" $CXXFLAGS -c "$src" -o "build/obj/${base}.o"
+          ' _ {}
+
+          ls -1 build/obj/*.o > build/objs.rsp
+          "$CXX" --target=aarch64-linux-android28 -shared -o build/liboutlast_core.so @build/objs.rsp -ldl -llog
+
+          {
+            echo "=== Phase 3 Full Lift & Core Link Summary ==="
+            echo "NDK: $NDK_DIR"
+            echo "Total shard objects: $(ls -1 build/obj/shard_*.o | wc -l)"
+            echo "Total linked objects: $(wc -l < build/objs.rsp)"
+            echo "Core shared library: $(ls -lh build/liboutlast_core.so)"
+          } | tee build/phase3_summary.txt
+
+      - name: Upload Phase 3 summary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase3-build-summary
+          path: build/phase3_summary.txt
+          if-no-files-found: error

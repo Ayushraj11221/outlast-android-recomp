@@ -24,8 +24,9 @@
 - **Phase 0:** Initialized repo, `.gitignore`, `target_info.txt`, and populated `binaries/` with `OLGame.exe` + 19 Win64 DLLs.
 - **Phase 1:** Exported `127,889` functions & `36` DLL import tables (`ImageBase` `0x140000000`) via native Java Ghidra scripts to `build/olgame_symbols.json` (archived in `legacy/2026-12-08_phase1_symbols.md`).
 - **Phase 2 (Scaffold):** Created `runtime/cpu_context.h` (`CPUContext`, `g_mem_base`, `g_func_table`), `lifter/pe_lifter.py` (Capstone+pefile sharded C++20 lifter), `shims/steam_api64_shim.cpp` (24 imports), and `shims/kernel32_shim.cpp` (`mmap` streaming + `clock_gettime` + Cortex-A720 affinity; notes in `legacy/2026-12-08_phase2_scaffold.md`).
-- **Phase 2 (CI & OOM Fix):** Tuned `pe_lifter.py` (`--shard-size 200`) and `phase2-lift-compile.yml` (`ccache`, `xargs -P 2`, `-O1`, `shard_0000`–`0001`, warning suppressions) plus `kernel32_shim.cpp` (`0x03`/`0x0C`/`0xF0` + ADPF) and `xinput1_3_shim.cpp` (LRA haptics).
+- **Phase 2 (Complete):** Tuned `pe_lifter.py` (`--shard-size 200`), `kernel32_shim.cpp` (`0x03`/`0x0C`/`0xF0` + ADPF), `xinput1_3_shim.cpp` (LRA haptics), and verified `liboutlast_sample.so` (804K) on Run #3.
+- **Phase 3 (Full Lift & Shims):** Scoped `phase1-analyze.yml` to `workflow_dispatch`, added non-graphics shims (`msvcr100`/`msvcp100`/`user32`/`imm32`/`win32_misc`/`network_offline`/`media_audio`), updated `pe_lifter.py` to emit `runtime/func_table_init.cpp`, and added 4-group matrix `phase3-full-compile.yml` linking `liboutlast_core.so`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 2 (Run #3 Verification) — Verify `phase2-lift-compile.yml` Run #3 finishes in <90s without OOM, then expand `pe_lifter.py` x86_64/SSE coverage and Win64 IAT/shim dispatch.
-- **Next Action:** Monitor Run #3 `phase2-build-summary`, then add `user32`/`winmm`/`msvcr100` shims and wire `android-shell/app/src/main/cpp/CMakeLists.txt`.
+- **Active Step:** Phase 3 (Full Build Verification) — Monitor `phase3-full-compile.yml` 4-group matrix compile + `liboutlast_core.so` link on GitHub Actions.
+- **Next Action:** Inspect `phase3-build-summary`, then begin Phase 4 (`dxvk-native` Vulkan/D3D9/D3D11 graphics shims + Android APK shell).

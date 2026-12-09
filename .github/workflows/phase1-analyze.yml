@@ -2,10 +2,6 @@ name: Phase 1 - Analyze OLGame.exe
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'lifter/**'
-      - '.github/workflows/phase1-analyze.yml'
 
 jobs:
   analyze:
