@@ -234,27 +234,64 @@ int16_t norm_to_i16(float v) noexcept {
 namespace {
 constexpr size_t kMaxIatStubs = 8192;
 char g_iat_names[kMaxIatStubs][96]{};
+outlast::LiftedFunc g_iat_orig_fn[kMaxIatStubs]{};
 std::atomic<uint8_t> g_iat_logged[kMaxIatStubs]{};
-std::atomic<uint64_t> g_unshimmed_calls{0};
-std::atomic<uint32_t> g_last_unshimmed_idx{0xFFFFFFFFu};
+std::atomic<uint64_t> g_total_iat_calls{0};
+std::atomic<uint32_t> g_unique_iat_seq{0};
+std::atomic<uint32_t> g_last_iat_idx{0xFFFFFFFFu};
+std::mutex g_trace_file_mutex;
+FILE* g_trace_file = nullptr;
+
+void open_iat_trace_file(const std::string& root_dir) noexcept {
+    std::lock_guard<std::mutex> lock(g_trace_file_mutex);
+    if (g_trace_file != nullptr) {
+        std::fclose(g_trace_file);
+        g_trace_file = nullptr;
+    }
+    const std::string trace_path = root_dir + "/iat_trace.log";
+    g_trace_file = std::fopen(trace_path.c_str(), "w");
+    if (g_trace_file != nullptr) {
+        std::fprintf(g_trace_file, "=== Outlast ARM64 Recomp IAT Execution Trace ===\n");
+        std::fflush(g_trace_file);
+    }
+}
+
+void write_iat_trace_line(const char* line) noexcept {
+    std::lock_guard<std::mutex> lock(g_trace_file_mutex);
+    if (g_trace_file != nullptr) {
+        std::fputs(line, g_trace_file);
+        std::fputc('\n', g_trace_file);
+        std::fflush(g_trace_file);
+    }
+}
 }  // namespace
 
-extern "C" void outlast_log_unshimmed_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
-    if (c != nullptr) {
-        c->rax = 0;
-    }
-    g_unshimmed_calls.fetch_add(1, std::memory_order_relaxed);
+extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
+    g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
+    outlast::LiftedFunc orig = nullptr;
     if (stub_idx < kMaxIatStubs) {
-        g_last_unshimmed_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        orig = g_iat_orig_fn[stub_idx];
         uint8_t expected = 0;
         if (g_iat_logged[stub_idx].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            const uint32_t seq = g_unique_iat_seq.fetch_add(1, std::memory_order_relaxed) + 1;
             const uint64_t rcx = (c != nullptr) ? c->rcx : 0ULL;
             const uint64_t rdx = (c != nullptr) ? c->rdx : 0ULL;
-            LOGI("IAT unshimmed: %s (rcx=0x%llx, rdx=0x%llx)",
-                 g_iat_names[stub_idx],
-                 static_cast<unsigned long long>(rcx),
-                 static_cast<unsigned long long>(rdx));
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "[%s] #%u %s (rcx=0x%llx, rdx=0x%llx)",
+                          (orig != nullptr) ? "DOES - SHIMMED" : "MISSING - UNSHIMMED",
+                          seq,
+                          g_iat_names[stub_idx],
+                          static_cast<unsigned long long>(rcx),
+                          static_cast<unsigned long long>(rdx));
+            LOGI("%s", buf);
+            write_iat_trace_line(buf);
         }
+    }
+    if (orig != nullptr) {
+        orig(c);
+    } else if (c != nullptr) {
+        c->rax = 0;
     }
 }
 
@@ -419,26 +456,31 @@ bool map_pe_image_and_tls(const std::string& asset_root,
                         snprintf(g_iat_names[stub_idx], sizeof(g_iat_names[stub_idx]),
                                  "%s!%s", dll_upper.c_str(), sym_name.c_str());
                     }
+                    if (stub_idx < kMaxIatStubs) {
+                        g_iat_orig_fn[stub_idx] = fn;
+                    }
                     if (fn != nullptr) {
                         ++shimmed_count;
                     } else {
                         ++unshimmed_count;
-#if defined(__aarch64__)
-                        // 32-byte slot: movz x1, #stub_idx; ldr x16, #12; br x16; nop; .quad target
-                        auto* code = reinterpret_cast<uint32_t*>(slot_ptr);
-                        code[0] = 0xD2800001u | ((static_cast<uint32_t>(stub_idx) & 0xFFFFu) << 5);
-                        code[1] = 0x58000070u;
-                        code[2] = 0xD61F0200u;
-                        code[3] = 0xD503201Fu;
-                        const uint64_t target_fn = reinterpret_cast<uint64_t>(&outlast_log_unshimmed_iat);
-                        std::memcpy(slot_ptr + 16, &target_fn, sizeof(target_fn));
-                        __builtin___clear_cache(reinterpret_cast<char*>(slot_ptr),
-                                                reinterpret_cast<char*>(slot_ptr + 24));
-                        fn = reinterpret_cast<outlast::LiftedFunc>(slot_ptr);
-#else
-                        fn = +[](outlast::CPUContext* c) noexcept { outlast_log_unshimmed_iat(c, kMaxIatStubs); };
-#endif
                     }
+#if defined(__aarch64__)
+                    // 32-byte slot: movz x1, #stub_idx; ldr x16, #12; br x16; nop; .quad target
+                    auto* code = reinterpret_cast<uint32_t*>(slot_ptr);
+                    code[0] = 0xD2800001u | ((static_cast<uint32_t>(stub_idx) & 0xFFFFu) << 5);
+                    code[1] = 0x58000070u;
+                    code[2] = 0xD61F0200u;
+                    code[3] = 0xD503201Fu;
+                    const uint64_t target_fn = reinterpret_cast<uint64_t>(&outlast_trace_iat);
+                    std::memcpy(slot_ptr + 16, &target_fn, sizeof(target_fn));
+                    __builtin___clear_cache(reinterpret_cast<char*>(slot_ptr),
+                                            reinterpret_cast<char*>(slot_ptr + 24));
+                    fn = reinterpret_cast<outlast::LiftedFunc>(slot_ptr);
+#else
+                    if (fn == nullptr) {
+                        fn = +[](outlast::CPUContext* c) noexcept { outlast_trace_iat(c, kMaxIatStubs); };
+                    }
+#endif
                     const uint64_t stub_va = reinterpret_cast<uint64_t>(slot_ptr);
                     if (sym_name == "_acmdln") {
                         const uint64_t cmd_ptr = reinterpret_cast<uint64_t>(kAmdCmdLine);
@@ -554,6 +596,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         g_mounted_root = resolved_root;
     }
     outlast::shims::kernel32::set_asset_root(resolved_root.c_str());
+    open_iat_trace_file(resolved_root);
     LOGI("Asset root mounted: %s", resolved_root.c_str());
     inject_120hz_engine_ini(resolved_root);
 
@@ -615,7 +658,9 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         ctx.r9 = 10;  // SW_SHOWDEFAULT
 
         outlast_report_boot_milestone("WinMain entered");
+        write_iat_trace_line("[MILESTONE] WinMain entered");
         const bool ok = outlast::g_func_table.dispatch(entry_va, &ctx);
+        write_iat_trace_line("[MILESTONE] WinMain exited");
         LOGI("Lifted WinMain exited (dispatched=%d, rax=0x%llx)",
              ok ? 1 : 0, static_cast<unsigned long long>(ctx.rax));
     });
@@ -650,13 +695,20 @@ extern "C" void Game_TickFrame(double delta_seconds) {
         g_fps_window_start = now;
     }
     if (total == 1 || (total % 120ULL) == 0ULL) {
-        const uint32_t last_idx = g_last_unshimmed_idx.load(std::memory_order_relaxed);
+        const uint32_t last_idx = g_last_iat_idx.load(std::memory_order_relaxed);
         const char* last_api = (last_idx < kMaxIatStubs) ? g_iat_names[last_idx] : "none";
-        LOGI("Game_TickFrame: frame=%llu, fps=%u, unshimmed_calls=%llu, last_api=%s",
+        const uint64_t calls = g_total_iat_calls.load(std::memory_order_relaxed);
+        LOGI("Game_TickFrame: frame=%llu, fps=%u, iat_calls=%llu, last_api=%s",
              static_cast<unsigned long long>(total),
              g_fps.load(std::memory_order_relaxed),
-             static_cast<unsigned long long>(g_unshimmed_calls.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(calls),
              last_api);
+        char hb_buf[220];
+        std::snprintf(hb_buf, sizeof(hb_buf), "[HEARTBEAT] frame=%llu total_iat_calls=%llu last_api=%s",
+                      static_cast<unsigned long long>(total),
+                      static_cast<unsigned long long>(calls),
+                      last_api);
+        write_iat_trace_line(hb_buf);
     }
 }
 
