@@ -30,7 +30,7 @@ namespace outlast::shims {
 namespace msvcr100 { void register_msvcr100_shims(); }
 namespace user32 { void register_user32_shims(); }
 namespace win32_misc { void register_win32_misc_shims(); }
-namespace network_offline { void register_network_offline_shims(); }
+namespace network { void register_network_offline_shims(); }
 namespace media_audio { void register_media_audio_shims(); }
 namespace graphics { void register_graphics_vulkan_shims(); }
 namespace xinput {
@@ -114,7 +114,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     outlast::shims::msvcr100::register_msvcr100_shims();
     outlast::shims::user32::register_user32_shims();
     outlast::shims::win32_misc::register_win32_misc_shims();
-    outlast::shims::network_offline::register_network_offline_shims();
+    outlast::shims::network::register_network_offline_shims();
     outlast::shims::media_audio::register_media_audio_shims();
     outlast::shims::graphics::register_graphics_vulkan_shims();
     if (outlast::register_all_lifted_functions != nullptr) {

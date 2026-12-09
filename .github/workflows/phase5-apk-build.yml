@@ -260,6 +260,7 @@ jobs:
           "$CXX" $CXXFLAGS_O1 -c runtime/func_table_init.cpp -o build/obj/func_table_init.o
 
           {
+            find runtime -maxdepth 1 -name '*.cpp' ! -name 'func_table_init.cpp'
             find shims -maxdepth 1 -name '*.cpp'
             echo "android-shell/app/src/main/cpp/outlast_entry.cpp"
           } | xargs -P 2 -I {} bash -c '
@@ -271,6 +272,7 @@ jobs:
           mkdir -p android-shell/app/src/main/jniLibs/arm64-v8a
           ls -1 build/obj/*.o > build/objs.rsp
           "$CXX" --target=aarch64-linux-android28 -shared -static-libstdc++ \
+            -Wl,--no-undefined \
             -o android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so \
             @build/objs.rsp -lvulkan -landroid -ldl -llog
 
