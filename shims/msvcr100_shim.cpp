@@ -5,8 +5,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <cwchar>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace outlast::shims::msvcr100 {
 
@@ -177,6 +183,231 @@ void crt_time64(CPUContext* ctx) noexcept {
 void crt_abort(CPUContext* ctx) noexcept { (void)ctx; std::abort(); }
 void crt_exit(CPUContext* ctx) noexcept { std::exit(static_cast<int>(ctx->rcx)); }
 
+// MSVC CRT startup initializers (_initterm / _initterm_e / __getmainargs / _ismbblead)
+void crt_initterm(CPUContext* ctx) noexcept {
+    const uint64_t begin_va = ctx->rcx;
+    const uint64_t end_va = ctx->rdx;
+    size_t ran = 0;
+    if (begin_va != 0 && end_va > begin_va && (end_va - begin_va) <= (16ULL * 1024ULL * 1024ULL)) {
+        for (uint64_t cur = begin_va; cur < end_va; cur += 8) {
+            const uint64_t fn_va = mem_read<uint64_t>(cur);
+            if (fn_va != 0) {
+                const uint64_t saved_rcx = ctx->rcx;
+                const uint64_t saved_rdx = ctx->rdx;
+                dispatch_indirect_call(fn_va, ctx);
+                ctx->rcx = saved_rcx;
+                ctx->rdx = saved_rdx;
+                ++ran;
+            }
+        }
+    }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OutlastNative",
+                        "MSVCR100!_initterm(0x%llx..0x%llx) ran %zu static initializers",
+                        static_cast<unsigned long long>(begin_va),
+                        static_cast<unsigned long long>(end_va), ran);
+#endif
+    ctx->rax = 0;
+}
+
+void crt_initterm_e(CPUContext* ctx) noexcept {
+    const uint64_t begin_va = ctx->rcx;
+    const uint64_t end_va = ctx->rdx;
+    size_t ran = 0;
+    if (begin_va != 0 && end_va > begin_va && (end_va - begin_va) <= (16ULL * 1024ULL * 1024ULL)) {
+        for (uint64_t cur = begin_va; cur < end_va; cur += 8) {
+            const uint64_t fn_va = mem_read<uint64_t>(cur);
+            if (fn_va != 0) {
+                const uint64_t saved_rcx = ctx->rcx;
+                const uint64_t saved_rdx = ctx->rdx;
+                ctx->rax = 0;
+                dispatch_indirect_call(fn_va, ctx);
+                ctx->rcx = saved_rcx;
+                ctx->rdx = saved_rdx;
+                ++ran;
+                if (static_cast<int32_t>(ctx->rax & 0xFFFFFFFFu) != 0) {
+                    return;
+                }
+            }
+        }
+    }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OutlastNative",
+                        "MSVCR100!_initterm_e(0x%llx..0x%llx) ran %zu initializers",
+                        static_cast<unsigned long long>(begin_va),
+                        static_cast<unsigned long long>(end_va), ran);
+#endif
+    ctx->rax = 0;
+}
+
+void crt_getmainargs(CPUContext* ctx) noexcept {
+    static char arg0[] = "OLGame.exe";
+    static char* argv_arr[2] = {arg0, nullptr};
+    static char* env_arr[1] = {nullptr};
+    if (ctx->rcx != 0) {
+        mem_write<int32_t>(ctx->rcx, 1);
+    }
+    if (ctx->rdx != 0) {
+        mem_write<uint64_t>(ctx->rdx, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(argv_arr)));
+    }
+    if (ctx->r8 != 0) {
+        mem_write<uint64_t>(ctx->r8, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env_arr)));
+    }
+    ctx->rax = 0;
+}
+
+void crt_ismbblead(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = 0;
+}
+
+void crt_strncpy(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const char* src = reinterpret_cast<const char*>(mem_translate(ctx->rdx));
+    if (dst != nullptr && src != nullptr && ctx->r8 > 0) {
+        std::strncpy(dst, src, static_cast<size_t>(ctx->r8));
+    }
+    ctx->rax = ctx->rcx;
+}
+
+void crt_strcpy_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* src = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    if (dst != nullptr && cap > 0) {
+        if (src != nullptr) {
+            std::strncpy(dst, src, cap - 1);
+            dst[cap - 1] = '\0';
+        } else {
+            dst[0] = '\0';
+        }
+    }
+    ctx->rax = 0;
+}
+
+void crt_strcat_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* src = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    if (dst != nullptr && src != nullptr && cap > 0) {
+        const size_t cur = ::strnlen(dst, cap);
+        if (cur + 1 < cap) {
+            std::strncat(dst, src, cap - cur - 1);
+        }
+    }
+    ctx->rax = 0;
+}
+
+void crt_strncpy_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* src = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    const size_t count = static_cast<size_t>(ctx->r9);
+    if (dst != nullptr && cap > 0) {
+        const size_t n = std::min(cap - 1, count);
+        if (src != nullptr) {
+            std::strncpy(dst, src, n);
+        }
+        dst[n] = '\0';
+    }
+    ctx->rax = 0;
+}
+
+void crt_stricmp(CPUContext* ctx) noexcept {
+    const char* a = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    const char* b = reinterpret_cast<const char*>(mem_translate(ctx->rdx));
+    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(::strcasecmp(a ? a : "", b ? b : "")));
+}
+
+void crt_wcsncmp(CPUContext* ctx) noexcept {
+    const wchar_t* a = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
+    const wchar_t* b = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rdx));
+    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(
+        std::wcsncmp(a ? a : L"", b ? b : L"", static_cast<size_t>(ctx->r8))));
+}
+
+void crt_wcschr(CPUContext* ctx) noexcept {
+    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
+    const wchar_t* res = (s != nullptr) ? std::wcschr(s, static_cast<wchar_t>(ctx->rdx)) : nullptr;
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+}
+
+void crt_wcsrchr(CPUContext* ctx) noexcept {
+    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
+    const wchar_t* res = (s != nullptr) ? std::wcsrchr(s, static_cast<wchar_t>(ctx->rdx)) : nullptr;
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+}
+
+void crt_wcsstr(CPUContext* ctx) noexcept {
+    const wchar_t* a = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
+    const wchar_t* b = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rdx));
+    const wchar_t* res = (a != nullptr && b != nullptr) ? std::wcsstr(a, b) : nullptr;
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+}
+
+void crt_wcsnlen(CPUContext* ctx) noexcept {
+    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
+    const size_t max_len = static_cast<size_t>(ctx->rdx);
+    size_t len = 0;
+    while (s != nullptr && len < max_len && s[len] != L'\0') {
+        ++len;
+    }
+    ctx->rax = static_cast<uint64_t>(len);
+}
+
+void crt_wcscpy_s(CPUContext* ctx) noexcept {
+    wchar_t* dst = reinterpret_cast<wchar_t*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const wchar_t* src = reinterpret_cast<const wchar_t*>(mem_translate(ctx->r8));
+    if (dst != nullptr && cap > 0) {
+        if (src != nullptr) {
+            std::wcsncpy(dst, src, cap - 1);
+            dst[cap - 1] = L'\0';
+        } else {
+            dst[0] = L'\0';
+        }
+    }
+    ctx->rax = 0;
+}
+
+void crt_wcscat_s(CPUContext* ctx) noexcept {
+    wchar_t* dst = reinterpret_cast<wchar_t*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const wchar_t* src = reinterpret_cast<const wchar_t*>(mem_translate(ctx->r8));
+    if (dst != nullptr && src != nullptr && cap > 0) {
+        size_t cur = 0;
+        while (cur < cap && dst[cur] != L'\0') ++cur;
+        if (cur + 1 < cap) {
+            std::wcsncat(dst, src, cap - cur - 1);
+        }
+    }
+    ctx->rax = 0;
+}
+
+void crt_snprintf(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    if (dst != nullptr && cap > 0) {
+        const int n = std::snprintf(dst, cap, "%s", fmt ? fmt : "");
+        ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(n));
+    } else {
+        ctx->rax = 0;
+    }
+}
+
+void crt_sprintf_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    if (dst != nullptr && cap > 0) {
+        const int n = std::snprintf(dst, cap, "%s", fmt ? fmt : "");
+        ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(n));
+    } else {
+        ctx->rax = 0;
+    }
+}
+
 void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "malloc", &crt_malloc);
     register_shim("MSVCR100.DLL", "realloc", &crt_realloc);
@@ -235,6 +466,24 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "abort", &crt_abort);
     register_shim("MSVCR100.DLL", "exit", &crt_exit);
     register_shim("MSVCR100.DLL", "_exit", &crt_exit);
+    register_shim("MSVCR100.DLL", &crt_initterm);
+    register_shim("MSVCR100.DLL", &crt_initterm_e);
+    register_shim("MSVCR100.DLL", &crt_getmainargs);
+    register_shim("MSVCR100.DLL", &crt_ismbblead);
+    register_shim("MSVCR100.DLL", &crt_strncpy);
+    register_shim("MSVCR100.DLL", &crt_strcpy_s);
+    register_shim("MSVCR100.DLL", &crt_strcat_s);
+    register_shim("MSVCR100.DLL", &crt_strncpy_s);
+    register_shim("MSVCR100.DLL", &crt_stricmp);
+    register_shim("MSVCR100.DLL", &crt_wcsncmp);
+    register_shim("MSVCR100.DLL", &crt_wcschr);
+    register_shim("MSVCR100.DLL", &crt_wcsrchr);
+    register_shim("MSVCR100.DLL", &crt_wcsstr);
+    register_shim("MSVCR100.DLL", &crt_wcsnlen);
+    register_shim("MSVCR100.DLL", &crt_wcscpy_s);
+    register_shim("MSVCR100.DLL", &crt_wcscat_s);
+    register_shim("MSVCR100.DLL", &crt_snprintf);
+    register_shim("MSVCR100.DLL", &crt_sprintf_s);
 
     // Remaining MSVCR100 & MSVCP100 symbols registered as clean stubs
     static constexpr const char* kStubZeroSyms[] = {
@@ -246,24 +495,24 @@ void register_msvcr100_shims() {
         "modf", "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
         "_unlock", "__dllonexit", "_lock", "_onexit", "?terminate@@YAXXZ",
         "_amsg_exit", "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
-        "_vsnprintf", "wcsncmp", "_wfopen_s", "fclose", "_set_abort_behavior",
+        "_vsnprintf", "_wfopen_s", "fclose", "_set_abort_behavior",
         "_vsnprintf_s", "_vsnwprintf_s", "__C_specific_handler", "wprintf",
-        "_wtoi64", "_stricmp", "wcstoul", "swscanf_s", "strcat_s", "strcpy_s",
-        "wcscat_s", "wcscpy_s", "qsort", "strncpy_s", "wcsncpy_s",
+        "_wtoi64", "wcstoul", "swscanf_s",
+        "qsort", "wcsncpy_s",
         "_wstrtime_s", "_wstrdate_s", "_wcsnicmp", "wcstod", "_wtof",
-        "wcsrchr", "wcschr", "wcsstr", "_wstat64i32", "_gmtime64_s",
+        "_wstat64i32", "_gmtime64_s",
         "_wutime64", "_CxxThrowException", "ldexp", "__CxxFrameHandler3",
         "_wtoi", "_wcsicmp", "_purecall", "frexp", "_vsnwprintf",
-        "iswpunct", "__iob_func", "strncpy", "sprintf",
+        "iswpunct", "__iob_func", "sprintf",
         "_set_invalid_parameter_handler", "fgets", "fflush",
-        "_set_purecall_handler", "printf", "__getmainargs", "_XcptFilter",
-        "_ismbblead", "_cexit", "_acmdln", "_initterm", "_initterm_e",
+        "_set_purecall_handler", "printf", "_XcptFilter",
+        "_cexit",
         "_configthreadlocale", "__setusermatherr", "_commode", "_fmode",
         "__set_app_type", "__crt_debugger_hook",
         "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
         "longjmp", "_setjmp", "_finite", "_wmkdir", "_wcstoui64",
-        "_snprintf", "wcsncat_s", "swprintf_s", "wcsnlen", "vswprintf_s",
-        "sprintf_s", "swscanf", "fprintf"
+        "wcsncat_s", "swprintf_s", "vswprintf_s",
+        "swscanf", "fprintf"
     };
     for (const char* sym : kStubZeroSyms) {
         register_shim("MSVCR100.DLL", sym, &stub_zero);
