@@ -473,7 +473,7 @@ def lift_instruction(
         out.append("    return;")
         return out
 
-    if mnem == "ret":
+    if mnem in ("ret", "rep ret", "repz ret", "retq"):
         if len(ops) == 1 and ops[0].type == X86_OP_IMM:
             imm = ops[0].imm & 0xFFFF
             out.append(f"    ctx->rsp += {8 + imm}ULL;")

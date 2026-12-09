@@ -21,6 +21,10 @@
 #include <unistd.h>
 #include <unordered_map>
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 namespace outlast::shims::kernel32 {
 
 namespace {
@@ -773,6 +777,117 @@ void SetUnhandledExceptionFilter(CPUContext* ctx) noexcept {
     ctx->rax = g_unhandled_exception_filter.exchange(ctx->rcx, std::memory_order_acq_rel);
 }
 
+void UnhandledExceptionFilter(CPUContext* ctx) noexcept {
+    uint32_t exc_code = 0;
+    if (ctx->rcx != 0) {
+        const uint64_t rec_va = mem_read<uint64_t>(ctx->rcx);
+        if (rec_va != 0) {
+            exc_code = mem_read<uint32_t>(rec_va);
+        }
+    }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
+                        "KERNEL32!UnhandledExceptionFilter(code=0x%08x)", exc_code);
+#endif
+    std::fprintf(stderr, "KERNEL32!UnhandledExceptionFilter(code=0x%08x)\n", exc_code);
+    ctx->rax = 1ULL;  // EXCEPTION_EXECUTE_HANDLER
+}
+
+void RtlCaptureContext(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        uint8_t* dst = mem_translate(ctx->rcx);
+        std::memset(dst, 0, 1232);
+        mem_write<uint32_t>(ctx->rcx + 0x30ULL, 0x0010001FU);  // CONTEXT_AMD64 | CONTROL | INTEGER
+        mem_write<uint64_t>(ctx->rcx + 0x78ULL, ctx->rax);
+        mem_write<uint64_t>(ctx->rcx + 0x80ULL, ctx->rcx);
+        mem_write<uint64_t>(ctx->rcx + 0x88ULL, ctx->rdx);
+        mem_write<uint64_t>(ctx->rcx + 0x90ULL, ctx->rbx);
+        mem_write<uint64_t>(ctx->rcx + 0x98ULL, ctx->rsp);
+        mem_write<uint64_t>(ctx->rcx + 0xA0ULL, ctx->rbp);
+        mem_write<uint64_t>(ctx->rcx + 0xA8ULL, ctx->rsi);
+        mem_write<uint64_t>(ctx->rcx + 0xB0ULL, ctx->rdi);
+        mem_write<uint64_t>(ctx->rcx + 0xB8ULL, ctx->r8);
+        mem_write<uint64_t>(ctx->rcx + 0xC0ULL, ctx->r9);
+        mem_write<uint64_t>(ctx->rcx + 0xC8ULL, ctx->r10);
+        mem_write<uint64_t>(ctx->rcx + 0xD0ULL, ctx->r11);
+        mem_write<uint64_t>(ctx->rcx + 0xD8ULL, ctx->r12);
+        mem_write<uint64_t>(ctx->rcx + 0xE0ULL, ctx->r13);
+        mem_write<uint64_t>(ctx->rcx + 0xE8ULL, ctx->r14);
+        mem_write<uint64_t>(ctx->rcx + 0xF0ULL, ctx->r15);
+        mem_write<uint64_t>(ctx->rcx + 0xF8ULL, ctx->rip);
+    }
+    ctx->rax = 0;
+}
+
+void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
+    if (ctx->rdx != 0) {
+        mem_write<uint64_t>(ctx->rdx, outlast::OL_IMAGE_BASE);
+    }
+    ctx->rax = 0;
+}
+
+void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
+    if (ctx->r9 != 0) {
+        mem_write<uint32_t>(ctx->r9, 0U);
+    }
+    ctx->rax = 0;
+}
+
+void LoadLibraryW(CPUContext* ctx) noexcept {
+    std::string dll_name;
+    if (ctx->rcx != 0) {
+        for (size_t i = 0; i < 260; ++i) {
+            const uint16_t ch = mem_read<uint16_t>(ctx->rcx + i * 2ULL);
+            if (ch == 0) {
+                break;
+            }
+            dll_name.push_back((ch < 0x80) ? static_cast<char>(ch) : '?');
+        }
+    }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_WARN, "OutlastNative",
+                        "KERNEL32!LoadLibraryW(%s) -> NULL (not present)", dll_name.c_str());
+#endif
+    std::fprintf(stderr, "KERNEL32!LoadLibraryW(%s) -> NULL\n", dll_name.c_str());
+    g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
+    ctx->rax = 0;
+}
+
+void LoadLibraryA(CPUContext* ctx) noexcept {
+    const char* name = (ctx->rcx != 0) ? reinterpret_cast<const char*>(mem_translate(ctx->rcx)) : "";
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_WARN, "OutlastNative",
+                        "KERNEL32!LoadLibraryA(%s) -> NULL (not present)", name ? name : "");
+#endif
+    std::fprintf(stderr, "KERNEL32!LoadLibraryA(%s) -> NULL\n", name ? name : "");
+    g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
+    ctx->rax = 0;
+}
+
+void TerminateProcess(CPUContext* ctx) noexcept {
+    const uint32_t exit_code = static_cast<uint32_t>(ctx->rdx);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
+                        "KERNEL32!TerminateProcess(handle=0x%llx, exit_code=0x%x)",
+                        static_cast<unsigned long long>(ctx->rcx), exit_code);
+#endif
+    std::fprintf(stderr, "KERNEL32!TerminateProcess(handle=0x%llx, exit_code=0x%x)\n",
+                 static_cast<unsigned long long>(ctx->rcx), exit_code);
+    std::fflush(nullptr);
+    std::_Exit(exit_code != 0 ? static_cast<int>(exit_code) : 1);
+}
+
+void ExitProcess(CPUContext* ctx) noexcept {
+    const uint32_t exit_code = static_cast<uint32_t>(ctx->rcx);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OutlastNative",
+                        "KERNEL32!ExitProcess(exit_code=0x%x)", exit_code);
+#endif
+    std::fprintf(stderr, "KERNEL32!ExitProcess(exit_code=0x%x)\n", exit_code);
+    std::fflush(nullptr);
+    std::_Exit(static_cast<int>(exit_code));
+}
+
 void SetCriticalSectionSpinCount(CPUContext* ctx) noexcept {
     (void)ctx;
     ctx->rax = 4000ULL;
@@ -1073,6 +1188,16 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "GetStartupInfoW", &GetStartupInfoW);
     register_shim("KERNEL32.DLL", "GetModuleHandleA", &GetModuleHandle);
     register_shim("KERNEL32.DLL", "GetModuleHandleW", &GetModuleHandle);
+    register_shim("KERNEL32.DLL", "LoadLibraryA", &LoadLibraryA);
+    register_shim("KERNEL32.DLL", "LoadLibraryW", &LoadLibraryW);
+    register_shim("KERNEL32.DLL", "LoadLibraryExA", &LoadLibraryA);
+    register_shim("KERNEL32.DLL", "LoadLibraryExW", &LoadLibraryW);
+    register_shim("KERNEL32.DLL", "RtlCaptureContext", &RtlCaptureContext);
+    register_shim("KERNEL32.DLL", "RtlLookupFunctionEntry", &RtlLookupFunctionEntry);
+    register_shim("KERNEL32.DLL", "RtlCaptureStackBackTrace", &RtlCaptureStackBackTrace);
+    register_shim("KERNEL32.DLL", "UnhandledExceptionFilter", &UnhandledExceptionFilter);
+    register_shim("KERNEL32.DLL", "TerminateProcess", &TerminateProcess);
+    register_shim("KERNEL32.DLL", "ExitProcess", &ExitProcess);
     register_shim("KERNEL32.DLL", "GetModuleFileNameA", &GetModuleFileNameA);
     register_shim("KERNEL32.DLL", "GetModuleFileNameW", &GetModuleFileNameW);
     register_shim("KERNEL32.DLL", "GetCurrentDirectoryA", &GetCurrentDirectoryA);
