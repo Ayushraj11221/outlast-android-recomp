@@ -30,5 +30,5 @@
 - **Phase 5 (Android Shell & APK):** Scoped `phase4-vulkan-build.yml` to `workflow_dispatch`; created reusable `android-shell/` (`game_entry.h` 4-hook C ABI, `outlast_entry.cpp`, `MainActivity.kt` with Turnip/Adreno driver selector + 120Hz + KB/M + touch overlay, `HapticsBridge.kt` LRA primitives, Gradle project) and `.github/workflows/phase5-apk-build.yml` linking `liboutlast.so` into `Outlast-Android-Recomp-v0.1.apk`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (Win64 TEB/PEB & Crash Diagnostics) — Allocated page-aligned Win64 TEB/PEB/ProcessParameters/64-slot TLS array (`TEB+0x30` Self, `StackBase`/`StackLimit`, `PEB+0x10`/`0x20`), assigned `ctx.gs_base`, and installed `SIGSEGV`/`SIGILL` handler logging fault addr/PC/milestone to logcat and HUD.
-- **Next Action:** Trigger `phase5-apk-build.yml` on GitHub Actions, install `Outlast-Android-Recomp-v0.1.apk` on realme P3 Pro 5G, and verify `gs:[0x30]` resolves and UE3 boot progresses.
+- **Active Step:** Phase 5 (GS:[0x30] TEB Translation Fix) — Redirected `va < 0x1000` in `runtime/cpu_context.h` `mem_translate()` to `g_tls_teb_base`/`g_teb_base` (fixing `gs:[0x30]` lifted without `gs_base`) and initialized both in `outlast_entry.cpp` before `WinMain`.
+- **Next Action:** Trigger `phase5-apk-build.yml` on GitHub Actions, install `Outlast-Android-Recomp-v0.1.apk` on realme P3 Pro 5G, and verify `WinMain` progresses past `gs:[0x30]`.

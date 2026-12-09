@@ -83,6 +83,8 @@ struct alignas(64) CPUContext {
 // Flat virtual memory base mapping OLGame.exe sections starting at OL_IMAGE_BASE (0x140000000).
 inline uint8_t* g_mem_base = nullptr;
 inline size_t g_mem_span = 0;
+inline uint8_t* g_teb_base = nullptr;
+inline thread_local uint8_t* g_tls_teb_base = nullptr;
 
 inline bool init_virtual_memory(size_t span = OL_DEFAULT_IMAGE_SPAN) noexcept {
     if (g_mem_base != nullptr) {
@@ -112,6 +114,12 @@ inline void shutdown_virtual_memory() noexcept {
 inline uint8_t* mem_translate(uint64_t va) noexcept {
     if (__builtin_expect(va >= OL_IMAGE_BASE && va < OL_IMAGE_BASE + g_mem_span, 1)) {
         return g_mem_base + (va - OL_IMAGE_BASE);
+    }
+    if (__builtin_expect(va < 0x1000ULL, 0)) {
+        uint8_t* teb = (g_tls_teb_base != nullptr) ? g_tls_teb_base : g_teb_base;
+        if (teb != nullptr) {
+            return teb + va;
+        }
     }
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
 }

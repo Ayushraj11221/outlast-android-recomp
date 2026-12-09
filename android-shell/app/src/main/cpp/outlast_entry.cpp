@@ -423,6 +423,8 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         }
 
         static const char kCmdLine[] = "OLGame.exe -nosound -nomovies";
+        outlast::g_teb_base = reinterpret_cast<uint8_t*>(gs_base);
+        outlast::g_tls_teb_base = reinterpret_cast<uint8_t*>(gs_base);
         outlast::CPUContext ctx{};
         ctx.rsp = (stack_base - 64) & ~0xFULL;
         ctx.gs_base = gs_base;
