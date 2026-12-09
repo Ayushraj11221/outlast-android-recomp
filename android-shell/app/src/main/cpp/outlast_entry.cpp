@@ -15,6 +15,8 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
+#include <vector>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -56,6 +58,9 @@ ANativeWindow* g_window = nullptr;
 std::mutex g_telemetry_mutex;
 std::string g_mounted_root = "/sdcard/Download/Outlast";
 std::string g_active_driver = "libvulkan.so";
+std::string g_boot_milestone = "Init";
+std::atomic<bool> g_first_present_done{false};
+std::thread g_game_thread;
 auto g_fps_window_start = std::chrono::steady_clock::now();
 uint64_t g_fps_window_frames = 0;
 
@@ -133,7 +138,147 @@ int16_t norm_to_i16(float v) noexcept {
     return static_cast<int16_t>(c * 32767.0f);
 }
 
+bool map_pe_image_and_tls(const std::string& asset_root,
+                          uint64_t& out_entry_va,
+                          uint64_t& out_gs_base,
+                          std::vector<uint8_t>& out_tls_block,
+                          std::vector<uint8_t>& out_teb_block) noexcept {
+    out_entry_va = 0;
+    out_gs_base = 0;
+
+    const std::string candidates[] = {
+        asset_root + "/Binaries/Win64/OLGame.exe",
+        asset_root + "/OLGame.exe"
+    };
+    std::ifstream pe_file;
+    std::string loaded_path;
+    for (const auto& path : candidates) {
+        pe_file.open(path, std::ios::binary);
+        if (pe_file.good()) {
+            loaded_path = path;
+            break;
+        }
+        pe_file.clear();
+    }
+    if (!pe_file.good()) {
+        LOGW("OLGame.exe not found under %s; cannot map PE sections", asset_root.c_str());
+        return false;
+    }
+
+    uint8_t dos_hdr[64]{};
+    pe_file.read(reinterpret_cast<char*>(dos_hdr), sizeof(dos_hdr));
+    if (!pe_file.good() || dos_hdr[0] != 'M' || dos_hdr[1] != 'Z') {
+        LOGW("Invalid DOS header in %s", loaded_path.c_str());
+        return false;
+    }
+    uint32_t e_lfanew = 0;
+    std::memcpy(&e_lfanew, dos_hdr + 0x3C, sizeof(e_lfanew));
+
+    pe_file.seekg(static_cast<std::streamoff>(e_lfanew), std::ios::beg);
+    uint8_t nt_hdr[264]{};
+    pe_file.read(reinterpret_cast<char*>(nt_hdr), sizeof(nt_hdr));
+    if (!pe_file.good() || std::memcmp(nt_hdr, "PE\0\0", 4) != 0) {
+        LOGW("Invalid PE signature in %s", loaded_path.c_str());
+        return false;
+    }
+
+    uint16_t num_sections = 0;
+    uint16_t opt_hdr_size = 0;
+    std::memcpy(&num_sections, nt_hdr + 6, sizeof(num_sections));
+    std::memcpy(&opt_hdr_size, nt_hdr + 20, sizeof(opt_hdr_size));
+
+    // PE32+ Optional Header starts at nt_hdr + 24
+    uint32_t entry_rva = 0;
+    uint32_t size_of_headers = 0;
+    uint32_t tls_dir_rva = 0;
+    std::memcpy(&entry_rva, nt_hdr + 24 + 16, sizeof(entry_rva));
+    std::memcpy(&size_of_headers, nt_hdr + 24 + 60, sizeof(size_of_headers));
+    if (opt_hdr_size >= 192) {
+        std::memcpy(&tls_dir_rva, nt_hdr + 24 + 112 + 9 * 8, sizeof(tls_dir_rva));
+    }
+
+    if (outlast::g_mem_base != nullptr && size_of_headers <= outlast::g_mem_span) {
+        pe_file.seekg(0, std::ios::beg);
+        pe_file.read(reinterpret_cast<char*>(outlast::g_mem_base), size_of_headers);
+    }
+
+    const std::streamoff sec_table_off = static_cast<std::streamoff>(e_lfanew) + 24 + opt_hdr_size;
+    pe_file.seekg(sec_table_off, std::ios::beg);
+    struct PeSectionHeader {
+        char name[8];
+        uint32_t virtual_size;
+        uint32_t virtual_address;
+        uint32_t size_of_raw_data;
+        uint32_t pointer_to_raw_data;
+        uint8_t rest[16];
+    };
+    std::vector<PeSectionHeader> sections(num_sections);
+    pe_file.read(reinterpret_cast<char*>(sections.data()),
+                 static_cast<std::streamsize>(num_sections * sizeof(PeSectionHeader)));
+
+    for (const auto& sec : sections) {
+        if (sec.virtual_address >= outlast::g_mem_span) {
+            continue;
+        }
+        const size_t max_copy = std::min<size_t>(sec.size_of_raw_data,
+                                                 outlast::g_mem_span - sec.virtual_address);
+        if (max_copy > 0 && sec.pointer_to_raw_data > 0) {
+            pe_file.seekg(static_cast<std::streamoff>(sec.pointer_to_raw_data), std::ios::beg);
+            pe_file.read(reinterpret_cast<char*>(outlast::g_mem_base + sec.virtual_address),
+                         static_cast<std::streamsize>(max_copy));
+        }
+    }
+
+    out_entry_va = outlast::OL_IMAGE_BASE + entry_rva;
+
+    // Set up minimal Win64 TEB + TLS slot 0
+    out_teb_block.assign(4096, 0);
+    out_gs_base = reinterpret_cast<uint64_t>(out_teb_block.data());
+    if (tls_dir_rva != 0 && tls_dir_rva + 40 <= outlast::g_mem_span) {
+        const uint8_t* tls_dir = outlast::g_mem_base + tls_dir_rva;
+        uint64_t start_va = 0;
+        uint64_t end_va = 0;
+        uint64_t index_va = 0;
+        std::memcpy(&start_va, tls_dir + 0, sizeof(start_va));
+        std::memcpy(&end_va, tls_dir + 8, sizeof(end_va));
+        std::memcpy(&index_va, tls_dir + 16, sizeof(index_va));
+        const size_t tls_size = (end_va > start_va) ? static_cast<size_t>(end_va - start_va) : 256;
+        out_tls_block.assign(tls_size + 64, 0);
+        if (end_va > start_va) {
+            std::memcpy(out_tls_block.data(), outlast::mem_translate(start_va), tls_size);
+        }
+        if (index_va != 0) {
+            outlast::mem_write<uint32_t>(index_va, 0);
+        }
+        // TEB+0x58 = ThreadLocalStoragePointer (array of pointers to TLS blocks)
+        uint64_t tls_ptr = reinterpret_cast<uint64_t>(out_tls_block.data());
+        std::memcpy(out_teb_block.data() + 0x50, &tls_ptr, sizeof(tls_ptr));
+        uint64_t tls_array_ptr = out_gs_base + 0x50;
+        std::memcpy(out_teb_block.data() + 0x58, &tls_array_ptr, sizeof(tls_array_ptr));
+    }
+
+    LOGI("Mapped PE %s: sections=%u, entry=0x%llx, gs_base=0x%llx",
+         loaded_path.c_str(), num_sections,
+         static_cast<unsigned long long>(out_entry_va),
+         static_cast<unsigned long long>(out_gs_base));
+    return true;
+}
+
 }  // namespace
+
+extern "C" void outlast_report_boot_milestone(const char* milestone) {
+    if (milestone == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_telemetry_mutex);
+        g_boot_milestone = milestone;
+    }
+    if (std::strstr(milestone, "Present") != nullptr) {
+        g_first_present_done.store(true, std::memory_order_release);
+    }
+    LOGI("UE3 Boot Milestone: %s", milestone);
+}
 
 extern "C" int32_t Game_Init(ANativeWindow* window,
                              const char* asset_root,
@@ -184,7 +329,35 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     g_fps_window_start = std::chrono::steady_clock::now();
     g_fps_window_frames = 0;
     g_frame_count.store(0, std::memory_order_relaxed);
+    g_first_present_done.store(false, std::memory_order_relaxed);
     g_running.store(true, std::memory_order_release);
+
+    g_game_thread = std::thread([resolved_root]() {
+        uint64_t entry_va = 0;
+        uint64_t gs_base = 0;
+        std::vector<uint8_t> tls_block;
+        std::vector<uint8_t> teb_block;
+        if (!map_pe_image_and_tls(resolved_root, entry_va, gs_base, tls_block, teb_block)) {
+            outlast_report_boot_milestone("PE map failed (OLGame.exe missing)");
+            return;
+        }
+
+        std::vector<uint8_t> guest_stack(2 * 1024 * 1024, 0);
+        static const char kCmdLine[] = "OLGame.exe -nosound -nomovies";
+        CPUContext ctx{};
+        ctx.rsp = reinterpret_cast<uint64_t>(guest_stack.data() + guest_stack.size() - 64) & ~0xFULL;
+        ctx.gs_base = gs_base;
+        ctx.rcx = outlast::OL_IMAGE_BASE;
+        ctx.rdx = 0;
+        ctx.r8 = reinterpret_cast<uint64_t>(kCmdLine);
+        ctx.r9 = 10;  // SW_SHOWDEFAULT
+
+        outlast_report_boot_milestone("WinMain entered");
+        const bool ok = outlast::g_func_table.dispatch(entry_va, &ctx);
+        LOGI("Lifted WinMain exited (dispatched=%d, rax=0x%llx)",
+             ok ? 1 : 0, static_cast<unsigned long long>(ctx.rax));
+    });
+
     LOGI("Game_Init complete (%ux%u @120Hz)", cfg.width, cfg.height);
     return 0;
 }
@@ -197,7 +370,8 @@ extern "C" void Game_TickFrame(double delta_seconds) {
 
     auto& backend = outlast::gfx::AdrenoVulkanBackend::instance();
     uint32_t img_idx = 0;
-    if (backend.is_initialized() && backend.has_swapchain() && backend.begin_frame(img_idx)) {
+    if (!g_first_present_done.load(std::memory_order_acquire) &&
+        backend.is_initialized() && backend.has_swapchain() && backend.begin_frame(img_idx)) {
         (void)backend.present_frame(img_idx);
     }
 
@@ -242,6 +416,9 @@ extern "C" void Game_Shutdown(void) {
         return;
     }
     LOGI("Game_Shutdown invoked");
+    if (g_game_thread.joinable()) {
+        g_game_thread.join();
+    }
     outlast::gfx::AdrenoVulkanBackend::instance().shutdown();
     outlast::shutdown_virtual_memory();
     if (g_window != nullptr) {
@@ -312,18 +489,20 @@ Java_com_outlast_recomp_MainActivity_nativeGetTelemetry(JNIEnv* env, jobject thi
     (void)thiz;
     std::string root;
     std::string drv;
+    std::string milestone;
     {
         std::lock_guard<std::mutex> lock(g_telemetry_mutex);
         root = g_mounted_root;
         drv = g_active_driver;
+        milestone = g_boot_milestone;
     }
     const uint64_t frames = g_frame_count.load(std::memory_order_relaxed);
     const uint32_t fps = g_fps.load(std::memory_order_relaxed);
-    char buf[256];
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "Outlast Recomp • %u FPS | Frames: %llu | %s | %s",
+                  "Outlast Recomp • %u FPS | Frames: %llu | %s | %s | Boot: %s",
                   fps, static_cast<unsigned long long>(frames),
-                  drv.c_str(), root.c_str());
+                  drv.c_str(), root.c_str(), milestone.c_str());
     return env->NewStringUTF(buf);
 }
 

@@ -22,18 +22,8 @@ constexpr uint32_t kInvalidMemoryType = UINT32_MAX;
 
 VkPresentModeKHR select_unlocked_present_mode(
     const std::vector<VkPresentModeKHR>& modes) noexcept {
-    // Prefer MAILBOX for unlocked 120Hz low-latency presentation on Adreno 810,
-    // falling back to FIFO_RELAXED, then guaranteed FIFO.
-    for (VkPresentModeKHR m : modes) {
-        if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
-            return m;
-        }
-    }
-    for (VkPresentModeKHR m : modes) {
-        if (m == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
-            return m;
-        }
-    }
+    (void)modes;
+    // Force FIFO_KHR (mode=2) for tear-free 120Hz vsync on Adreno 810.
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 

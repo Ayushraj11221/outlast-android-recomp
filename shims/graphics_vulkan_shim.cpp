@@ -2,9 +2,12 @@
 #include "shim_registry.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+
+extern "C" void outlast_report_boot_milestone(const char* milestone) __attribute__((weak));
 
 namespace outlast::shims::graphics {
 
@@ -25,7 +28,7 @@ void stub_s_ok(CPUContext* ctx) noexcept { ctx->rax = kS_OK; }
 
 // Minimal Win64 COM vtable layouts so lifted UE3 DirectX calls have valid vtable targets.
 struct ComVtableHeader {
-    uint64_t methods[24]{};
+    uint64_t methods[64]{};
 };
 
 struct D3D9Object {
@@ -160,6 +163,69 @@ void d3d9_Direct3DCreate9(CPUContext* ctx) noexcept {
     ctx->rax = reinterpret_cast<uint64_t>(&g_d3d9);
 }
 
+struct DXGISwapChainObject {
+    const ComVtableHeader* vtbl = nullptr;
+    uint32_t ref_count = 1;
+};
+
+std::atomic<bool> g_d3d11_frame_active{false};
+std::atomic<bool> g_logged_d3d11_draw{false};
+std::atomic<bool> g_logged_d3d11_present{false};
+uint32_t g_d3d11_image_index = 0;
+
+void report_milestone(const char* msg) noexcept {
+    if (outlast_report_boot_milestone != nullptr) {
+        outlast_report_boot_milestone(msg);
+    }
+}
+
+void ensure_d3d11_frame_begun() noexcept {
+    if (!g_d3d11_frame_active.load(std::memory_order_acquire)) {
+        auto& backend = AdrenoVulkanBackend::instance();
+        if (backend.is_initialized() && backend.has_swapchain() &&
+            backend.begin_frame(g_d3d11_image_index)) {
+            g_d3d11_frame_active.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void d3d11_ctx_draw(CPUContext* ctx) noexcept {
+    ensure_d3d11_frame_begun();
+    if (!g_logged_d3d11_draw.exchange(true, std::memory_order_acq_rel)) {
+        report_milestone("First D3D11 Draw");
+    }
+    ctx->rax = 0;
+}
+
+void dxgi_swapchain_present(CPUContext* ctx) noexcept {
+    ensure_d3d11_frame_begun();
+    if (g_d3d11_frame_active.exchange(false, std::memory_order_acq_rel)) {
+        (void)AdrenoVulkanBackend::instance().present_frame(g_d3d11_image_index);
+    }
+    if (!g_logged_d3d11_present.exchange(true, std::memory_order_acq_rel)) {
+        report_milestone("First D3D11 Present");
+    }
+    ctx->rax = kS_OK;
+}
+
+void dxgi_factory_create_swapchain(CPUContext* ctx) noexcept {
+    static const ComVtableHeader kSwapChainVtbl = []() {
+        ComVtableHeader v{};
+        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
+        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
+        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
+        v.methods[8] = reinterpret_cast<uint64_t>(&dxgi_swapchain_present);
+        v.methods[9] = reinterpret_cast<uint64_t>(&stub_s_ok);  // GetBuffer
+        return v;
+    }();
+    static DXGISwapChainObject g_swapchain{&kSwapChainVtbl, 1};
+    // IDXGIFactory::CreateSwapChain(this, pDevice, pDesc, ppSwapChain -> r9)
+    if (ctx->r9 != 0) {
+        mem_write<uint64_t>(ctx->r9, reinterpret_cast<uint64_t>(&g_swapchain));
+    }
+    ctx->rax = kS_OK;
+}
+
 void d3d11_CreateDevice(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDev11Vtbl = []() {
         ComVtableHeader v{};
@@ -168,10 +234,22 @@ void d3d11_CreateDevice(CPUContext* ctx) noexcept {
         v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
         return v;
     }();
+    static const ComVtableHeader kCtx11Vtbl = []() {
+        ComVtableHeader v{};
+        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
+        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
+        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
+        v.methods[12] = reinterpret_cast<uint64_t>(&d3d11_ctx_draw);  // DrawIndexed
+        v.methods[13] = reinterpret_cast<uint64_t>(&d3d11_ctx_draw);  // Draw
+        v.methods[50] = reinterpret_cast<uint64_t>(&stub_zero);       // ClearRenderTargetView
+        v.methods[51] = reinterpret_cast<uint64_t>(&stub_zero);       // ClearDepthStencilView
+        return v;
+    }();
     static D3D11DeviceObject g_dev11{&kDev11Vtbl, 1};
-    static D3D11ContextObject g_ctx11{&kDev11Vtbl, 1};
+    static D3D11ContextObject g_ctx11{&kCtx11Vtbl, 1};
 
     (void)AdrenoVulkanBackend::instance().initialize(nullptr, AdrenoConfig{});
+    report_milestone("D3D11CreateDevice/RHI init");
 
     // Win64 args: arg7=ppDevice ([rsp+0x38]), arg8=pFeatureLevel ([rsp+0x40]), arg9=ppImmediateContext ([rsp+0x48])
     if (ctx->rsp != 0) {
@@ -197,6 +275,7 @@ void dxgi_CreateDXGIFactory(CPUContext* ctx) noexcept {
         v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
         v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
         v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
+        v.methods[10] = reinterpret_cast<uint64_t>(&dxgi_factory_create_swapchain);
         return v;
     }();
     static DXGIFactoryObject g_factory{&kDxgiVtbl, 1};
