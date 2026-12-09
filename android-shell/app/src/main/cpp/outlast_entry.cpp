@@ -344,7 +344,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
 
         std::vector<uint8_t> guest_stack(2 * 1024 * 1024, 0);
         static const char kCmdLine[] = "OLGame.exe -nosound -nomovies";
-        CPUContext ctx{};
+        outlast::CPUContext ctx{};
         ctx.rsp = reinterpret_cast<uint64_t>(guest_stack.data() + guest_stack.size() - 64) & ~0xFULL;
         ctx.gs_base = gs_base;
         ctx.rcx = outlast::OL_IMAGE_BASE;
