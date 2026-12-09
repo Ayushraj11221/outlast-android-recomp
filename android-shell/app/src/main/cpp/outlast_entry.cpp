@@ -409,6 +409,12 @@ void write_iat_trace_line(const char* line) noexcept {
 }
 }  // namespace
 
+extern "C" void outlast_write_iat_trace_line(const char* line) noexcept {
+    if (line != nullptr) {
+        write_iat_trace_line(line);
+    }
+}
+
 extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
     g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
     outlast::LiftedFunc orig = nullptr;
@@ -874,9 +880,35 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     g_running.store(true, std::memory_order_release);
 
     g_game_thread = std::thread([resolved_root]() {
-        std::vector<uint8_t> guest_stack(2 * 1024 * 1024, 0);
-        const uint64_t stack_limit = reinterpret_cast<uint64_t>(guest_stack.data());
-        const uint64_t stack_base = reinterpret_cast<uint64_t>(guest_stack.data() + guest_stack.size());
+        constexpr size_t kGuestStackBytes = 8ULL * 1024ULL * 1024ULL;
+        const long raw_page = sysconf(_SC_PAGESIZE);
+        const size_t guard_bytes = (raw_page > 0) ? static_cast<size_t>(raw_page) : 4096ULL;
+        const size_t total_map_bytes = guard_bytes + kGuestStackBytes;
+        void* raw_map = mmap(nullptr, total_map_bytes, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw_map == MAP_FAILED) {
+            LOGW("Failed to mmap 8 MiB guest stack");
+            outlast_report_boot_milestone("Guest stack mmap failed");
+            return;
+        }
+        mprotect(raw_map, guard_bytes, PROT_NONE);
+        struct StackUnmapper {
+            void* ptr;
+            size_t len;
+            ~StackUnmapper() {
+                if (ptr != nullptr && ptr != MAP_FAILED) {
+                    munmap(ptr, len);
+                }
+            }
+        } stack_guard{raw_map, total_map_bytes};
+
+        uint8_t* stack_mem = static_cast<uint8_t*>(raw_map) + guard_bytes;
+        const uint64_t stack_limit = reinterpret_cast<uint64_t>(stack_mem);
+        const uint64_t stack_base = reinterpret_cast<uint64_t>(stack_mem + kGuestStackBytes);
+        LOGI("Allocated 8 MiB guest stack [0x%llx..0x%llx) with %zuB bottom guard page",
+             static_cast<unsigned long long>(stack_limit),
+             static_cast<unsigned long long>(stack_base),
+             guard_bytes);
 
         uint64_t entry_va = 0;
         uint64_t gs_base = 0;

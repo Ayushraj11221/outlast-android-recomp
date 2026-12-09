@@ -460,6 +460,192 @@ void crt_wcscat_s(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
+std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr) {
+    if (fmt == nullptr) {
+        return "";
+    }
+    std::string out;
+    size_t arg_idx = 0;
+    auto next_arg = [&]() -> uint64_t {
+        if (va_addr == 0) {
+            return 0;
+        }
+        const uint64_t v = mem_read<uint64_t>(va_addr + arg_idx * 8ULL);
+        ++arg_idx;
+        return v;
+    };
+
+    for (const char* p = fmt; *p != '\0'; ++p) {
+        if (*p != '%') {
+            out.push_back(*p);
+            continue;
+        }
+        const char* spec_start = p;
+        ++p;
+        if (*p == '%') {
+            out.push_back('%');
+            continue;
+        }
+        while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
+            ++p;
+        }
+        int dyn_width = 0;
+        bool has_dyn_width = false;
+        if (*p == '*') {
+            has_dyn_width = true;
+            dyn_width = static_cast<int>(next_arg());
+            ++p;
+        } else {
+            while (*p >= '0' && *p <= '9') ++p;
+        }
+        int dyn_prec = 0;
+        bool has_dyn_prec = false;
+        if (*p == '.') {
+            ++p;
+            if (*p == '*') {
+                has_dyn_prec = true;
+                dyn_prec = static_cast<int>(next_arg());
+                ++p;
+            } else {
+                while (*p >= '0' && *p <= '9') ++p;
+            }
+        }
+        bool is_long_long = false;
+        bool is_wide_mod = false;
+        bool is_short_mod = false;
+        if (p[0] == 'I' && p[1] == '6' && p[2] == '4') {
+            is_long_long = true;
+            p += 3;
+        } else if (p[0] == 'l' && p[1] == 'l') {
+            is_long_long = true;
+            p += 2;
+        } else if (*p == 'l') {
+            is_wide_mod = true;
+            ++p;
+        } else if (*p == 'h') {
+            is_short_mod = true;
+            ++p;
+        } else if (*p == 'z' || *p == 'I') {
+            is_long_long = true;
+            ++p;
+        }
+        const char conv = *p;
+        if (conv == '\0') {
+            out.append(spec_start);
+            break;
+        }
+        if (va_addr == 0) {
+            out.append(spec_start, static_cast<size_t>(p - spec_start + 1));
+            continue;
+        }
+        const uint64_t raw = next_arg();
+        char tmp[128];
+        if (conv == 's' || conv == 'S') {
+            const bool is_wide_str = (conv == 's') ? (wide_fmt ? !is_short_mod : is_wide_mod)
+                                                   : (wide_fmt ? is_short_mod : !is_wide_mod);
+            if (raw == 0) {
+                out.append("(null)");
+            } else if (is_wide_str) {
+                const uint16_t* ws = reinterpret_cast<const uint16_t*>(mem_translate(raw));
+                out.append(utf16_to_utf8(ws));
+            } else {
+                const char* ns = reinterpret_cast<const char*>(mem_translate(raw));
+                out.append(ns ? ns : "(null)");
+            }
+        } else if (conv == 'c' || conv == 'C') {
+            const uint32_t ch = static_cast<uint32_t>(raw & 0xFFFFU);
+            if (ch >= 0x20 && ch < 0x7F) {
+                out.push_back(static_cast<char>(ch));
+            } else {
+                out.push_back('?');
+            }
+        } else if (conv == 'd' || conv == 'i') {
+            if (is_long_long) {
+                std::snprintf(tmp, sizeof(tmp), "%lld", static_cast<long long>(static_cast<int64_t>(raw)));
+            } else {
+                std::snprintf(tmp, sizeof(tmp), "%d", static_cast<int>(static_cast<int32_t>(raw)));
+            }
+            out.append(tmp);
+        } else if (conv == 'u') {
+            if (is_long_long) {
+                std::snprintf(tmp, sizeof(tmp), "%llu", static_cast<unsigned long long>(raw));
+            } else {
+                std::snprintf(tmp, sizeof(tmp), "%u", static_cast<unsigned int>(raw));
+            }
+            out.append(tmp);
+        } else if (conv == 'x' || conv == 'X') {
+            const char* xfmt = is_long_long ? (conv == 'X' ? "%llX" : "%llx")
+                                            : (conv == 'X' ? "%X" : "%x");
+            if (is_long_long) {
+                std::snprintf(tmp, sizeof(tmp), xfmt, static_cast<unsigned long long>(raw));
+            } else {
+                std::snprintf(tmp, sizeof(tmp), xfmt, static_cast<unsigned int>(raw));
+            }
+            out.append(tmp);
+        } else if (conv == 'p') {
+            std::snprintf(tmp, sizeof(tmp), "0x%llx", static_cast<unsigned long long>(raw));
+            out.append(tmp);
+        } else if (conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G' || conv == 'e' || conv == 'E') {
+            double d = 0.0;
+            std::memcpy(&d, &raw, sizeof(d));
+            char ffmt[4] = {'%', conv, '\0', '\0'};
+            std::snprintf(tmp, sizeof(tmp), ffmt, d);
+            out.append(tmp);
+        } else {
+            (void)has_dyn_width;
+            (void)dyn_width;
+            (void)has_dyn_prec;
+            (void)dyn_prec;
+            out.append(spec_start, static_cast<size_t>(p - spec_start + 1));
+        }
+    }
+    return out;
+}
+
+void crt_vsnprintf_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const size_t count = static_cast<size_t>(ctx->r8);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r9));
+    const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
+    const std::string formatted = format_win64_va(fmt, false, va_addr);
+    trace_shim_msg("_vsnprintf_s", formatted);
+    if (dst != nullptr && cap > 0) {
+        const size_t limit = std::min(cap - 1, count);
+        const size_t n = std::min(formatted.size(), limit);
+        if (n > 0) {
+            std::memcpy(dst, formatted.data(), n);
+        }
+        dst[n] = '\0';
+        ctx->rax = static_cast<uint64_t>(n);
+    } else {
+        ctx->rax = 0;
+    }
+}
+
+void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
+    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const size_t count = static_cast<size_t>(ctx->r8);
+    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r9));
+    const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
+    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, va_addr);
+    trace_shim_msg("_vsnwprintf_s", formatted);
+    if (dst != nullptr && cap > 0) {
+        const size_t limit = std::min(cap - 1, count);
+        size_t n = 0;
+        for (unsigned char ch : formatted) {
+            if (n >= limit) break;
+            dst[n++] = static_cast<uint16_t>(ch);
+        }
+        dst[n] = 0;
+        ctx->rax = static_cast<uint64_t>(n);
+    } else {
+        ctx->rax = 0;
+    }
+}
+
 void crt_snprintf(CPUContext* ctx) noexcept {
     char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
     const size_t cap = static_cast<size_t>(ctx->rdx);
@@ -571,6 +757,8 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "wcscat_s", &crt_wcscat_s);
     register_shim("MSVCR100.DLL", "_snprintf", &crt_snprintf);
     register_shim("MSVCR100.DLL", "sprintf_s", &crt_sprintf_s);
+    register_shim("MSVCR100.DLL", "_vsnprintf_s", &crt_vsnprintf_s);
+    register_shim("MSVCR100.DLL", "_vsnwprintf_s", &crt_vsnwprintf_s);
 
     // Remaining MSVCR100 & MSVCP100 symbols registered as clean stubs
     static constexpr const char* kStubZeroSyms[] = {
@@ -582,7 +770,7 @@ void register_msvcr100_shims() {
         "modf", "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
         "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
         "_vsnprintf", "_wfopen_s", "fclose", "_set_abort_behavior",
-        "_vsnprintf_s", "_vsnwprintf_s", "__C_specific_handler", "wprintf",
+        "__C_specific_handler", "wprintf",
         "_wtoi64", "wcstoul", "swscanf_s",
         "qsort", "wcsncpy_s",
         "_wstrtime_s", "_wstrdate_s", "_wcsnicmp", "wcstod", "_wtof",

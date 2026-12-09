@@ -103,6 +103,22 @@ void GetKeyboardState(CPUContext* ctx) noexcept {
     ctx->rax = 1;
 }
 
+void MessageBoxA(CPUContext* ctx) noexcept {
+    const char* text = reinterpret_cast<const char*>(mem_translate(ctx->rdx));
+    const char* caption = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    std::string msg = std::string("[") + (caption ? caption : "") + "] " + (text ? text : "");
+    trace_shim_msg("MessageBoxA", msg);
+    ctx->rax = 1;  // IDOK
+}
+
+void MessageBoxW(CPUContext* ctx) noexcept {
+    const uint16_t* text_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->rdx));
+    const uint16_t* cap_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r8));
+    std::string msg = "[" + utf16_to_utf8(cap_w) + "] " + utf16_to_utf8(text_w);
+    trace_shim_msg("MessageBoxW", msg);
+    ctx->rax = 1;  // IDOK
+}
+
 void register_user32_shims() {
     register_shim("USER32.DLL", "GetSystemMetrics", &GetSystemMetrics);
     register_shim("USER32.DLL", "GetClientRect", &GetClientRect);
@@ -113,6 +129,8 @@ void register_user32_shims() {
     register_shim("USER32.DLL", "PeekMessageW", &PeekMessageW);
     register_shim("USER32.DLL", "GetMessageW", &GetMessageW);
     register_shim("USER32.DLL", "PostQuitMessage", &PostQuitMessage);
+    register_shim("USER32.DLL", "MessageBoxA", &MessageBoxA);
+    register_shim("USER32.DLL", "MessageBoxW", &MessageBoxW);
     register_shim("USER32.DLL", "GetCursorPos", &GetCursorPos);
     register_shim("USER32.DLL", "GetKeyboardState", &GetKeyboardState);
 
@@ -149,7 +167,7 @@ void register_user32_shims() {
         "DialogBoxParamW", "LoadIconW", "EndDialog", "SetForegroundWindow",
         "RegisterHotKey", "UnregisterHotKey", "GetClipboardData",
         "SetWindowLongW", "SetWindowLongPtrW", "ShowOwnedPopups",
-        "MessageBoxW", "SendInput", "GetDlgItem", "SetDlgItemTextW",
+        "SendInput", "GetDlgItem", "SetDlgItemTextW",
         "DefWindowProcW", "OpenClipboard", "EmptyClipboard",
         "SetClipboardData", "CloseClipboard", "UnregisterDeviceNotification",
         "RegisterDeviceNotificationW", "GetKeyboardLayout",

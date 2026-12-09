@@ -1101,6 +1101,23 @@ void SystemTimeToFileTime(CPUContext* ctx) noexcept {
     ctx->rax = 1;
 }
 
+void OutputDebugStringA(CPUContext* ctx) noexcept {
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    if (s != nullptr && s[0] != '\0') {
+        trace_shim_msg("OutputDebugStringA", s);
+    }
+    ctx->rax = 0;
+}
+
+void OutputDebugStringW(CPUContext* ctx) noexcept {
+    const uint16_t* ws = reinterpret_cast<const uint16_t*>(mem_translate(ctx->rcx));
+    const std::string s = utf16_to_utf8(ws);
+    if (!s.empty()) {
+        trace_shim_msg("OutputDebugStringW", s);
+    }
+    ctx->rax = 0;
+}
+
 void GetVersionExW(CPUContext* ctx) noexcept {
     if (ctx->rcx != 0) {
         mem_write<uint32_t>(ctx->rcx + 4, 6U);   // dwMajorVersion = 6 (Win7)
@@ -1249,7 +1266,8 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "WaitForMultipleObjectsEx", &stub_zero);
     register_shim("KERNEL32.DLL", "SetThreadPriority", &stub_one);
     register_shim("KERNEL32.DLL", "SetThreadIdealProcessor", &stub_zero);
-    register_shim("KERNEL32.DLL", "OutputDebugStringW", &stub_zero);
+    register_shim("KERNEL32.DLL", "OutputDebugStringA", &OutputDebugStringA);
+    register_shim("KERNEL32.DLL", "OutputDebugStringW", &OutputDebugStringW);
 }
 
 }  // namespace outlast::shims::kernel32
