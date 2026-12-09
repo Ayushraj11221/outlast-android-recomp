@@ -1,0 +1,214 @@
+name: Phase 5 - Full Recomp APK Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android-shell/**'
+      - 'lifter/**'
+      - 'runtime/**'
+      - 'shims/**'
+      - '.github/workflows/phase5-apk-build.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lift:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install pefile and capstone
+        run: python3 -m pip install --upgrade pip pefile capstone
+
+      - name: Ensure build/olgame_symbols.json exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f build/olgame_symbols.json ]; then
+            mkdir -p build
+            RUN_ID=$(gh run list --workflow=phase1-analyze.yml --status=success --limit=1 --json databaseId --jq '.[0].databaseId')
+            if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+              echo "::error::No successful phase1-analyze.yml run found."
+              exit 1
+            fi
+            gh run download "$RUN_ID" -n phase1-symbols-and-logs -D build/phase1_dl
+            mv build/phase1_dl/olgame_symbols.json build/olgame_symbols.json
+          fi
+
+      - name: Run full binary lift (127,889 functions, shard-size 200)
+        run: |
+          python3 lifter/pe_lifter.py \
+            --pe binaries/OLGame.exe \
+            --symbols build/olgame_symbols.json \
+            --out-dir lifter/out \
+            --shard-size 200 \
+            --runtime-init runtime/func_table_init.cpp
+          tar -czf build/lifted_sources.tar.gz lifter/out runtime/func_table_init.cpp
+
+      - name: Upload lifted C++ sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase5-lifted-sources
+          path: build/lifted_sources.tar.gz
+          retention-days: 1
+
+  compile-shards:
+    needs: lift
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+
+      - name: Restore ccache for group ${{ matrix.group }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-ccache-phase5-g${{ matrix.group }}-${{ hashFiles('runtime/cpu_context.h', 'lifter/pe_lifter.py') }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-phase5-g${{ matrix.group }}-
+            ${{ runner.os }}-ccache-phase3-g${{ matrix.group }}-
+
+      - name: Download lifted C++ sources
+        uses: actions/download-artifact@v4
+        with:
+          name: phase5-lifted-sources
+          path: build
+
+      - name: Extract lifted sources
+        run: tar -xzf build/lifted_sources.tar.gz
+
+      - name: Compile shard group ${{ matrix.group }} (-O1, -P 2)
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O1 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          export CXX CXXFLAGS
+          mkdir -p build/obj
+
+          ls -1 lifter/out/shard_*.cpp | sort | awk -v g="${{ matrix.group }}" '(NR - 1) % 4 == g { print }' > build/group_shards.txt
+          cat build/group_shards.txt | xargs -P 2 -I {} bash -c '
+            src="$1"
+            base=$(basename "$src" .cpp)
+            ccache "$CXX" $CXXFLAGS -c "$src" -o "build/obj/${base}.o"
+          ' _ {}
+
+          ccache -s
+          tar -cf "build/objs_g${{ matrix.group }}.tar" -C build/obj .
+
+      - name: Upload compiled shard objects (group ${{ matrix.group }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase5-objs-g${{ matrix.group }}
+          path: build/objs_g${{ matrix.group }}.tar
+          retention-days: 1
+
+  build-apk:
+    needs: [lift, compile-shards]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+
+      - name: Download lifted sources & compiled shard groups
+        uses: actions/download-artifact@v4
+        with:
+          path: build/artifacts
+
+      - name: Extract lifted sources and shard objects
+        run: |
+          tar -xzf build/artifacts/phase5-lifted-sources/lifted_sources.tar.gz
+          mkdir -p build/obj
+          for g in 0 1 2 3; do
+            tar -xf "build/artifacts/phase5-objs-g${g}/objs_g${g}.tar" -C build/obj
+          done
+
+      - name: Compile runtime, shims & entry (-O2) and link liboutlast.so
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          fi
+          CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          CXXFLAGS_O2="--target=aarch64-linux-android28 -std=c++20 -O2 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Werror -Wno-parentheses-equality -Wno-c++23-extensions"
+          CXXFLAGS_O1="--target=aarch64-linux-android28 -std=c++20 -O1 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          export CXX CXXFLAGS_O2 CXXFLAGS_O1
+
+          "$CXX" $CXXFLAGS_O1 -c runtime/func_table_init.cpp -o build/obj/func_table_init.o
+
+          {
+            find shims -maxdepth 1 -name '*.cpp'
+            echo "android-shell/app/src/main/cpp/outlast_entry.cpp"
+          } | xargs -P 2 -I {} bash -c '
+            src="$1"
+            base=$(basename "$src" .cpp)
+            "$CXX" $CXXFLAGS_O2 -c "$src" -o "build/obj/${base}.o"
+          ' _ {}
+
+          mkdir -p android-shell/app/src/main/jniLibs/arm64-v8a
+          ls -1 build/obj/*.o > build/objs.rsp
+          "$CXX" --target=aarch64-linux-android28 -shared \
+            -o android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so \
+            @build/objs.rsp -lvulkan -landroid -ldl -llog
+
+          ls -lh android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build signed debug APK
+        working-directory: android-shell
+        run: gradle assembleDebug --no-daemon
+
+      - name: Package Outlast-Android-Recomp-v0.1.apk
+        run: |
+          mkdir -p build/apk
+          cp android-shell/app/build/outputs/apk/debug/app-debug.apk build/apk/Outlast-Android-Recomp-v0.1.apk
+          ls -lh build/apk/Outlast-Android-Recomp-v0.1.apk
+
+      - name: Upload Outlast-Android-Recomp-v0.1.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: Outlast-Android-Recomp-v0.1.apk
+          path: build/apk/Outlast-Android-Recomp-v0.1.apk
+          if-no-files-found: error

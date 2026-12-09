@@ -2,11 +2,6 @@ name: Phase 4 - Adreno 810 Vulkan Graphics Build
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'shims/dxvk_adreno_backend.*'
-      - 'shims/graphics_vulkan_shim.cpp'
-      - '.github/workflows/phase4-vulkan-build.yml'
 
 permissions:
   contents: read
