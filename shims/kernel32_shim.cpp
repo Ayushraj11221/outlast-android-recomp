@@ -663,7 +663,8 @@ void set_asset_root(const char* root) noexcept {
 void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "CreateFileW", &CreateFileW);
     register_shim("KERNEL32.DLL", "ReadFile", &ReadFile);
-    register_shim("KERNEL32.DLL", "SetFilePointerEx", &SetFilePointerEx);
+    register_shim("KERNEL32.DLL", "SetFilePointer", &SetFilePointer);
+    register_shim("KERNEL32.DLL", "SetFilePointerEx", &SetFilePointer);
     register_shim("KERNEL32.DLL", "GetFileSizeEx", &GetFileSizeEx);
     register_shim("KERNEL32.DLL", "CloseHandle", &CloseHandle);
     register_shim("KERNEL32.DLL", "QueryPerformanceCounter", &QueryPerformanceCounter);
