@@ -474,22 +474,26 @@ def lift_instruction(
         return out
 
     if mnem == "ret":
-        out.append("    ctx->rsp += 8;")
+        if len(ops) == 1 and ops[0].type == X86_OP_IMM:
+            imm = ops[0].imm & 0xFFFF
+            out.append(f"    ctx->rsp += {8 + imm}ULL;")
+        else:
+            out.append("    ctx->rsp += 8;")
         out.append("    return;")
         return out
 
     if mnem == "push" and len(ops) == 1:
         val = read_op(insn, ops[0], 8)
         if val is not None:
-            out.append("    ctx->rsp -= 8;")
-            out.append(f"    outlast::mem_write<uint64_t>(ctx->rsp, static_cast<uint64_t>({val}));")
+            out.append(f"    {{ const uint64_t _pv = static_cast<uint64_t>({val}); ctx->rsp -= 8; outlast::mem_write<uint64_t>(ctx->rsp, _pv); }}")
             return out
 
     if mnem == "pop" and len(ops) == 1:
         dst = write_op(insn, ops[0], "outlast::mem_read<uint64_t>(ctx->rsp)")
         if dst is not None:
             out.append(f"    {dst}")
-            out.append("    ctx->rsp += 8;")
+            if not (ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) == "rsp"):
+                out.append("    ctx->rsp += 8;")
             return out
 
     if mnem in ("mov", "movabs") and len(ops) == 2:
@@ -826,8 +830,11 @@ def lift_instruction(
         return out
 
     if mnem == "call" and len(ops) == 1:
+        ret_va = insn.address + insn.size
         if ops[0].type == X86_OP_IMM:
             target = ops[0].imm & 0xFFFFFFFFFFFFFFFF
+            out.append("    ctx->rsp -= 8;")
+            out.append(f"    outlast::mem_write<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL);")
             if target in known_funcs:
                 out.append(f"    {func_symbol(target)}(ctx);")
             else:
@@ -835,7 +842,7 @@ def lift_instruction(
             return out
         target_expr = read_op(insn, ops[0])
         if target_expr is not None:
-            out.append(f"    outlast::dispatch_indirect_call(static_cast<uint64_t>({target_expr}), ctx);")
+            out.append(f"    {{ const uint64_t _target = static_cast<uint64_t>({target_expr}); ctx->rsp -= 8; outlast::mem_write<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL); outlast::dispatch_indirect_call(_target, ctx); }}")
             return out
 
     if mnem == "jmp" and len(ops) == 1:

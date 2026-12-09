@@ -209,6 +209,8 @@ void crt_cexit(CPUContext* ctx) noexcept {
     }
     for (auto it = funcs.rbegin(); it != funcs.rend(); ++it) {
         if (*it != 0) {
+            ctx->rsp -= 8;
+            mem_write<uint64_t>(ctx->rsp, 0ULL);
             dispatch_indirect_call(*it, ctx);
         }
     }
@@ -264,6 +266,8 @@ void crt_initterm(CPUContext* ctx) noexcept {
             if (fn_va != 0) {
                 const uint64_t saved_rcx = ctx->rcx;
                 const uint64_t saved_rdx = ctx->rdx;
+                ctx->rsp -= 8;
+                mem_write<uint64_t>(ctx->rsp, 0ULL);
                 dispatch_indirect_call(fn_va, ctx);
                 ctx->rcx = saved_rcx;
                 ctx->rdx = saved_rdx;
@@ -291,6 +295,8 @@ void crt_initterm_e(CPUContext* ctx) noexcept {
                 const uint64_t saved_rcx = ctx->rcx;
                 const uint64_t saved_rdx = ctx->rdx;
                 ctx->rax = 0;
+                ctx->rsp -= 8;
+                mem_write<uint64_t>(ctx->rsp, 0ULL);
                 dispatch_indirect_call(fn_va, ctx);
                 ctx->rcx = saved_rcx;
                 ctx->rdx = saved_rdx;

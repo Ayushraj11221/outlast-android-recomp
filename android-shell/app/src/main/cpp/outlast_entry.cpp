@@ -438,6 +438,9 @@ extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noe
     } else if (c != nullptr) {
         c->rax = 0;
     }
+    if (c != nullptr) {
+        c->rsp += 8;
+    }
 }
 
 bool map_pe_image_and_tls(const std::string& asset_root,
@@ -889,6 +892,8 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         outlast::g_tls_teb_base = reinterpret_cast<uint8_t*>(gs_base);
         outlast::CPUContext ctx{};
         ctx.rsp = (stack_base - 64) & ~0xFULL;
+        ctx.rsp -= 8;  // Win64 ABI return address slot (popped by WinMain's ret)
+        outlast::mem_write<uint64_t>(ctx.rsp, 0ULL);
         ctx.gs_base = gs_base;
         ctx.rcx = outlast::OL_IMAGE_BASE;
         ctx.rdx = 0;

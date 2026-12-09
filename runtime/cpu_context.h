@@ -302,7 +302,13 @@ inline void register_lifted_func(uint64_t va, LiftedFunc fn) noexcept {
 }
 
 inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept {
-    return g_func_table.dispatch(target_va, ctx);
+    if (g_func_table.dispatch(target_va, ctx)) {
+        return true;
+    }
+    if (ctx != nullptr) {
+        ctx->rsp += 8;
+    }
+    return false;
 }
 
 }  // namespace outlast
