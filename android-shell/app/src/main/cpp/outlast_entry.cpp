@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,8 +15,10 @@
 #include <jni.h>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
+#include <ucontext.h>
 #include <vector>
 
 #ifdef __ANDROID__
@@ -59,10 +62,48 @@ std::mutex g_telemetry_mutex;
 std::string g_mounted_root = "/sdcard/Download/Outlast";
 std::string g_active_driver = "libvulkan.so";
 std::string g_boot_milestone = "Init";
+char g_last_milestone_cstr[128] = "Init";
+char g_crash_hud[192] = "";
+std::atomic<bool> g_has_crash{false};
 std::atomic<bool> g_first_present_done{false};
 std::thread g_game_thread;
 auto g_fps_window_start = std::chrono::steady_clock::now();
 uint64_t g_fps_window_frames = 0;
+
+void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
+    const uint64_t fault_addr = (info != nullptr)
+                                    ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->si_addr))
+                                    : 0ULL;
+    uint64_t pc = 0;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (uctx != nullptr) {
+        pc = static_cast<uint64_t>(reinterpret_cast<const ucontext_t*>(uctx)->uc_mcontext.pc);
+    }
+#else
+    (void)uctx;
+#endif
+    std::snprintf(g_crash_hud, sizeof(g_crash_hud),
+                  "CRASH sig=%d fault=0x%llx pc=0x%llx (%s)",
+                  sig,
+                  static_cast<unsigned long long>(fault_addr),
+                  static_cast<unsigned long long>(pc),
+                  g_last_milestone_cstr);
+    g_has_crash.store(true, std::memory_order_release);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", "%s", g_crash_hud);
+#endif
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+
+void install_crash_handler() noexcept {
+    struct sigaction sa{};
+    sa.sa_sigaction = &crash_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+}
 
 bool dir_exists(const char* path) noexcept {
     if (path == nullptr || path[0] == '\0') {
@@ -139,10 +180,11 @@ int16_t norm_to_i16(float v) noexcept {
 }
 
 bool map_pe_image_and_tls(const std::string& asset_root,
+                          uint64_t stack_base,
+                          uint64_t stack_limit,
                           uint64_t& out_entry_va,
                           uint64_t& out_gs_base,
-                          std::vector<uint8_t>& out_tls_block,
-                          std::vector<uint8_t>& out_teb_block) noexcept {
+                          std::vector<uint8_t>& out_tls_block) noexcept {
     out_entry_va = 0;
     out_gs_base = 0;
 
@@ -231,9 +273,27 @@ bool map_pe_image_and_tls(const std::string& asset_root,
 
     out_entry_va = outlast::OL_IMAGE_BASE + entry_rva;
 
-    // Set up minimal Win64 TEB + TLS slot 0
-    out_teb_block.assign(4096, 0);
-    out_gs_base = reinterpret_cast<uint64_t>(out_teb_block.data());
+    // Set up page-aligned Win64 TEB, PEB, RTL_USER_PROCESS_PARAMETERS, and 64-slot TLS array
+    auto alloc_page = []() noexcept -> uint8_t* {
+        void* p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return (p != MAP_FAILED) ? static_cast<uint8_t*>(p) : nullptr;
+    };
+    uint8_t* teb = alloc_page();
+    uint8_t* peb = alloc_page();
+    uint8_t* proc_params = alloc_page();
+    uint8_t* tls_slots = alloc_page();
+    if (teb == nullptr || peb == nullptr || proc_params == nullptr || tls_slots == nullptr) {
+        LOGW("Failed to mmap Win64 TEB/PEB/TLS pages");
+        return false;
+    }
+
+    const uint64_t teb_va = reinterpret_cast<uint64_t>(teb);
+    const uint64_t peb_va = reinterpret_cast<uint64_t>(peb);
+    const uint64_t params_va = reinterpret_cast<uint64_t>(proc_params);
+    const uint64_t tls_slots_va = reinterpret_cast<uint64_t>(tls_slots);
+    out_gs_base = teb_va;
+
     if (tls_dir_rva != 0 && tls_dir_rva + 40 <= outlast::g_mem_span) {
         const uint8_t* tls_dir = outlast::g_mem_base + tls_dir_rva;
         uint64_t start_va = 0;
@@ -250,17 +310,31 @@ bool map_pe_image_and_tls(const std::string& asset_root,
         if (index_va != 0) {
             outlast::mem_write<uint32_t>(index_va, 0);
         }
-        // TEB+0x58 = ThreadLocalStoragePointer (array of pointers to TLS blocks)
-        uint64_t tls_ptr = reinterpret_cast<uint64_t>(out_tls_block.data());
-        std::memcpy(out_teb_block.data() + 0x50, &tls_ptr, sizeof(tls_ptr));
-        uint64_t tls_array_ptr = out_gs_base + 0x50;
-        std::memcpy(out_teb_block.data() + 0x58, &tls_array_ptr, sizeof(tls_array_ptr));
+        const uint64_t tls0_va = reinterpret_cast<uint64_t>(out_tls_block.data());
+        std::memcpy(tls_slots, &tls0_va, sizeof(tls0_va));
     }
 
-    LOGI("Mapped PE %s: sections=%u, entry=0x%llx, gs_base=0x%llx",
+    // Populate Win64 TEB
+    const uint64_t pid = 1000ULL;
+    const uint64_t tid = 1001ULL;
+    std::memcpy(teb + 0x08, &stack_base, sizeof(stack_base));
+    std::memcpy(teb + 0x10, &stack_limit, sizeof(stack_limit));
+    std::memcpy(teb + 0x30, &teb_va, sizeof(teb_va));       // NtCurrentTeb() Self
+    std::memcpy(teb + 0x40, &pid, sizeof(pid));             // ClientId.UniqueProcess
+    std::memcpy(teb + 0x48, &tid, sizeof(tid));             // ClientId.UniqueThread
+    std::memcpy(teb + 0x58, &tls_slots_va, sizeof(tls_slots_va));  // ThreadLocalStoragePointer (64-slot array)
+    std::memcpy(teb + 0x60, &peb_va, sizeof(peb_va));       // ProcessEnvironmentBlock
+
+    // Populate Win64 PEB
+    const uint64_t img_base = outlast::OL_IMAGE_BASE;
+    std::memcpy(peb + 0x10, &img_base, sizeof(img_base));   // ImageBaseAddress
+    std::memcpy(peb + 0x20, &params_va, sizeof(params_va)); // ProcessParameters
+
+    LOGI("Mapped PE %s: sections=%u, entry=0x%llx, teb=0x%llx, peb=0x%llx",
          loaded_path.c_str(), num_sections,
          static_cast<unsigned long long>(out_entry_va),
-         static_cast<unsigned long long>(out_gs_base));
+         static_cast<unsigned long long>(teb_va),
+         static_cast<unsigned long long>(peb_va));
     return true;
 }
 
@@ -273,6 +347,7 @@ extern "C" void outlast_report_boot_milestone(const char* milestone) {
     {
         std::lock_guard<std::mutex> lock(g_telemetry_mutex);
         g_boot_milestone = milestone;
+        std::snprintf(g_last_milestone_cstr, sizeof(g_last_milestone_cstr), "%s", milestone);
     }
     if (std::strstr(milestone, "Present") != nullptr) {
         g_first_present_done.store(true, std::memory_order_release);
@@ -290,6 +365,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     }
 
     LOGI("Game_Init starting (%ux%u, window=%p)", width, height, static_cast<void*>(window));
+    install_crash_handler();
     preload_vulkan_driver(vulkan_driver_path);
 
     const std::string resolved_root = detect_asset_root(asset_root);
@@ -333,19 +409,22 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     g_running.store(true, std::memory_order_release);
 
     g_game_thread = std::thread([resolved_root]() {
+        std::vector<uint8_t> guest_stack(2 * 1024 * 1024, 0);
+        const uint64_t stack_limit = reinterpret_cast<uint64_t>(guest_stack.data());
+        const uint64_t stack_base = reinterpret_cast<uint64_t>(guest_stack.data() + guest_stack.size());
+
         uint64_t entry_va = 0;
         uint64_t gs_base = 0;
         std::vector<uint8_t> tls_block;
-        std::vector<uint8_t> teb_block;
-        if (!map_pe_image_and_tls(resolved_root, entry_va, gs_base, tls_block, teb_block)) {
+        if (!map_pe_image_and_tls(resolved_root, stack_base, stack_limit,
+                                  entry_va, gs_base, tls_block)) {
             outlast_report_boot_milestone("PE map failed (OLGame.exe missing)");
             return;
         }
 
-        std::vector<uint8_t> guest_stack(2 * 1024 * 1024, 0);
         static const char kCmdLine[] = "OLGame.exe -nosound -nomovies";
         outlast::CPUContext ctx{};
-        ctx.rsp = reinterpret_cast<uint64_t>(guest_stack.data() + guest_stack.size() - 64) & ~0xFULL;
+        ctx.rsp = (stack_base - 64) & ~0xFULL;
         ctx.gs_base = gs_base;
         ctx.rcx = outlast::OL_IMAGE_BASE;
         ctx.rdx = 0;
@@ -498,6 +577,9 @@ Java_com_outlast_recomp_MainActivity_nativeGetTelemetry(JNIEnv* env, jobject thi
     }
     const uint64_t frames = g_frame_count.load(std::memory_order_relaxed);
     const uint32_t fps = g_fps.load(std::memory_order_relaxed);
+    if (g_has_crash.load(std::memory_order_acquire)) {
+        return env->NewStringUTF(g_crash_hud);
+    }
     char buf[320];
     std::snprintf(buf, sizeof(buf),
                   "Outlast Recomp • %u FPS | Frames: %llu | %s | %s | Boot: %s",
