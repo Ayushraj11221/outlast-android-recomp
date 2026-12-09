@@ -834,8 +834,10 @@ void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
 }
 
 void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
-    if (ctx->rdx > 0 && ctx->r8 != 0) {
-        mem_write<uint64_t>(ctx->r8, 0ULL);
+    const uint32_t frames_to_capture = static_cast<uint32_t>(ctx->rdx);
+    if (frames_to_capture > 0 && ctx->r8 != 0) {
+        const size_t n = std::min<size_t>(frames_to_capture, 256U);
+        std::memset(mem_translate(ctx->r8), 0, n * sizeof(uint64_t));
     }
     if (ctx->r9 != 0) {
         mem_write<uint32_t>(ctx->r9, 0U);

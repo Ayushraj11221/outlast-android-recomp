@@ -1,4 +1,5 @@
 #include "shim_registry.h"
+#include "win64_abi.h"
 
 #include <algorithm>
 #include <array>
@@ -395,69 +396,137 @@ void crt_stricmp(CPUContext* ctx) noexcept {
     ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(::strcasecmp(a ? a : "", b ? b : "")));
 }
 
-void crt_wcsncmp(CPUContext* ctx) noexcept {
-    const wchar_t* a = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
-    const wchar_t* b = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rdx));
-    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(
-        std::wcsncmp(a ? a : L"", b ? b : L"", static_cast<size_t>(ctx->r8))));
+using outlast::win64::WCHAR;
+using outlast::win64::win64_wrap;
+
+int w16_ncmp(const WCHAR* a, const WCHAR* b, size_t n) noexcept {
+    if (!a) a = u"";
+    if (!b) b = u"";
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i] || a[i] == 0) {
+            return static_cast<int>(a[i]) - static_cast<int>(b[i]);
+        }
+    }
+    return 0;
 }
 
-void crt_wcschr(CPUContext* ctx) noexcept {
-    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
-    const wchar_t* res = (s != nullptr) ? std::wcschr(s, static_cast<wchar_t>(ctx->rdx)) : nullptr;
-    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+const WCHAR* w16_chr(const WCHAR* s, uint32_t ch) noexcept {
+    if (!s) return nullptr;
+    const WCHAR target = static_cast<WCHAR>(ch);
+    for (; *s != 0; ++s) {
+        if (*s == target) return s;
+    }
+    return (target == 0) ? s : nullptr;
 }
 
-void crt_wcsrchr(CPUContext* ctx) noexcept {
-    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
-    const wchar_t* res = (s != nullptr) ? std::wcsrchr(s, static_cast<wchar_t>(ctx->rdx)) : nullptr;
-    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+const WCHAR* w16_rchr(const WCHAR* s, uint32_t ch) noexcept {
+    if (!s) return nullptr;
+    const WCHAR target = static_cast<WCHAR>(ch);
+    const WCHAR* last = nullptr;
+    for (; *s != 0; ++s) {
+        if (*s == target) last = s;
+    }
+    return (target == 0) ? s : last;
 }
 
-void crt_wcsstr(CPUContext* ctx) noexcept {
-    const wchar_t* a = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
-    const wchar_t* b = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rdx));
-    const wchar_t* res = (a != nullptr && b != nullptr) ? std::wcsstr(a, b) : nullptr;
-    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res));
+const WCHAR* w16_str(const WCHAR* a, const WCHAR* b) noexcept {
+    if (!a || !b) return nullptr;
+    if (*b == 0) return a;
+    for (; *a != 0; ++a) {
+        const WCHAR* pa = a;
+        const WCHAR* pb = b;
+        while (*pa != 0 && *pb != 0 && *pa == *pb) {
+            ++pa;
+            ++pb;
+        }
+        if (*pb == 0) return a;
+    }
+    return nullptr;
 }
 
-void crt_wcsnlen(CPUContext* ctx) noexcept {
-    const wchar_t* s = reinterpret_cast<const wchar_t*>(mem_translate(ctx->rcx));
-    const size_t max_len = static_cast<size_t>(ctx->rdx);
+size_t w16_nlen(const WCHAR* s, size_t max_len) noexcept {
     size_t len = 0;
-    while (s != nullptr && len < max_len && s[len] != L'\0') {
+    while (s != nullptr && len < max_len && s[len] != 0) {
         ++len;
     }
-    ctx->rax = static_cast<uint64_t>(len);
+    return len;
 }
 
-void crt_wcscpy_s(CPUContext* ctx) noexcept {
-    wchar_t* dst = reinterpret_cast<wchar_t*>(mem_translate(ctx->rcx));
-    const size_t cap = static_cast<size_t>(ctx->rdx);
-    const wchar_t* src = reinterpret_cast<const wchar_t*>(mem_translate(ctx->r8));
+int w16_cpy_s(WCHAR* dst, size_t cap, const WCHAR* src) noexcept {
     if (dst != nullptr && cap > 0) {
+        size_t i = 0;
         if (src != nullptr) {
-            std::wcsncpy(dst, src, cap - 1);
-            dst[cap - 1] = L'\0';
-        } else {
-            dst[0] = L'\0';
+            while (i + 1 < cap && src[i] != 0) {
+                dst[i] = src[i];
+                ++i;
+            }
         }
+        dst[i] = 0;
     }
-    ctx->rax = 0;
+    return 0;
 }
 
-void crt_wcscat_s(CPUContext* ctx) noexcept {
-    wchar_t* dst = reinterpret_cast<wchar_t*>(mem_translate(ctx->rcx));
-    const size_t cap = static_cast<size_t>(ctx->rdx);
-    const wchar_t* src = reinterpret_cast<const wchar_t*>(mem_translate(ctx->r8));
+int w16_cat_s(WCHAR* dst, size_t cap, const WCHAR* src) noexcept {
     if (dst != nullptr && src != nullptr && cap > 0) {
-        size_t cur = 0;
-        while (cur < cap && dst[cur] != L'\0') ++cur;
-        if (cur + 1 < cap) {
-            std::wcsncat(dst, src, cap - cur - 1);
+        size_t cur = w16_nlen(dst, cap);
+        while (cur + 1 < cap && *src != 0) {
+            dst[cur++] = *src++;
+        }
+        if (cur < cap) dst[cur] = 0;
+    }
+    return 0;
+}
+
+int w16_ncpy_s(WCHAR* dst, size_t cap, const WCHAR* src, size_t count) noexcept {
+    if (dst != nullptr && cap > 0) {
+        const size_t limit = std::min(cap - 1, count);
+        size_t i = 0;
+        if (src != nullptr) {
+            while (i < limit && src[i] != 0) {
+                dst[i] = src[i];
+                ++i;
+            }
+        }
+        dst[i] = 0;
+    }
+    return 0;
+}
+
+int w16_ncat_s(WCHAR* dst, size_t cap, const WCHAR* src, size_t count) noexcept {
+    if (dst != nullptr && src != nullptr && cap > 0) {
+        size_t cur = w16_nlen(dst, cap);
+        size_t copied = 0;
+        while (cur + 1 < cap && copied < count && src[copied] != 0) {
+            dst[cur++] = src[copied++];
+        }
+        if (cur < cap) dst[cur] = 0;
+    }
+    return 0;
+}
+
+int w16_icmp(const WCHAR* a, const WCHAR* b) noexcept {
+    if (!a) a = u"";
+    if (!b) b = u"";
+    for (size_t i = 0;; ++i) {
+        const WCHAR ca = (a[i] >= u'A' && a[i] <= u'Z') ? static_cast<WCHAR>(a[i] + 32) : a[i];
+        const WCHAR cb = (b[i] >= u'A' && b[i] <= u'Z') ? static_cast<WCHAR>(b[i] + 32) : b[i];
+        if (ca != cb || ca == 0) {
+            return static_cast<int>(ca) - static_cast<int>(cb);
         }
     }
-    ctx->rax = 0;
+}
+
+int w16_nicmp(const WCHAR* a, const WCHAR* b, size_t n) noexcept {
+    if (!a) a = u"";
+    if (!b) b = u"";
+    for (size_t i = 0; i < n; ++i) {
+        const WCHAR ca = (a[i] >= u'A' && a[i] <= u'Z') ? static_cast<WCHAR>(a[i] + 32) : a[i];
+        const WCHAR cb = (b[i] >= u'A' && b[i] <= u'Z') ? static_cast<WCHAR>(b[i] + 32) : b[i];
+        if (ca != cb || ca == 0) {
+            return static_cast<int>(ca) - static_cast<int>(cb);
+        }
+    }
+    return 0;
 }
 
 std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
@@ -552,8 +621,8 @@ std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
             if (raw == 0) {
                 out.append("(null)");
             } else if (is_wide_str) {
-                const uint16_t* ws = reinterpret_cast<const uint16_t*>(mem_translate(raw));
-                out.append(utf16_to_utf8(ws));
+                const WCHAR* ws = reinterpret_cast<const WCHAR*>(mem_translate(raw));
+                out.append(outlast::win64::utf16_to_utf8(ws));
             } else {
                 const char* ns = reinterpret_cast<const char*>(mem_translate(raw));
                 out.append(ns ? ns : "(null)");
@@ -623,19 +692,15 @@ void write_narrow_buf(CPUContext* ctx, char* dst, size_t cap, size_t count,
     }
 }
 
-void write_wide_buf(CPUContext* ctx, uint16_t* dst, size_t cap, size_t count,
+void write_wide_buf(CPUContext* ctx, WCHAR* dst, size_t cap, size_t count,
                     const std::string& formatted) noexcept {
     if (dst != nullptr && cap > 0) {
         const size_t limit = std::min(cap - 1, count);
-        size_t n = 0;
-        for (unsigned char ch : formatted) {
-            if (n >= limit) break;
-            dst[n++] = static_cast<uint16_t>(ch);
-        }
-        dst[n] = 0;
-        ctx->rax = static_cast<uint64_t>(n);
+        const size_t total = outlast::win64::utf8_to_utf16(formatted, dst, limit + 1);
+        ctx->rax = static_cast<uint64_t>(std::min(total, limit));
     } else {
-        ctx->rax = static_cast<uint64_t>(formatted.size());
+        const size_t total = outlast::win64::utf8_to_utf16(formatted, nullptr, 0);
+        ctx->rax = static_cast<uint64_t>(total);
     }
 }
 
@@ -651,12 +716,12 @@ void crt_vsnprintf_s(CPUContext* ctx) noexcept {
 }
 
 void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
-    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    WCHAR* dst = reinterpret_cast<WCHAR*>(mem_translate(ctx->rcx));
     const size_t cap = static_cast<size_t>(ctx->rdx);
     const size_t count = static_cast<size_t>(ctx->r8);
-    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r9));
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r9));
     const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
-    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, va_addr);
     trace_shim_msg("_vsnwprintf_s", formatted);
     write_wide_buf(ctx, dst, cap, count, formatted);
@@ -672,24 +737,52 @@ void crt_vsnprintf(CPUContext* ctx) noexcept {
 }
 
 void crt_vsnwprintf(CPUContext* ctx) noexcept {
-    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    WCHAR* dst = reinterpret_cast<WCHAR*>(mem_translate(ctx->rcx));
     const size_t count = static_cast<size_t>(ctx->rdx);
-    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r8));
-    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r8));
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->r9);
     trace_shim_msg("_vsnwprintf", formatted);
     write_wide_buf(ctx, dst, count, count, formatted);
 }
 
 void crt_swprintf_s(CPUContext* ctx) noexcept {
-    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    WCHAR* dst = reinterpret_cast<WCHAR*>(mem_translate(ctx->rcx));
     const size_t cap = static_cast<size_t>(ctx->rdx);
-    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r8));
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r8));
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
-    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, true, ctx->r9);
     trace_shim_msg("swprintf_s", formatted);
     write_wide_buf(ctx, dst, cap, cap, formatted);
+}
+
+void crt_snwprintf_s(CPUContext* ctx) noexcept {
+    WCHAR* dst = reinterpret_cast<WCHAR*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const size_t count = static_cast<size_t>(ctx->r8);
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r9));
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va);
+    trace_shim_msg("_snwprintf_s", formatted);
+    write_wide_buf(ctx, dst, cap, count, formatted);
+}
+
+void crt_vscwprintf(CPUContext* ctx) noexcept {
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->rcx));
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->rdx);
+    write_wide_buf(ctx, nullptr, 0, 0, formatted);
+}
+
+void crt_scwprintf(CPUContext* ctx) noexcept {
+    const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->rcx));
+    const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    // Note: Win64 varargs start in rdx, r8, r9, then stack; pass rdx as inline_arg0 for 1st arg.
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, true, ctx->rdx);
+    write_wide_buf(ctx, nullptr, 0, 0, formatted);
 }
 
 void crt_snprintf(CPUContext* ctx) noexcept {
@@ -793,22 +886,30 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "strcat_s", &crt_strcat_s);
     register_shim("MSVCR100.DLL", "strncpy_s", &crt_strncpy_s);
     register_shim("MSVCR100.DLL", "_stricmp", &crt_stricmp);
-    register_shim("MSVCR100.DLL", "wcsncmp", &crt_wcsncmp);
-    register_shim("MSVCR100.DLL", "wcschr", &crt_wcschr);
-    register_shim("MSVCR100.DLL", "wcsrchr", &crt_wcsrchr);
-    register_shim("MSVCR100.DLL", "wcsstr", &crt_wcsstr);
-    register_shim("MSVCR100.DLL", "wcsnlen", &crt_wcsnlen);
-    register_shim("MSVCR100.DLL", "wcscpy_s", &crt_wcscpy_s);
-    register_shim("MSVCR100.DLL", "wcscat_s", &crt_wcscat_s);
+    register_shim("MSVCR100.DLL", "wcsncmp", &win64_wrap<w16_ncmp>);
+    register_shim("MSVCR100.DLL", "wcschr", &win64_wrap<w16_chr>);
+    register_shim("MSVCR100.DLL", "wcsrchr", &win64_wrap<w16_rchr>);
+    register_shim("MSVCR100.DLL", "wcsstr", &win64_wrap<w16_str>);
+    register_shim("MSVCR100.DLL", "wcsnlen", &win64_wrap<w16_nlen>);
+    register_shim("MSVCR100.DLL", "wcscpy_s", &win64_wrap<w16_cpy_s>);
+    register_shim("MSVCR100.DLL", "wcscat_s", &win64_wrap<w16_cat_s>);
+    register_shim("MSVCR100.DLL", "wcsncpy_s", &win64_wrap<w16_ncpy_s>);
+    register_shim("MSVCR100.DLL", "wcsncat_s", &win64_wrap<w16_ncat_s>);
+    register_shim("MSVCR100.DLL", "_wcsicmp", &win64_wrap<w16_icmp>);
+    register_shim("MSVCR100.DLL", "_wcsnicmp", &win64_wrap<w16_nicmp>);
     register_shim("MSVCR100.DLL", "_snprintf", &crt_snprintf);
     register_shim("MSVCR100.DLL", "sprintf", &crt_sprintf);
     register_shim("MSVCR100.DLL", "sprintf_s", &crt_sprintf_s);
     register_shim("MSVCR100.DLL", "swprintf_s", &crt_swprintf_s);
+    register_shim("MSVCR100.DLL", "_snwprintf_s", &crt_snwprintf_s);
     register_shim("MSVCR100.DLL", "vswprintf_s", &crt_vsnwprintf);
+    register_shim("MSVCR100.DLL", "vswprintf", &crt_vsnwprintf);
     register_shim("MSVCR100.DLL", "_vsnprintf", &crt_vsnprintf);
     register_shim("MSVCR100.DLL", "_vsnwprintf", &crt_vsnwprintf);
     register_shim("MSVCR100.DLL", "_vsnprintf_s", &crt_vsnprintf_s);
     register_shim("MSVCR100.DLL", "_vsnwprintf_s", &crt_vsnwprintf_s);
+    register_shim("MSVCR100.DLL", "_scwprintf", &crt_scwprintf);
+    register_shim("MSVCR100.DLL", "_vscwprintf", &crt_vscwprintf);
 
     // Remaining MSVCR100 & MSVCP100 symbols registered as clean stubs
     static constexpr const char* kStubZeroSyms[] = {
@@ -822,11 +923,11 @@ void register_msvcr100_shims() {
         "_wfopen_s", "fclose", "_set_abort_behavior",
         "__C_specific_handler", "wprintf",
         "_wtoi64", "wcstoul", "swscanf_s",
-        "qsort", "wcsncpy_s",
-        "_wstrtime_s", "_wstrdate_s", "_wcsnicmp", "wcstod", "_wtof",
+        "qsort",
+        "_wstrtime_s", "_wstrdate_s", "wcstod", "_wtof",
         "_wstat64i32", "_gmtime64_s",
         "_wutime64", "_CxxThrowException", "ldexp", "__CxxFrameHandler3",
-        "_wtoi", "_wcsicmp", "frexp",
+        "_wtoi", "frexp",
         "iswpunct",
         "_set_invalid_parameter_handler", "fgets", "fflush",
         "_set_purecall_handler", "printf", "_XcptFilter",
@@ -834,7 +935,6 @@ void register_msvcr100_shims() {
         "__set_app_type", "__crt_debugger_hook",
         "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
         "longjmp", "_setjmp", "_finite", "_wmkdir", "_wcstoui64",
-        "wcsncat_s",
         "swscanf", "fprintf"
     };
     for (const char* sym : kStubZeroSyms) {

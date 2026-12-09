@@ -35,6 +35,8 @@
 
 - **Phase 5 (Printf/LoadLibrary Logging & Path Fix):** Implemented all printf variants (`_vsnwprintf*`, `_vsnprintf*`, `vswprintf_s`, `swprintf_s`, `sprintf*`) + `LoadLibraryA/W` logging to `iat_trace.log`, zeroed `BackTrace[0]` in `RtlCaptureStackBackTrace`, and stripped duplicate `Outlast/` prefix in `utf16_to_posix_path`.
 
+- **Phase 5 (CI Shard Cache Fix):** Fixed `.github/workflows/phase5-apk-build.yml` `check-cache` to scan 30 runs, match `lifter/`+`cpu_context.h` tree hash, bump retention to 7d, and verify `sub_0000000141219c20` `return;` before linking.
+
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (CI Shard Cache Lookup Fix) — Fixed `.github/workflows/phase5-apk-build.yml` `check-cache` (which used `--limit=1`, failed when cached runs had no shard artifacts, and fell back to stale `phase3-*` artifacts) to scan the last 30 successful runs, match `git diff --quiet "$head_sha" HEAD -- lifter/ runtime/cpu_context.h`, bump shard retention to 7 days, and verify `OBJ_COUNT >= 600` + `sub_0000000141219c20` `return;` before linking (`lifter/` untouched).
-- **Next Action:** Monitor the `phase5-apk-build.yml` run for this push (reusing `e7c1e29` shards in ~2 min), install the APK, and inspect `/sdcard/Outlast/iat_trace.log`.
+- **Active Step:** Phase 5 (Win64 UTF-16 `char16_t` ABI & Full `RtlCaptureStackBackTrace` Zeroing) — Added reusable `shims/win64_abi.h` (`WCHAR = char16_t`, `win64_wrap<&fn>`, `win64_arg<T>`, UTF-8/UTF-16 converters, `static_assert` against 4-byte `wchar_t`); migrated all `msvcr100_shim.cpp` wide string (`wcs*`) and wide printf (`_vsnwprintf_s`/`_vsnwprintf`/`vswprintf*`/`swprintf_s`/`_snwprintf_s`/`_scwprintf`/`_vscwprintf`) shims to `char16_t`, and zeroed the full `BackTrace` buffer in `RtlCaptureStackBackTrace` (`lifter/` untouched).
+- **Next Action:** Monitor `phase5-apk-build.yml` (~2m cached build), install the APK, and inspect `/sdcard/Outlast/iat_trace.log` for the plain-English `_vsnwprintf_s` assertion message.
