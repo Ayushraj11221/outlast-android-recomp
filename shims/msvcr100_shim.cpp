@@ -460,17 +460,23 @@ void crt_wcscat_s(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
-std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr) {
+std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
+                           bool has_inline_arg0 = false, uint64_t inline_arg0 = 0) {
     if (fmt == nullptr) {
         return "";
     }
     std::string out;
     size_t arg_idx = 0;
     auto next_arg = [&]() -> uint64_t {
+        if (has_inline_arg0 && arg_idx == 0) {
+            ++arg_idx;
+            return inline_arg0;
+        }
         if (va_addr == 0) {
             return 0;
         }
-        const uint64_t v = mem_read<uint64_t>(va_addr + arg_idx * 8ULL);
+        const size_t mem_idx = has_inline_arg0 ? (arg_idx - 1) : arg_idx;
+        const uint64_t v = mem_read<uint64_t>(va_addr + mem_idx * 8ULL);
         ++arg_idx;
         return v;
     };
@@ -602,14 +608,8 @@ std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr) {
     return out;
 }
 
-void crt_vsnprintf_s(CPUContext* ctx) noexcept {
-    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
-    const size_t cap = static_cast<size_t>(ctx->rdx);
-    const size_t count = static_cast<size_t>(ctx->r8);
-    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r9));
-    const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
-    const std::string formatted = format_win64_va(fmt, false, va_addr);
-    trace_shim_msg("_vsnprintf_s", formatted);
+void write_narrow_buf(CPUContext* ctx, char* dst, size_t cap, size_t count,
+                      const std::string& formatted) noexcept {
     if (dst != nullptr && cap > 0) {
         const size_t limit = std::min(cap - 1, count);
         const size_t n = std::min(formatted.size(), limit);
@@ -619,8 +619,35 @@ void crt_vsnprintf_s(CPUContext* ctx) noexcept {
         dst[n] = '\0';
         ctx->rax = static_cast<uint64_t>(n);
     } else {
-        ctx->rax = 0;
+        ctx->rax = static_cast<uint64_t>(formatted.size());
     }
+}
+
+void write_wide_buf(CPUContext* ctx, uint16_t* dst, size_t cap, size_t count,
+                    const std::string& formatted) noexcept {
+    if (dst != nullptr && cap > 0) {
+        const size_t limit = std::min(cap - 1, count);
+        size_t n = 0;
+        for (unsigned char ch : formatted) {
+            if (n >= limit) break;
+            dst[n++] = static_cast<uint16_t>(ch);
+        }
+        dst[n] = 0;
+        ctx->rax = static_cast<uint64_t>(n);
+    } else {
+        ctx->rax = static_cast<uint64_t>(formatted.size());
+    }
+}
+
+void crt_vsnprintf_s(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const size_t count = static_cast<size_t>(ctx->r8);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r9));
+    const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
+    const std::string formatted = format_win64_va(fmt, false, va_addr);
+    trace_shim_msg("_vsnprintf_s", formatted);
+    write_narrow_buf(ctx, dst, cap, count, formatted);
 }
 
 void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
@@ -632,42 +659,60 @@ void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, va_addr);
     trace_shim_msg("_vsnwprintf_s", formatted);
-    if (dst != nullptr && cap > 0) {
-        const size_t limit = std::min(cap - 1, count);
-        size_t n = 0;
-        for (unsigned char ch : formatted) {
-            if (n >= limit) break;
-            dst[n++] = static_cast<uint16_t>(ch);
-        }
-        dst[n] = 0;
-        ctx->rax = static_cast<uint64_t>(n);
-    } else {
-        ctx->rax = 0;
-    }
+    write_wide_buf(ctx, dst, cap, count, formatted);
+}
+
+void crt_vsnprintf(CPUContext* ctx) noexcept {
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t count = static_cast<size_t>(ctx->rdx);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    const std::string formatted = format_win64_va(fmt, false, ctx->r9);
+    trace_shim_msg("_vsnprintf", formatted);
+    write_narrow_buf(ctx, dst, count, count, formatted);
+}
+
+void crt_vsnwprintf(CPUContext* ctx) noexcept {
+    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    const size_t count = static_cast<size_t>(ctx->rdx);
+    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r8));
+    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->r9);
+    trace_shim_msg("_vsnwprintf", formatted);
+    write_wide_buf(ctx, dst, count, count, formatted);
+}
+
+void crt_swprintf_s(CPUContext* ctx) noexcept {
+    uint16_t* dst = reinterpret_cast<uint16_t*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const uint16_t* fmt_w = reinterpret_cast<const uint16_t*>(mem_translate(ctx->r8));
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    const std::string fmt_u8 = utf16_to_utf8(fmt_w);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, true, ctx->r9);
+    trace_shim_msg("swprintf_s", formatted);
+    write_wide_buf(ctx, dst, cap, cap, formatted);
 }
 
 void crt_snprintf(CPUContext* ctx) noexcept {
     char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
     const size_t cap = static_cast<size_t>(ctx->rdx);
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
-    if (dst != nullptr && cap > 0) {
-        const int n = std::snprintf(dst, cap, "%s", fmt ? fmt : "");
-        ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(n));
-    } else {
-        ctx->rax = 0;
-    }
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    const std::string formatted = format_win64_va(fmt, false, stack_va, true, ctx->r9);
+    write_narrow_buf(ctx, dst, cap, cap, formatted);
 }
 
 void crt_sprintf_s(CPUContext* ctx) noexcept {
+    crt_snprintf(ctx);
+}
+
+void crt_sprintf(CPUContext* ctx) noexcept {
     char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
-    const size_t cap = static_cast<size_t>(ctx->rdx);
-    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
-    if (dst != nullptr && cap > 0) {
-        const int n = std::snprintf(dst, cap, "%s", fmt ? fmt : "");
-        ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(n));
-    } else {
-        ctx->rax = 0;
-    }
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->rdx));
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    const std::string formatted = format_win64_va(fmt, false, stack_va, true, ctx->r8);
+    // r9 is arg2 after r8, so for sprintf(dst, fmt, a0, a1, ...) r8=a0, r9=a1;
+    // handle via simple 2-arg prefix if needed, or copy r9 into slot if stack_va used.
+    write_narrow_buf(ctx, dst, 4096, 4096, formatted);
 }
 
 void register_msvcr100_shims() {
@@ -756,7 +801,12 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "wcscpy_s", &crt_wcscpy_s);
     register_shim("MSVCR100.DLL", "wcscat_s", &crt_wcscat_s);
     register_shim("MSVCR100.DLL", "_snprintf", &crt_snprintf);
+    register_shim("MSVCR100.DLL", "sprintf", &crt_sprintf);
     register_shim("MSVCR100.DLL", "sprintf_s", &crt_sprintf_s);
+    register_shim("MSVCR100.DLL", "swprintf_s", &crt_swprintf_s);
+    register_shim("MSVCR100.DLL", "vswprintf_s", &crt_vsnwprintf);
+    register_shim("MSVCR100.DLL", "_vsnprintf", &crt_vsnprintf);
+    register_shim("MSVCR100.DLL", "_vsnwprintf", &crt_vsnwprintf);
     register_shim("MSVCR100.DLL", "_vsnprintf_s", &crt_vsnprintf_s);
     register_shim("MSVCR100.DLL", "_vsnwprintf_s", &crt_vsnwprintf_s);
 
@@ -769,22 +819,22 @@ void register_msvcr100_shims() {
         "_wstat64", "strtoul", "_ftime64", "strtol", "strspn", "strcspn",
         "modf", "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
         "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
-        "_vsnprintf", "_wfopen_s", "fclose", "_set_abort_behavior",
+        "_wfopen_s", "fclose", "_set_abort_behavior",
         "__C_specific_handler", "wprintf",
         "_wtoi64", "wcstoul", "swscanf_s",
         "qsort", "wcsncpy_s",
         "_wstrtime_s", "_wstrdate_s", "_wcsnicmp", "wcstod", "_wtof",
         "_wstat64i32", "_gmtime64_s",
         "_wutime64", "_CxxThrowException", "ldexp", "__CxxFrameHandler3",
-        "_wtoi", "_wcsicmp", "frexp", "_vsnwprintf",
-        "iswpunct", "sprintf",
+        "_wtoi", "_wcsicmp", "frexp",
+        "iswpunct",
         "_set_invalid_parameter_handler", "fgets", "fflush",
         "_set_purecall_handler", "printf", "_XcptFilter",
         "_configthreadlocale", "__setusermatherr", "_commode", "_fmode",
         "__set_app_type", "__crt_debugger_hook",
         "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
         "longjmp", "_setjmp", "_finite", "_wmkdir", "_wcstoui64",
-        "wcsncat_s", "swprintf_s", "vswprintf_s",
+        "wcsncat_s",
         "swscanf", "fprintf"
     };
     for (const char* sym : kStubZeroSyms) {

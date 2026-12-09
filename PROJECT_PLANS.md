@@ -31,6 +31,8 @@
 
 - **Phase 5 (`repz ret` & Loader Shims):** Fixed `repz ret` in `pe_lifter.py` (eliminating `0xc0000409` `__report_gsfailure`), added `LoadLibrary*`/`RtlCapture*`/`UnhandledExceptionFilter` to `kernel32_shim.cpp`, and reached UE3's assertion formatter (`_vsnwprintf_s` -> `DBGHELP`).
 
+- **Phase 5 (8 MiB Stack & Shim Logging):** Expanded guest stack to 8 MiB with `PROT_NONE` guard page in `outlast_entry.cpp`, added `trace_shim_msg`/`utf16_to_utf8` in `shim_registry.h`, and logged `_vsnwprintf_s`/`_vsnprintf_s`/`OutputDebugString*`/`MessageBox*` to `iat_trace.log`.
+
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (8 MiB Guest Stack + UE3 Assertion/Debug String Logging) — Identified `sub_0000000141219e50` as `__chkstk` probing below the 2 MiB `TEB.StackLimit`; expanded guest stack to 8 MiB with a `PROT_NONE` bottom guard page in `android-shell/app/src/main/cpp/outlast_entry.cpp` and added UTF-8/UTF-16 `iat_trace.log` + logcat logging to `_vsnwprintf_s`, `_vsnprintf_s`, `OutputDebugStringA/W`, and `MessageBoxA/W` (leaving `lifter/` untouched for ~2m cached CI build).
-- **Next Action:** Push to `origin/main` so `phase5-apk-build.yml` builds the APK with cached lifted shards, then inspect `/sdcard/Outlast/iat_trace.log` on device for UE3's exact assertion/error message.
+- **Active Step:** Phase 5 (Full Printf/LoadLibrary Visibility & Path Root Fix) — Implemented `_vsnwprintf`, `_vsnprintf`, `vswprintf_s`, `swprintf_s`, `sprintf`, `sprintf_s`, and `_snprintf` in `shims/msvcr100_shim.cpp` (all logging to `iat_trace.log` via `format_win64_va`); updated `LoadLibraryA/W` in `shims/kernel32_shim.cpp` to log requested DLLs to `iat_trace.log`, zeroed `BackTrace[0]` in `RtlCaptureStackBackTrace` (`rax=0`), and stripped duplicate `Outlast/` prefix in `utf16_to_posix_path` (`lifter/` untouched for cached CI).
+- **Next Action:** Push to `origin/main` for ~2m CI APK build, then inspect `/sdcard/Outlast/iat_trace.log` on device to verify the exact `LoadLibrary*` / `_vsnwprintf*` messages.

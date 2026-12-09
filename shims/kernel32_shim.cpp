@@ -201,6 +201,13 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
     while (!raw.empty() && raw[0] == '/') {
         raw.erase(raw.begin());
     }
+    if (raw.size() >= 8 &&
+        (raw[0] == 'O' || raw[0] == 'o') && (raw[1] == 'u' || raw[1] == 'U') &&
+        (raw[2] == 't' || raw[2] == 'T') && (raw[3] == 'l' || raw[3] == 'L') &&
+        (raw[4] == 'a' || raw[4] == 'A') && (raw[5] == 's' || raw[5] == 'S') &&
+        (raw[6] == 't' || raw[6] == 'T') && raw[7] == '/') {
+        raw = raw.substr(8);
+    }
 
     return g_dynamic_asset_root + raw;
 }
@@ -827,6 +834,9 @@ void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
 }
 
 void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
+    if (ctx->rdx > 0 && ctx->r8 != 0) {
+        mem_write<uint64_t>(ctx->r8, 0ULL);
+    }
     if (ctx->r9 != 0) {
         mem_write<uint32_t>(ctx->r9, 0U);
     }
@@ -834,32 +844,16 @@ void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
 }
 
 void LoadLibraryW(CPUContext* ctx) noexcept {
-    std::string dll_name;
-    if (ctx->rcx != 0) {
-        for (size_t i = 0; i < 260; ++i) {
-            const uint16_t ch = mem_read<uint16_t>(ctx->rcx + i * 2ULL);
-            if (ch == 0) {
-                break;
-            }
-            dll_name.push_back((ch < 0x80) ? static_cast<char>(ch) : '?');
-        }
-    }
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_WARN, "OutlastNative",
-                        "KERNEL32!LoadLibraryW(%s) -> NULL (not present)", dll_name.c_str());
-#endif
-    std::fprintf(stderr, "KERNEL32!LoadLibraryW(%s) -> NULL\n", dll_name.c_str());
+    const uint16_t* ws = (ctx->rcx != 0) ? reinterpret_cast<const uint16_t*>(mem_translate(ctx->rcx)) : nullptr;
+    const std::string dll_name = utf16_to_utf8(ws, 260);
+    trace_shim_msg("LoadLibraryW", dll_name);
     g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
     ctx->rax = 0;
 }
 
 void LoadLibraryA(CPUContext* ctx) noexcept {
     const char* name = (ctx->rcx != 0) ? reinterpret_cast<const char*>(mem_translate(ctx->rcx)) : "";
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_WARN, "OutlastNative",
-                        "KERNEL32!LoadLibraryA(%s) -> NULL (not present)", name ? name : "");
-#endif
-    std::fprintf(stderr, "KERNEL32!LoadLibraryA(%s) -> NULL\n", name ? name : "");
+    trace_shim_msg("LoadLibraryA", name ? name : "");
     g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
     ctx->rax = 0;
 }
