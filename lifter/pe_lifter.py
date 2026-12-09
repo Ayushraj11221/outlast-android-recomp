@@ -53,6 +53,10 @@ REG8L_MAP: Dict[str, str] = {
     "r12b": "r12", "r13b": "r13", "r14b": "r14", "r15b": "r15",
 }
 
+REG8H_MAP: Dict[str, str] = {
+    "ah": "rax", "ch": "rcx", "dh": "rdx", "bh": "rbx",
+}
+
 SIZE_TO_CTYPE: Dict[int, str] = {
     1: "uint8_t",
     2: "uint16_t",
@@ -60,30 +64,59 @@ SIZE_TO_CTYPE: Dict[int, str] = {
     8: "uint64_t",
 }
 
-JCC_COND_MAP: Dict[str, str] = {
-    "je": "ctx->zf",
-    "jz": "ctx->zf",
-    "jne": "!ctx->zf",
-    "jnz": "!ctx->zf",
-    "jb": "ctx->cf",
-    "jc": "ctx->cf",
-    "jae": "!ctx->cf",
-    "jnc": "!ctx->cf",
-    "jbe": "(ctx->cf || ctx->zf)",
-    "ja": "(!ctx->cf && !ctx->zf)",
-    "js": "ctx->sf",
-    "jns": "!ctx->sf",
-    "jo": "ctx->of",
-    "jno": "!ctx->of",
-    "jl": "(ctx->sf != ctx->of)",
-    "jge": "(ctx->sf == ctx->of)",
-    "jle": "(ctx->zf || (ctx->sf != ctx->of))",
-    "jg": "(!ctx->zf && (ctx->sf == ctx->of))",
+SIZE_TO_MASK: Dict[int, str] = {
+    1: "0xFFULL",
+    2: "0xFFFFULL",
+    4: "0xFFFFFFFFULL",
+    8: "0xFFFFFFFFFFFFFFFFULL",
 }
+
+COND_MAP: Dict[str, str] = {
+    "e": "ctx->zf",
+    "z": "ctx->zf",
+    "ne": "!ctx->zf",
+    "nz": "!ctx->zf",
+    "b": "ctx->cf",
+    "c": "ctx->cf",
+    "nae": "ctx->cf",
+    "ae": "!ctx->cf",
+    "nc": "!ctx->cf",
+    "nb": "!ctx->cf",
+    "be": "(ctx->cf || ctx->zf)",
+    "na": "(ctx->cf || ctx->zf)",
+    "a": "(!ctx->cf && !ctx->zf)",
+    "nbe": "(!ctx->cf && !ctx->zf)",
+    "s": "ctx->sf",
+    "ns": "!ctx->sf",
+    "o": "ctx->of",
+    "no": "!ctx->of",
+    "p": "ctx->pf",
+    "pe": "ctx->pf",
+    "np": "!ctx->pf",
+    "po": "!ctx->pf",
+    "l": "(ctx->sf != ctx->of)",
+    "nge": "(ctx->sf != ctx->of)",
+    "ge": "(ctx->sf == ctx->of)",
+    "nl": "(ctx->sf == ctx->of)",
+    "le": "(ctx->zf || (ctx->sf != ctx->of))",
+    "ng": "(ctx->zf || (ctx->sf != ctx->of))",
+    "g": "(!ctx->zf && (ctx->sf == ctx->of))",
+    "nle": "(!ctx->zf && (ctx->sf == ctx->of))",
+}
+
+JCC_COND_MAP: Dict[str, str] = {f"j{k}": v for k, v in COND_MAP.items()}
 
 
 def func_symbol(va: int) -> str:
     return f"sub_{va:016x}"
+
+
+def xmm_index(reg_name: str) -> Optional[int]:
+    if reg_name.startswith("xmm") and reg_name[3:].isdigit():
+        idx = int(reg_name[3:])
+        if 0 <= idx < 16:
+            return idx
+    return None
 
 
 def read_reg(reg_name: str) -> Optional[Tuple[str, int]]:
@@ -95,6 +128,8 @@ def read_reg(reg_name: str) -> Optional[Tuple[str, int]]:
         return f"static_cast<uint16_t>(ctx->{REG16_MAP[reg_name]})", 2
     if reg_name in REG8L_MAP:
         return f"static_cast<uint8_t>(ctx->{REG8L_MAP[reg_name]})", 1
+    if reg_name in REG8H_MAP:
+        return f"static_cast<uint8_t>(ctx->{REG8H_MAP[reg_name]} >> 8)", 1
     return None
 
 
@@ -110,12 +145,21 @@ def write_reg(reg_name: str, expr: str) -> Optional[str]:
     if reg_name in REG8L_MAP:
         field = REG8L_MAP[reg_name]
         return f"ctx->{field} = (ctx->{field} & ~0xFFULL) | static_cast<uint8_t>({expr});"
+    if reg_name in REG8H_MAP:
+        field = REG8H_MAP[reg_name]
+        return f"ctx->{field} = (ctx->{field} & ~0xFF00ULL) | (static_cast<uint64_t>(static_cast<uint8_t>({expr})) << 8);"
     return None
 
 
 def format_mem_ea(insn, op) -> str:
     parts: List[str] = []
     mem = op.mem
+    if mem.segment != 0:
+        seg_name = insn.reg_name(mem.segment)
+        if seg_name == "gs" and (mem.base != 0 or mem.index != 0 or mem.disp >= 0x2000):
+            parts.append("ctx->gs_base")
+        elif seg_name == "fs" and (mem.base != 0 or mem.index != 0 or mem.disp >= 0x2000):
+            parts.append("ctx->fs_base")
     if mem.base != 0:
         if mem.base == X86_REG_RIP:
             parts.append(f"0x{insn.address + insn.size:x}ULL")
@@ -127,21 +171,23 @@ def format_mem_ea(insn, op) -> str:
         idx_name = insn.reg_name(mem.index)
         r = read_reg(idx_name)
         idx_expr = r[0] if r else f"0ULL /* {idx_name} */"
-        parts.append(f"({idx_expr} * {mem.scale}ULL)" if mem.scale != 1 else idx_expr)
+        parts.append(f"(static_cast<uint64_t>({idx_expr}) * {mem.scale}ULL)" if mem.scale != 1 else f"static_cast<uint64_t>({idx_expr})")
     if mem.disp != 0:
         if mem.disp < 0:
-            parts.append(f"(-0x{-mem.disp:x}LL)")
+            parts.append(f"static_cast<uint64_t>(-0x{-mem.disp:x}LL)")
         else:
             parts.append(f"0x{mem.disp:x}ULL")
     return " + ".join(parts) if parts else "0ULL"
 
 
-def read_op(insn, op) -> Optional[str]:
+def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
     if op.type == X86_OP_REG:
         r = read_reg(insn.reg_name(op.reg))
         return r[0] if r else None
     if op.type == X86_OP_IMM:
-        val = op.imm & 0xFFFFFFFFFFFFFFFF
+        sz = imm_size if imm_size in (1, 2, 4, 8) else (op.size if op.size in (1, 2, 4, 8) else 8)
+        mask = (1 << (sz * 8)) - 1
+        val = op.imm & mask
         return f"0x{val:x}ULL"
     if op.type == X86_OP_MEM:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
@@ -157,6 +203,252 @@ def write_op(insn, op, expr: str) -> Optional[str]:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
         ea = format_mem_ea(insn, op)
         return f"outlast::mem_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
+    return None
+
+
+def lift_sse(insn, mnem: str, ops) -> Optional[List[str]]:
+    out: List[str] = []
+    # 16-byte XMM moves
+    if mnem in ("movaps", "movups", "movapd", "movupd", "movdqa", "movdqu", "lddqu") and len(ops) == 2:
+        if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            d, s = xmm_index(insn.reg_name(ops[0].reg)), xmm_index(insn.reg_name(ops[1].reg))
+            if d is not None and s is not None:
+                out.append(f"    ctx->xmm[{d}] = ctx->xmm[{s}];")
+                return out
+        if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM:
+            d = xmm_index(insn.reg_name(ops[0].reg))
+            if d is not None:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    std::memcpy(&ctx->xmm[{d}], outlast::mem_translate({ea}), 16);")
+                return out
+        if ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_REG:
+            s = xmm_index(insn.reg_name(ops[1].reg))
+            if s is not None:
+                ea = format_mem_ea(insn, ops[0])
+                out.append(f"    std::memcpy(outlast::mem_translate({ea}), &ctx->xmm[{s}], 16);")
+                return out
+
+    # Scalar float/double moves
+    if mnem in ("movss", "movsd") and len(ops) == 2:
+        is_sd = mnem == "movsd"
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        sz = 8 if is_sd else 4
+        if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            d, s = xmm_index(insn.reg_name(ops[0].reg)), xmm_index(insn.reg_name(ops[1].reg))
+            if d is not None and s is not None:
+                out.append(f"    ctx->xmm[{d}].{farr}[0] = ctx->xmm[{s}].{farr}[0];")
+                return out
+        if ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM:
+            d = xmm_index(insn.reg_name(ops[0].reg))
+            if d is not None:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    ctx->xmm[{d}].u64[0] = 0; ctx->xmm[{d}].u64[1] = 0;")
+                out.append(f"    ctx->xmm[{d}].{farr}[0] = outlast::mem_read<{ftype}>({ea});")
+                return out
+        if ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_REG:
+            s = xmm_index(insn.reg_name(ops[1].reg))
+            if s is not None:
+                ea = format_mem_ea(insn, ops[0])
+                out.append(f"    outlast::mem_write<{ftype}>({ea}, ctx->xmm[{s}].{farr}[0]);")
+                return out
+        _ = sz
+
+    # movd / movq
+    if mnem in ("movd", "movq") and len(ops) == 2:
+        is_q = (mnem == "movq") or (ops[0].size == 8) or (ops[1].size == 8)
+        if ops[0].type == X86_OP_REG:
+            d_xmm = xmm_index(insn.reg_name(ops[0].reg))
+            if d_xmm is not None:
+                if ops[1].type == X86_OP_REG:
+                    s_xmm = xmm_index(insn.reg_name(ops[1].reg))
+                    if s_xmm is not None:
+                        out.append(f"    ctx->xmm[{d_xmm}].u64[0] = ctx->xmm[{s_xmm}].u64[0]; ctx->xmm[{d_xmm}].u64[1] = 0;")
+                        return out
+                src = read_op(insn, ops[1])
+                if src is not None:
+                    cast = "uint64_t" if is_q else "uint32_t"
+                    out.append(f"    ctx->xmm[{d_xmm}].u64[0] = static_cast<{cast}>({src}); ctx->xmm[{d_xmm}].u64[1] = 0;")
+                    return out
+            else:
+                s_xmm = xmm_index(insn.reg_name(ops[1].reg)) if ops[1].type == X86_OP_REG else None
+                if s_xmm is not None:
+                    expr = f"ctx->xmm[{s_xmm}].u64[0]" if is_q else f"ctx->xmm[{s_xmm}].u32[0]"
+                    dst = write_op(insn, ops[0], expr)
+                    if dst is not None:
+                        out.append(f"    {dst}")
+                        return out
+        elif ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_REG:
+            s_xmm = xmm_index(insn.reg_name(ops[1].reg))
+            if s_xmm is not None:
+                ea = format_mem_ea(insn, ops[0])
+                if is_q:
+                    out.append(f"    outlast::mem_write<uint64_t>({ea}, ctx->xmm[{s_xmm}].u64[0]);")
+                else:
+                    out.append(f"    outlast::mem_write<uint32_t>({ea}, ctx->xmm[{s_xmm}].u32[0]);")
+                return out
+
+    # Bitwise XMM logic
+    if mnem in ("xorps", "xorpd", "pxor", "andps", "andpd", "pand", "orps", "orpd", "por") and len(ops) == 2:
+        d = xmm_index(insn.reg_name(ops[0].reg)) if ops[0].type == X86_OP_REG else None
+        if d is not None:
+            if mnem in ("xorps", "xorpd", "pxor") and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
+                out.append(f"    ctx->xmm[{d}].u64[0] = 0; ctx->xmm[{d}].u64[1] = 0;")
+                return out
+            op_sym = "^" if "xor" in mnem else ("&" if "and" in mnem else "|")
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    ctx->xmm[{d}].u64[0] {op_sym}= ctx->xmm[{s}].u64[0];")
+                    out.append(f"    ctx->xmm[{d}].u64[1] {op_sym}= ctx->xmm[{s}].u64[1];")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append("    {")
+                out.append("        outlast::XMMReg _tmp{};")
+                out.append(f"        std::memcpy(&_tmp, outlast::mem_translate({ea}), 16);")
+                out.append(f"        ctx->xmm[{d}].u64[0] {op_sym}= _tmp.u64[0];")
+                out.append(f"        ctx->xmm[{d}].u64[1] {op_sym}= _tmp.u64[1];")
+                out.append("    }")
+                return out
+
+    # Scalar float/double arithmetic
+    scalar_arith = {
+        "addss": ("float", "f32", "+"), "subss": ("float", "f32", "-"),
+        "mulss": ("float", "f32", "*"), "divss": ("float", "f32", "/"),
+        "addsd": ("double", "f64", "+"), "subsd": ("double", "f64", "-"),
+        "mulsd": ("double", "f64", "*"), "divsd": ("double", "f64", "/"),
+    }
+    if mnem in scalar_arith and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        ftype, farr, op_sym = scalar_arith[mnem]
+        if d is not None:
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    ctx->xmm[{d}].{farr}[0] = ctx->xmm[{d}].{farr}[0] {op_sym} ctx->xmm[{s}].{farr}[0];")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    ctx->xmm[{d}].{farr}[0] = ctx->xmm[{d}].{farr}[0] {op_sym} outlast::mem_read<{ftype}>({ea});")
+                return out
+
+    if mnem in ("sqrtss", "sqrtsd") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        is_sd = mnem == "sqrtsd"
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        if d is not None:
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    ctx->xmm[{d}].{farr}[0] = std::sqrt(ctx->xmm[{s}].{farr}[0]);")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    ctx->xmm[{d}].{farr}[0] = std::sqrt(outlast::mem_read<{ftype}>({ea}));")
+                return out
+
+    if mnem in ("minss", "maxss", "minsd", "maxsd") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        is_sd = mnem.endswith("sd")
+        is_min = mnem.startswith("min")
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        fn = "std::min" if is_min else "std::max"
+        if d is not None:
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    ctx->xmm[{d}].{farr}[0] = {fn}(ctx->xmm[{d}].{farr}[0], ctx->xmm[{s}].{farr}[0]);")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    ctx->xmm[{d}].{farr}[0] = {fn}(ctx->xmm[{d}].{farr}[0], outlast::mem_read<{ftype}>({ea}));")
+                return out
+
+    # Conversions
+    if mnem == "cvtdq2ps" and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        if d is not None:
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    for (int _i = 0; _i < 4; ++_i) ctx->xmm[{d}].f32[_i] = static_cast<float>(static_cast<int32_t>(ctx->xmm[{s}].u32[_i]));")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append("    { outlast::XMMReg _tmp{}; std::memcpy(&_tmp, outlast::mem_translate(" + ea + "), 16);")
+                out.append(f"      for (int _i = 0; _i < 4; ++_i) ctx->xmm[{d}].f32[_i] = static_cast<float>(static_cast<int32_t>(_tmp.u32[_i])); }}")
+                return out
+
+    if mnem in ("cvtsi2ss", "cvtsi2sd") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        src = read_op(insn, ops[1])
+        is_sd = mnem == "cvtsi2sd"
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        itype = "int64_t" if ops[1].size == 8 else "int32_t"
+        if d is not None and src is not None:
+            out.append(f"    ctx->xmm[{d}].{farr}[0] = static_cast<{ftype}>(static_cast<{itype}>({src}));")
+            return out
+
+    if mnem in ("cvtss2si", "cvttss2si", "cvtsd2si", "cvttsd2si") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        is_sd = "sd" in mnem
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        itype = "int64_t" if ops[0].size == 8 else "int32_t"
+        val_expr = None
+        if ops[1].type == X86_OP_REG:
+            s = xmm_index(insn.reg_name(ops[1].reg))
+            if s is not None:
+                val_expr = f"ctx->xmm[{s}].{farr}[0]"
+        elif ops[1].type == X86_OP_MEM:
+            val_expr = f"outlast::mem_read<{ftype}>({format_mem_ea(insn, ops[1])})"
+        if val_expr is not None:
+            dst = write_op(insn, ops[0], f"static_cast<{itype}>({val_expr})")
+            if dst is not None:
+                out.append(f"    {dst}")
+                return out
+
+    if mnem in ("cvtss2sd", "cvtsd2ss") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        to_sd = mnem == "cvtss2sd"
+        dst_t, dst_arr = ("double", "f64") if to_sd else ("float", "f32")
+        src_t, src_arr = ("float", "f32") if to_sd else ("double", "f64")
+        if d is not None:
+            if ops[1].type == X86_OP_REG:
+                s = xmm_index(insn.reg_name(ops[1].reg))
+                if s is not None:
+                    out.append(f"    ctx->xmm[{d}].{dst_arr}[0] = static_cast<{dst_t}>(ctx->xmm[{s}].{src_arr}[0]);")
+                    return out
+            elif ops[1].type == X86_OP_MEM:
+                ea = format_mem_ea(insn, ops[1])
+                out.append(f"    ctx->xmm[{d}].{dst_arr}[0] = static_cast<{dst_t}>(outlast::mem_read<{src_t}>({ea}));")
+                return out
+
+    if mnem in ("ucomiss", "comiss", "ucomisd", "comisd") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+        d = xmm_index(insn.reg_name(ops[0].reg))
+        is_sd = mnem.endswith("sd")
+        ftype = "double" if is_sd else "float"
+        farr = "f64" if is_sd else "f32"
+        rhs_expr = None
+        if ops[1].type == X86_OP_REG:
+            s = xmm_index(insn.reg_name(ops[1].reg))
+            if s is not None:
+                rhs_expr = f"ctx->xmm[{s}].{farr}[0]"
+        elif ops[1].type == X86_OP_MEM:
+            rhs_expr = f"outlast::mem_read<{ftype}>({format_mem_ea(insn, ops[1])})"
+        if d is not None and rhs_expr is not None:
+            out.append("    {")
+            out.append(f"        const {ftype} _fa = ctx->xmm[{d}].{farr}[0];")
+            out.append(f"        const {ftype} _fb = {rhs_expr};")
+            out.append("        ctx->of = 0; ctx->sf = 0;")
+            out.append("        if (std::isnan(_fa) || std::isnan(_fb)) { ctx->zf = 1; ctx->pf = 1; ctx->cf = 1; }")
+            out.append("        else { ctx->pf = 0; ctx->zf = (_fa == _fb) ? 1 : 0; ctx->cf = (_fa < _fb) ? 1 : 0; }")
+            out.append("    }")
+            return out
+
     return None
 
 
@@ -177,13 +469,17 @@ def lift_instruction(
     if mnem in ("nop", "int3", "endbr64"):
         return out
 
+    if mnem == "ud2":
+        out.append("    return;")
+        return out
+
     if mnem == "ret":
         out.append("    ctx->rsp += 8;")
         out.append("    return;")
         return out
 
     if mnem == "push" and len(ops) == 1:
-        val = read_op(insn, ops[0])
+        val = read_op(insn, ops[0], 8)
         if val is not None:
             out.append("    ctx->rsp -= 8;")
             out.append(f"    outlast::mem_write<uint64_t>(ctx->rsp, static_cast<uint64_t>({val}));")
@@ -196,12 +492,29 @@ def lift_instruction(
             out.append("    ctx->rsp += 8;")
             return out
 
-    if mnem == "mov" and len(ops) == 2:
+    if mnem in ("mov", "movabs") and len(ops) == 2:
+        src = read_op(insn, ops[1], ops[0].size)
+        dst = write_op(insn, ops[0], src) if src is not None else None
+        if dst is not None:
+            out.append(f"    {dst}")
+            return out
+
+    if mnem == "movzx" and len(ops) == 2:
         src = read_op(insn, ops[1])
         dst = write_op(insn, ops[0], src) if src is not None else None
         if dst is not None:
             out.append(f"    {dst}")
             return out
+
+    if mnem in ("movsx", "movsxd") and len(ops) == 2:
+        src = read_op(insn, ops[1])
+        if src is not None:
+            stype = {1: "int8_t", 2: "int16_t", 4: "int32_t"}.get(ops[1].size, "int32_t")
+            dtype = "int64_t" if ops[0].size == 8 else ("int32_t" if ops[0].size == 4 else "int16_t")
+            dst = write_op(insn, ops[0], f"static_cast<{dtype}>(static_cast<{stype}>({src}))")
+            if dst is not None:
+                out.append(f"    {dst}")
+                return out
 
     if mnem == "lea" and len(ops) == 2 and ops[1].type == X86_OP_MEM:
         ea = format_mem_ea(insn, ops[1])
@@ -210,50 +523,304 @@ def lift_instruction(
             out.append(f"    {dst}")
             return out
 
-    if mnem in ("xor", "and", "or", "add", "sub") and len(ops) == 2:
+    if mnem in ("cdq", "cltd"):
+        out.append("    ctx->rdx = (static_cast<int32_t>(ctx->rax) < 0) ? 0xFFFFFFFFULL : 0ULL;")
+        return out
+    if mnem in ("cqo", "cqto"):
+        out.append("    ctx->rdx = (static_cast<int64_t>(ctx->rax) < 0) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;")
+        return out
+    if mnem in ("cdqe", "cltq"):
+        out.append("    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ctx->rax)));")
+        return out
+    if mnem == "cwde":
+        out.append("    ctx->rax = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(ctx->rax))));")
+        return out
+    if mnem == "cbw":
+        out.append("    ctx->rax = (ctx->rax & ~0xFFFFULL) | static_cast<uint16_t>(static_cast<int16_t>(static_cast<int8_t>(ctx->rax)));")
+        return out
+
+    if mnem in ("inc", "dec") and len(ops) == 1:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        val = read_op(insn, ops[0])
+        if val is not None:
+            op_sym = "+" if mnem == "inc" else "-"
+            fn = "update_flags_inc" if mnem == "inc" else "update_flags_dec"
+            out.append("    {")
+            out.append(f"        const uint64_t _a = static_cast<uint64_t>({val});")
+            out.append(f"        const uint64_t _r = _a {op_sym} 1ULL;")
+            dst = write_op(insn, ops[0], "_r")
+            if dst is not None:
+                out.append(f"        {dst}")
+                out.append(f"        ctx->{fn}(_a, _r, {bits}U);")
+                out.append("    }")
+                return out
+
+    if mnem == "neg" and len(ops) == 1:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        val = read_op(insn, ops[0])
+        if val is not None:
+            out.append("    {")
+            out.append(f"        const uint64_t _a = static_cast<uint64_t>({val});")
+            out.append("        const uint64_t _r = 0ULL - _a;")
+            dst = write_op(insn, ops[0], "_r")
+            if dst is not None:
+                out.append(f"        {dst}")
+                out.append(f"        ctx->update_flags_sub(0ULL, _a, _r, {bits}U);")
+                out.append("    }")
+                return out
+
+    if mnem == "not" and len(ops) == 1:
+        val = read_op(insn, ops[0])
+        if val is not None:
+            dst = write_op(insn, ops[0], f"~static_cast<uint64_t>({val})")
+            if dst is not None:
+                out.append(f"    {dst}")
+                return out
+
+    if mnem in ("xor", "and", "or", "add", "sub", "adc", "sbb") and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
         lhs = read_op(insn, ops[0])
-        rhs = read_op(insn, ops[1])
+        rhs = read_op(insn, ops[1], ops[0].size)
         if lhs is not None and rhs is not None:
-            op_sym = {"xor": "^", "and": "&", "or": "|", "add": "+", "sub": "-"}[mnem]
             if mnem == "xor" and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
                 dst = write_op(insn, ops[0], "0ULL")
                 if dst is not None:
                     out.append(f"    {dst}")
-                    out.append("    ctx->update_flags_logic64(0ULL);")
+                    out.append(f"    ctx->update_flags_logic(0ULL, {bits}U);")
                     return out
             out.append("    {")
             out.append(f"        const uint64_t _a = static_cast<uint64_t>({lhs});")
             out.append(f"        const uint64_t _b = static_cast<uint64_t>({rhs});")
-            out.append(f"        const uint64_t _r = _a {op_sym} _b;")
+            if mnem == "adc":
+                out.append("        const uint64_t _c = ctx->cf ? 1ULL : 0ULL;")
+                out.append("        const uint64_t _r = _a + _b + _c;")
+                dst = write_op(insn, ops[0], "_r")
+                if dst is not None:
+                    out.append(f"        {dst}")
+                    out.append(f"        ctx->update_flags_add(_a, _b + _c, _r, {bits}U);")
+                    out.append("    }")
+                    return out
+            elif mnem == "sbb":
+                out.append("        const uint64_t _c = ctx->cf ? 1ULL : 0ULL;")
+                out.append("        const uint64_t _r = _a - _b - _c;")
+                dst = write_op(insn, ops[0], "_r")
+                if dst is not None:
+                    out.append(f"        {dst}")
+                    out.append(f"        ctx->update_flags_sub(_a, _b + _c, _r, {bits}U);")
+                    out.append("    }")
+                    return out
+            else:
+                op_sym = {"xor": "^", "and": "&", "or": "|", "add": "+", "sub": "-"}[mnem]
+                out.append(f"        const uint64_t _r = _a {op_sym} _b;")
+                dst = write_op(insn, ops[0], "_r")
+                if dst is not None:
+                    out.append(f"        {dst}")
+                    if mnem == "add":
+                        out.append(f"        ctx->update_flags_add(_a, _b, _r, {bits}U);")
+                    elif mnem == "sub":
+                        out.append(f"        ctx->update_flags_sub(_a, _b, _r, {bits}U);")
+                    else:
+                        out.append(f"        ctx->update_flags_logic(_r, {bits}U);")
+                    out.append("    }")
+                    return out
+
+    if mnem in ("shl", "sal", "shr", "sar", "rol", "ror") and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        lhs = read_op(insn, ops[0])
+        rhs = read_op(insn, ops[1], 1)
+        if lhs is not None and rhs is not None:
+            cmask = 63 if bits == 64 else 31
+            wmask = SIZE_TO_MASK.get(ops[0].size, "0xFFFFFFFFFFFFFFFFULL")
+            stype = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}.get(ops[0].size, "int64_t")
+            out.append("    {")
+            out.append(f"        const uint64_t _a = static_cast<uint64_t>({lhs}) & {wmask};")
+            out.append(f"        const unsigned _cnt = static_cast<unsigned>(static_cast<uint64_t>({rhs}) & {cmask}U);")
+            out.append("        uint64_t _r = _a;")
+            out.append("        if (_cnt > 0U) {")
+            if mnem in ("shl", "sal"):
+                out.append(f"            ctx->cf = static_cast<uint8_t>((_a >> ({bits}U - _cnt)) & 1ULL);")
+                out.append(f"            _r = (_a << _cnt) & {wmask};")
+                out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+            elif mnem == "shr":
+                out.append("            ctx->cf = static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL);")
+                out.append("            _r = _a >> _cnt;")
+                out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+            elif mnem == "sar":
+                out.append("            ctx->cf = static_cast<uint8_t>((_a >> (_cnt - 1U)) & 1ULL);")
+                out.append(f"            _r = static_cast<uint64_t>(static_cast<{stype}>(_a) >> _cnt) & {wmask};")
+                out.append(f"            ctx->zf = (_r == 0) ? 1 : 0; ctx->sf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+            elif mnem == "rol":
+                out.append(f"            const unsigned _rc = _cnt % {bits}U;")
+                out.append(f"            _r = (_rc == 0U) ? _a : (((_a << _rc) | (_a >> ({bits}U - _rc))) & {wmask});")
+                out.append("            ctx->cf = static_cast<uint8_t>(_r & 1ULL);")
+            elif mnem == "ror":
+                out.append(f"            const unsigned _rc = _cnt % {bits}U;")
+                out.append(f"            _r = (_rc == 0U) ? _a : (((_a >> _rc) | (_a << ({bits}U - _rc))) & {wmask});")
+                out.append(f"            ctx->cf = static_cast<uint8_t>((_r >> ({bits - 1}U)) & 1ULL);")
+            out.append("        }")
             dst = write_op(insn, ops[0], "_r")
             if dst is not None:
                 out.append(f"        {dst}")
-                if mnem == "add":
-                    out.append("        ctx->update_flags_add64(_a, _b, _r);")
-                elif mnem == "sub":
-                    out.append("        ctx->update_flags_sub64(_a, _b, _r);")
-                else:
-                    out.append("        ctx->update_flags_logic64(_r);")
                 out.append("    }")
                 return out
 
+    if mnem == "imul":
+        if len(ops) == 2:
+            bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+            stype = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}.get(ops[0].size, "int64_t")
+            lhs = read_op(insn, ops[0])
+            rhs = read_op(insn, ops[1], ops[0].size)
+            if lhs is not None and rhs is not None:
+                dst = write_op(insn, ops[0], f"static_cast<{stype}>({lhs}) * static_cast<{stype}>({rhs})")
+                if dst is not None:
+                    out.append(f"    {dst}")
+                    return out
+        elif len(ops) == 3:
+            stype = {1: "int8_t", 2: "int16_t", 4: "int32_t", 8: "int64_t"}.get(ops[0].size, "int64_t")
+            s1 = read_op(insn, ops[1])
+            s2 = read_op(insn, ops[2], ops[0].size)
+            if s1 is not None and s2 is not None:
+                dst = write_op(insn, ops[0], f"static_cast<{stype}>({s1}) * static_cast<{stype}>({s2})")
+                if dst is not None:
+                    out.append(f"    {dst}")
+                    return out
+
+    if mnem in ("div", "idiv") and len(ops) == 1:
+        sz = ops[0].size
+        denom = read_op(insn, ops[0])
+        if denom is not None:
+            if sz == 4:
+                if mnem == "div":
+                    out.append(f"    {{ const uint64_t _num = (static_cast<uint64_t>(static_cast<uint32_t>(ctx->rdx)) << 32) | static_cast<uint32_t>(ctx->rax); const uint32_t _den = static_cast<uint32_t>({denom}); if (_den) {{ ctx->rax = static_cast<uint32_t>(_num / _den); ctx->rdx = static_cast<uint32_t>(_num % _den); }} }}")
+                else:
+                    out.append(f"    {{ const int64_t _num = (static_cast<int64_t>(static_cast<int32_t>(ctx->rdx)) << 32) | static_cast<uint32_t>(ctx->rax); const int32_t _den = static_cast<int32_t>({denom}); if (_den) {{ ctx->rax = static_cast<uint32_t>(static_cast<int32_t>(_num / _den)); ctx->rdx = static_cast<uint32_t>(static_cast<int32_t>(_num % _den)); }} }}")
+                return out
+            elif sz == 8:
+                if mnem == "div":
+                    out.append(f"    {{ const unsigned __int128 _num = (static_cast<unsigned __int128>(ctx->rdx) << 64) | ctx->rax; const uint64_t _den = static_cast<uint64_t>({denom}); if (_den) {{ ctx->rax = static_cast<uint64_t>(_num / _den); ctx->rdx = static_cast<uint64_t>(_num % _den); }} }}")
+                else:
+                    out.append(f"    {{ const __int128 _num = (static_cast<__int128>(static_cast<int64_t>(ctx->rdx)) << 64) | ctx->rax; const int64_t _den = static_cast<int64_t>({denom}); if (_den) {{ ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(_num / _den)); ctx->rdx = static_cast<uint64_t>(static_cast<int64_t>(_num % _den)); }} }}")
+                return out
+
     if mnem == "cmp" and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
         lhs = read_op(insn, ops[0])
-        rhs = read_op(insn, ops[1])
+        rhs = read_op(insn, ops[1], ops[0].size)
         if lhs is not None and rhs is not None:
             out.append("    {")
             out.append(f"        const uint64_t _a = static_cast<uint64_t>({lhs});")
             out.append(f"        const uint64_t _b = static_cast<uint64_t>({rhs});")
-            out.append("        ctx->update_flags_sub64(_a, _b, _a - _b);")
+            out.append(f"        ctx->update_flags_sub(_a, _b, _a - _b, {bits}U);")
             out.append("    }")
             return out
 
     if mnem == "test" and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        lhs = read_op(insn, ops[0])
+        rhs = read_op(insn, ops[1], ops[0].size)
+        if lhs is not None and rhs is not None:
+            out.append(f"    ctx->update_flags_logic(static_cast<uint64_t>({lhs}) & static_cast<uint64_t>({rhs}), {bits}U);")
+            return out
+
+    if mnem.startswith("cmov") and mnem[4:] in COND_MAP and len(ops) == 2:
+        cond = COND_MAP[mnem[4:]]
+        src = read_op(insn, ops[1], ops[0].size)
+        dst = write_op(insn, ops[0], src) if src is not None else None
+        if dst is not None:
+            out.append(f"    if ({cond}) {{ {dst} }}")
+            return out
+
+    if mnem.startswith("set") and mnem[3:] in COND_MAP and len(ops) == 1:
+        cond = COND_MAP[mnem[3:]]
+        dst = write_op(insn, ops[0], f"({cond}) ? 1ULL : 0ULL")
+        if dst is not None:
+            out.append(f"    {dst}")
+            return out
+
+    if mnem == "xchg" and len(ops) == 2:
+        a = read_op(insn, ops[0])
+        b = read_op(insn, ops[1])
+        da = write_op(insn, ops[0], "_xb")
+        db = write_op(insn, ops[1], "_xa")
+        if a is not None and b is not None and da is not None and db is not None:
+            out.append(f"    {{ const uint64_t _xa = static_cast<uint64_t>({a}); const uint64_t _xb = static_cast<uint64_t>({b}); {da} {db} }}")
+            return out
+
+    if mnem == "cmpxchg" and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        wmask = SIZE_TO_MASK.get(ops[0].size, "0xFFFFFFFFFFFFFFFFULL")
+        dst_val = read_op(insn, ops[0])
+        src_val = read_op(insn, ops[1])
+        dst_wr = write_op(insn, ops[0], src_val) if src_val is not None else None
+        acc_wr = write_reg({1: "al", 2: "ax", 4: "eax", 8: "rax"}[ops[0].size], "_cur")
+        if dst_val is not None and dst_wr is not None and acc_wr is not None:
+            out.append("    {")
+            out.append(f"        const uint64_t _cur = static_cast<uint64_t>({dst_val}) & {wmask};")
+            out.append(f"        const uint64_t _acc = ctx->rax & {wmask};")
+            out.append(f"        ctx->update_flags_sub(_acc, _cur, _acc - _cur, {bits}U);")
+            out.append(f"        if (_acc == _cur) {{ {dst_wr} }} else {{ {acc_wr} }}")
+            out.append("    }")
+            return out
+
+    if mnem == "xadd" and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
         lhs = read_op(insn, ops[0])
         rhs = read_op(insn, ops[1])
-        if lhs is not None and rhs is not None:
-            out.append(f"    ctx->update_flags_logic64(static_cast<uint64_t>({lhs}) & static_cast<uint64_t>({rhs}));")
+        d0 = write_op(insn, ops[0], "_r")
+        d1 = write_op(insn, ops[1], "_a")
+        if lhs is not None and rhs is not None and d0 is not None and d1 is not None:
+            out.append(f"    {{ const uint64_t _a = static_cast<uint64_t>({lhs}); const uint64_t _b = static_cast<uint64_t>({rhs}); const uint64_t _r = _a + _b; {d0} {d1} ctx->update_flags_add(_a, _b, _r, {bits}U); }}")
             return out
+
+    if mnem == "bswap" and len(ops) == 1 and ops[0].type == X86_OP_REG:
+        val = read_op(insn, ops[0])
+        if val is not None:
+            expr = f"__builtin_bswap64({val})" if ops[0].size == 8 else f"__builtin_bswap32(static_cast<uint32_t>({val}))"
+            dst = write_op(insn, ops[0], expr)
+            if dst is not None:
+                out.append(f"    {dst}")
+                return out
+
+    if mnem in ("bt", "bts", "btr", "btc") and len(ops) == 2:
+        bits = (ops[0].size * 8) if ops[0].size in (1, 2, 4, 8) else 64
+        lhs = read_op(insn, ops[0])
+        rhs = read_op(insn, ops[1], 1)
+        if lhs is not None and rhs is not None:
+            out.append(f"    {{ const unsigned _bit = static_cast<unsigned>(static_cast<uint64_t>({rhs}) & {bits - 1}U); const uint64_t _v = static_cast<uint64_t>({lhs}); ctx->cf = static_cast<uint8_t>((_v >> _bit) & 1ULL);")
+            if mnem == "bts":
+                out.append(f"      {write_op(insn, ops[0], '_v | (1ULL << _bit)')}")
+            elif mnem == "btr":
+                out.append(f"      {write_op(insn, ops[0], '_v & ~(1ULL << _bit)')}")
+            elif mnem == "btc":
+                out.append(f"      {write_op(insn, ops[0], '_v ^ (1ULL << _bit)')}")
+            out.append("    }")
+            return out
+
+    if mnem in ("bsf", "bsr") and len(ops) == 2:
+        src = read_op(insn, ops[1])
+        wmask = SIZE_TO_MASK.get(ops[1].size, "0xFFFFFFFFFFFFFFFFULL")
+        if src is not None:
+            builtin = "__builtin_ctzll(_v)" if mnem == "bsf" else "63 - __builtin_clzll(_v)"
+            dst = write_op(insn, ops[0], builtin)
+            if dst is not None:
+                out.append(f"    {{ const uint64_t _v = static_cast<uint64_t>({src}) & {wmask}; ctx->zf = (_v == 0) ? 1 : 0; if (_v != 0) {{ {dst} }} }}")
+                return out
+
+    if mnem.startswith("rep ") and any(k in mnem for k in ("movs", "stos")):
+        sz_char = mnem[-1]
+        step = {"b": 1, "w": 2, "d": 4, "q": 8}.get(sz_char, 1)
+        ctype = SIZE_TO_CTYPE[step]
+        if "stos" in mnem:
+            out.append(f"    while (ctx->rcx != 0) {{ outlast::mem_write<{ctype}>(ctx->rdi, static_cast<{ctype}>(ctx->rax)); ctx->rdi += ctx->df ? -{step}ULL : {step}ULL; --ctx->rcx; }}")
+            return out
+        if "movs" in mnem:
+            out.append(f"    while (ctx->rcx != 0) {{ outlast::mem_write<{ctype}>(ctx->rdi, outlast::mem_read<{ctype}>(ctx->rsi)); ctx->rsi += ctx->df ? -{step}ULL : {step}ULL; ctx->rdi += ctx->df ? -{step}ULL : {step}ULL; --ctx->rcx; }}")
+            return out
+
+    sse_out = lift_sse(insn, mnem, ops)
+    if sse_out is not None:
+        out.extend(sse_out)
+        return out
 
     if mnem == "call" and len(ops) == 1:
         if ops[0].type == X86_OP_IMM:

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -77,6 +79,64 @@ struct alignas(64) CPUContext {
         of = 0;
         zf = (res == 0) ? 1 : 0;
         sf = static_cast<uint8_t>((res >> 63) & 1U);
+    }
+
+    static inline uint64_t width_mask(unsigned bits) noexcept {
+        return (bits >= 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+    }
+
+    inline void update_flags_sub(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        b &= mask;
+        res &= mask;
+        cf = (a < b) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_add(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        b &= mask;
+        res &= mask;
+        cf = (res < a) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_logic(uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        res &= mask;
+        cf = 0;
+        of = 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+    }
+
+    inline void update_flags_inc(uint64_t a, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        res &= mask;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ 1ULL)) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_dec(uint64_t a, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask;
+        res &= mask;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ 1ULL) & (a ^ res)) >> shift) & 1U);
     }
 };
 
