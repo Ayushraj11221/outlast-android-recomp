@@ -64,10 +64,10 @@ jobs:
             --pe binaries/OLGame.exe \
             --symbols build/olgame_symbols.json \
             --out-dir lifter/out \
-            --shard-size 500
+            --shard-size 200
           ls -1 lifter/out/shard_*.cpp | wc -l
 
-      - name: Parallel NDK compile with ccache (-O2 dev build)
+      - name: Parallel NDK compile with ccache (-O1 dev verification)
         env:
           CCACHE_DIR: ~/.ccache
           CCACHE_MAXSIZE: 1G
@@ -81,32 +81,28 @@ jobs:
             echo "::error::Android NDK clang++ not found in $NDK_DIR"
             exit 1
           fi
-          echo "Using NDK clang++: $CXX (cores: $(nproc))"
+          echo "Using NDK clang++: $CXX"
 
-          # Dev builds use -O2 for fast iteration (-O3 -flto reserved for final release).
-          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O2 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra"
+          # Dev verification uses -O1 + P=2 to prevent 16GB runner OOM (-O3 -flto reserved for release).
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -O1 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
           export CXX CXXFLAGS
           mkdir -p build/obj
 
           "$CXX" $CXXFLAGS -fsyntax-only -x c++-header runtime/cpu_context.h
 
           {
-            echo "shims/steam_api64_shim.cpp"
-            echo "shims/kernel32_shim.cpp"
-            echo "shims/xinput1_3_shim.cpp"
-            echo "lifter/out/func_table_init.cpp"
-            ls -1 lifter/out/shard_*.cpp | head -n 10
-          } | xargs -P "$(nproc)" -I {} bash -c '
+            find runtime -maxdepth 1 -name '*.cpp'
+            find shims -maxdepth 1 -name '*.cpp'
+            echo "lifter/out/shard_0000.cpp"
+            echo "lifter/out/shard_0001.cpp"
+          } | xargs -P 2 -I {} bash -c '
             src="$1"
             base=$(basename "$src" .cpp)
             ccache "$CXX" $CXXFLAGS -c "$src" -o "build/obj/${base}.o"
           ' _ {}
 
           "$CXX" --target=aarch64-linux-android28 -shared -o build/liboutlast_sample.so \
-            build/obj/steam_api64_shim.o \
-            build/obj/kernel32_shim.o \
-            build/obj/xinput1_3_shim.o \
-            build/obj/shard_*.o \
+            build/obj/*.o \
             -ldl -llog
 
           ccache -s

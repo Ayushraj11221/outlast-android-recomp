@@ -407,7 +407,7 @@ def main() -> None:
     parser.add_argument("--pe", default="binaries/OLGame.exe")
     parser.add_argument("--symbols", default="build/olgame_symbols.json")
     parser.add_argument("--out-dir", default="lifter/out")
-    parser.add_argument("--shard-size", type=int, default=500)
+    parser.add_argument("--shard-size", type=int, default=200)
     parser.add_argument("--max-functions", type=int, default=None)
     args = parser.parse_args()
     run_lifter(args.pe, args.symbols, args.out_dir, args.shard_size, args.max_functions)

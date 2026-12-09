@@ -24,8 +24,8 @@
 - **Phase 0:** Initialized repo, `.gitignore`, `target_info.txt`, and populated `binaries/` with `OLGame.exe` + 19 Win64 DLLs.
 - **Phase 1:** Exported `127,889` functions & `36` DLL import tables (`ImageBase` `0x140000000`) via native Java Ghidra scripts to `build/olgame_symbols.json` (archived in `legacy/2026-12-08_phase1_symbols.md`).
 - **Phase 2 (Scaffold):** Created `runtime/cpu_context.h` (`CPUContext`, `g_mem_base`, `g_func_table`), `lifter/pe_lifter.py` (Capstone+pefile sharded C++20 lifter), `shims/steam_api64_shim.cpp` (24 imports), and `shims/kernel32_shim.cpp` (`mmap` streaming + `clock_gettime` + Cortex-A720 affinity; notes in `legacy/2026-12-08_phase2_scaffold.md`).
-- **Phase 2 (CI & HW Tuning):** Added `phase2-lift-compile.yml` (`ccache`, `xargs -P $(nproc)` `-O2` dev NDK build, scoped auto-commit), `kernel32_shim.cpp` 3-tier topology (`0x03`/`0x0C`/`0xF0`) + ADPF hooks, and `xinput1_3_shim.cpp` LRA `VibrationEffect.Composition` JNI bridge.
+- **Phase 2 (CI & OOM Fix):** Tuned `pe_lifter.py` (`--shard-size 200`) and `phase2-lift-compile.yml` (`ccache`, `xargs -P 2`, `-O1`, `shard_0000`–`0001`, warning suppressions) plus `kernel32_shim.cpp` (`0x03`/`0x0C`/`0xF0` + ADPF) and `xinput1_3_shim.cpp` (LRA haptics).
 
 ## Active Step & Next Action
-- **Active Step:** Phase 2 (Run #2 Verification) — Verify `phase2-lift-compile.yml` Run #2 on GitHub Actions, then expand `pe_lifter.py` x86_64/SSE coverage and Win64 IAT/shim dispatch.
-- **Next Action:** Monitor Run #2 `phase2-build-summary`, then add `user32`/`winmm`/`msvcr100` shims and wire `android-shell/app/src/main/cpp/CMakeLists.txt`.
+- **Active Step:** Phase 2 (Run #3 Verification) — Verify `phase2-lift-compile.yml` Run #3 finishes in <90s without OOM, then expand `pe_lifter.py` x86_64/SSE coverage and Win64 IAT/shim dispatch.
+- **Next Action:** Monitor Run #3 `phase2-build-summary`, then add `user32`/`winmm`/`msvcr100` shims and wire `android-shell/app/src/main/cpp/CMakeLists.txt`.
