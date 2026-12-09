@@ -1,7 +1,9 @@
 #include "../runtime/cpu_context.h"
+#include "shim_registry.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -531,6 +533,123 @@ void SetLastError(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
+void EncodePointer(CPUContext* ctx) noexcept { ctx->rax = ctx->rcx; }
+void DecodePointer(CPUContext* ctx) noexcept { ctx->rax = ctx->rcx; }
+void GetCurrentThreadId(CPUContext* ctx) noexcept { ctx->rax = 1001ULL; }
+void GetCurrentProcessId(CPUContext* ctx) noexcept { ctx->rax = 1000ULL; }
+void GetProcessId(CPUContext* ctx) noexcept { ctx->rax = 1000ULL; }
+void IsDebuggerPresent(CPUContext* ctx) noexcept { ctx->rax = 0; }
+void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
+void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
+void stub_handle(CPUContext* ctx) noexcept { ctx->rax = 0x2001ULL; }
+
+void GetSystemTimeAsFileTime(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_REALTIME, &ts);
+        // Windows FILETIME: 100-ns intervals since 1601-01-01
+        const uint64_t ft = (static_cast<uint64_t>(ts.tv_sec) + 11644473600ULL) * 10000000ULL +
+                            static_cast<uint64_t>(ts.tv_nsec) / 100ULL;
+        mem_write<uint64_t>(ctx->rcx, ft);
+    }
+    ctx->rax = 0;
+}
+
+void GetCommandLineA(CPUContext* ctx) noexcept {
+    static const char kCmdA[] = "OLGame.exe -nosound -nomovies";
+    ctx->rax = reinterpret_cast<uint64_t>(kCmdA);
+}
+
+void GetCommandLineW(CPUContext* ctx) noexcept {
+    static const char16_t kCmdW[] = u"OLGame.exe -nosound -nomovies";
+    ctx->rax = reinterpret_cast<uint64_t>(kCmdW);
+}
+
+void GetStartupInfoW(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        std::memset(mem_translate(ctx->rcx), 0, 104);
+        mem_write<uint32_t>(ctx->rcx, 104U);
+    }
+    ctx->rax = 0;
+}
+
+void GetModuleHandle(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = outlast::OL_IMAGE_BASE;
+}
+
+void GetModuleFileNameW(CPUContext* ctx) noexcept {
+    static const char16_t kExePath[] = u"C:\\Outlast\\Binaries\\Win64\\OLGame.exe";
+    const size_t len = (sizeof(kExePath) / sizeof(char16_t)) - 1;
+    if (ctx->rdx != 0 && ctx->r8 > 0) {
+        const size_t copy_len = std::min<size_t>(len, static_cast<size_t>(ctx->r8) - 1);
+        std::memcpy(mem_translate(ctx->rdx), kExePath, copy_len * sizeof(char16_t));
+        mem_write<uint16_t>(ctx->rdx + copy_len * 2ULL, 0);
+        ctx->rax = copy_len;
+        return;
+    }
+    ctx->rax = 0;
+}
+
+namespace {
+constexpr uint32_t kMaxTlsSlots = 64;
+std::atomic<uint32_t> g_next_tls_slot{1};
+thread_local std::array<uint64_t, kMaxTlsSlots> g_tls_values{};
+}  // namespace
+
+void TlsAlloc(CPUContext* ctx) noexcept {
+    const uint32_t slot = g_next_tls_slot.fetch_add(1, std::memory_order_relaxed);
+    ctx->rax = (slot < kMaxTlsSlots) ? static_cast<uint64_t>(slot) : 0xFFFFFFFFULL;
+}
+
+void TlsGetValue(CPUContext* ctx) noexcept {
+    const uint32_t idx = static_cast<uint32_t>(ctx->rcx);
+    ctx->rax = (idx < kMaxTlsSlots) ? g_tls_values[idx] : 0;
+}
+
+void TlsSetValue(CPUContext* ctx) noexcept {
+    const uint32_t idx = static_cast<uint32_t>(ctx->rcx);
+    if (idx < kMaxTlsSlots) {
+        g_tls_values[idx] = ctx->rdx;
+        ctx->rax = 1;
+    } else {
+        ctx->rax = 0;
+    }
+}
+
+void FlsAlloc(CPUContext* ctx) noexcept {
+    TlsAlloc(ctx);
+}
+
+void GetVersionExW(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        mem_write<uint32_t>(ctx->rcx + 4, 6U);   // dwMajorVersion = 6 (Win7)
+        mem_write<uint32_t>(ctx->rcx + 8, 1U);   // dwMinorVersion = 1
+        mem_write<uint32_t>(ctx->rcx + 12, 7601U);
+        mem_write<uint32_t>(ctx->rcx + 16, 2U);  // VER_PLATFORM_WIN32_NT
+    }
+    ctx->rax = 1;
+}
+
+void GetSystemInfo(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        std::memset(mem_translate(ctx->rcx), 0, 48);
+        mem_write<uint16_t>(ctx->rcx + 0, 9U);      // PROCESSOR_ARCHITECTURE_AMD64
+        mem_write<uint32_t>(ctx->rcx + 4, 4096U);   // dwPageSize
+        mem_write<uint64_t>(ctx->rcx + 8, 0x10000ULL);
+        mem_write<uint64_t>(ctx->rcx + 16, 0x7FFFFFFEFFFFULL);
+        mem_write<uint32_t>(ctx->rcx + 32, 8U);     // dwNumberOfProcessors
+        mem_write<uint32_t>(ctx->rcx + 40, 65536U); // dwAllocationGranularity
+    }
+    ctx->rax = 0;
+}
+
+void IsProcessorFeaturePresent(CPUContext* ctx) noexcept {
+    const uint32_t feat = static_cast<uint32_t>(ctx->rcx);
+    // PF_XMMI_INSTRUCTIONS_AVAILABLE (6), PF_XMMI64_INSTRUCTIONS_AVAILABLE (10), PF_NX_ENABLED (12)
+    ctx->rax = (feat == 6U || feat == 10U || feat == 12U || feat == 17U) ? 1ULL : 0ULL;
+}
+
 void set_asset_root(const char* root) noexcept {
     if (root == nullptr || root[0] == '\0') {
         return;
@@ -539,6 +658,66 @@ void set_asset_root(const char* root) noexcept {
     if (g_dynamic_asset_root.back() != '/') {
         g_dynamic_asset_root.push_back('/');
     }
+}
+
+void register_kernel32_shims() {
+    register_shim("KERNEL32.DLL", "CreateFileW", &CreateFileW);
+    register_shim("KERNEL32.DLL", "ReadFile", &ReadFile);
+    register_shim("KERNEL32.DLL", "SetFilePointerEx", &SetFilePointerEx);
+    register_shim("KERNEL32.DLL", "GetFileSizeEx", &GetFileSizeEx);
+    register_shim("KERNEL32.DLL", "CloseHandle", &CloseHandle);
+    register_shim("KERNEL32.DLL", "QueryPerformanceCounter", &QueryPerformanceCounter);
+    register_shim("KERNEL32.DLL", "QueryPerformanceFrequency", &QueryPerformanceFrequency);
+    register_shim("KERNEL32.DLL", "GetTickCount", &GetTickCount);
+    register_shim("KERNEL32.DLL", "Sleep", &Sleep);
+    register_shim("KERNEL32.DLL", "SleepEx", &Sleep);
+    register_shim("KERNEL32.DLL", "SetThreadAffinityMask", &SetThreadAffinityMask);
+    register_shim("KERNEL32.DLL", "VirtualAlloc", &VirtualAlloc);
+    register_shim("KERNEL32.DLL", "VirtualFree", &VirtualFree);
+    register_shim("KERNEL32.DLL", "GetProcessHeap", &GetProcessHeap);
+    register_shim("KERNEL32.DLL", "HeapAlloc", &HeapAlloc);
+    register_shim("KERNEL32.DLL", "HeapFree", &HeapFree);
+    register_shim("KERNEL32.DLL", "GetLastError", &GetLastError);
+    register_shim("KERNEL32.DLL", "SetLastError", &SetLastError);
+    register_shim("KERNEL32.DLL", "EncodePointer", &EncodePointer);
+    register_shim("KERNEL32.DLL", "DecodePointer", &DecodePointer);
+    register_shim("KERNEL32.DLL", "GetCurrentThreadId", &GetCurrentThreadId);
+    register_shim("KERNEL32.DLL", "GetCurrentProcessId", &GetCurrentProcessId);
+    register_shim("KERNEL32.DLL", "GetProcessId", &GetProcessId);
+    register_shim("KERNEL32.DLL", "IsDebuggerPresent", &IsDebuggerPresent);
+    register_shim("KERNEL32.DLL", "GetSystemTimeAsFileTime", &GetSystemTimeAsFileTime);
+    register_shim("KERNEL32.DLL", "GetCommandLineA", &GetCommandLineA);
+    register_shim("KERNEL32.DLL", "GetCommandLineW", &GetCommandLineW);
+    register_shim("KERNEL32.DLL", "GetStartupInfoW", &GetStartupInfoW);
+    register_shim("KERNEL32.DLL", "GetModuleHandleA", &GetModuleHandle);
+    register_shim("KERNEL32.DLL", "GetModuleHandleW", &GetModuleHandle);
+    register_shim("KERNEL32.DLL", "GetModuleFileNameW", &GetModuleFileNameW);
+    register_shim("KERNEL32.DLL", "TlsAlloc", &TlsAlloc);
+    register_shim("KERNEL32.DLL", "TlsGetValue", &TlsGetValue);
+    register_shim("KERNEL32.DLL", "TlsSetValue", &TlsSetValue);
+    register_shim("KERNEL32.DLL", "TlsFree", &stub_one);
+    register_shim("KERNEL32.DLL", "FlsAlloc", &FlsAlloc);
+    register_shim("KERNEL32.DLL", "FlsGetValue", &TlsGetValue);
+    register_shim("KERNEL32.DLL", "FlsSetValue", &TlsSetValue);
+    register_shim("KERNEL32.DLL", "FlsFree", &stub_one);
+    register_shim("KERNEL32.DLL", "GetVersionExW", &GetVersionExW);
+    register_shim("KERNEL32.DLL", "GetSystemInfo", &GetSystemInfo);
+    register_shim("KERNEL32.DLL", "IsProcessorFeaturePresent", &IsProcessorFeaturePresent);
+    register_shim("KERNEL32.DLL", "InitializeCriticalSection", &stub_zero);
+    register_shim("KERNEL32.DLL", "InitializeCriticalSectionAndSpinCount", &stub_one);
+    register_shim("KERNEL32.DLL", "EnterCriticalSection", &stub_zero);
+    register_shim("KERNEL32.DLL", "LeaveCriticalSection", &stub_zero);
+    register_shim("KERNEL32.DLL", "DeleteCriticalSection", &stub_zero);
+    register_shim("KERNEL32.DLL", "CreateEventA", &stub_handle);
+    register_shim("KERNEL32.DLL", "CreateEventW", &stub_handle);
+    register_shim("KERNEL32.DLL", "CreateMutexA", &stub_handle);
+    register_shim("KERNEL32.DLL", "CreateMutexW", &stub_handle);
+    register_shim("KERNEL32.DLL", "CreateSemaphoreA", &stub_handle);
+    register_shim("KERNEL32.DLL", "ReleaseSemaphore", &stub_one);
+    register_shim("KERNEL32.DLL", "ReleaseMutex", &stub_one);
+    register_shim("KERNEL32.DLL", "WaitForSingleObject", &stub_zero);
+    register_shim("KERNEL32.DLL", "WaitForMultipleObjectsEx", &stub_zero);
+    register_shim("KERNEL32.DLL", "OutputDebugStringW", &stub_zero);
 }
 
 }  // namespace outlast::shims::kernel32

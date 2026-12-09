@@ -30,5 +30,5 @@
 - **Phase 5 (Android Shell & APK):** Scoped `phase4-vulkan-build.yml` to `workflow_dispatch`; created reusable `android-shell/` (`game_entry.h` 4-hook C ABI, `outlast_entry.cpp`, `MainActivity.kt` with Turnip/Adreno driver selector + 120Hz + KB/M + touch overlay, `HapticsBridge.kt` LRA primitives, Gradle project) and `.github/workflows/phase5-apk-build.yml` linking `liboutlast.so` into `Outlast-Android-Recomp-v0.1.apk`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (GS:[0x30] TEB Translation Fix) — Redirected `va < 0x1000` in `runtime/cpu_context.h` `mem_translate()` to `g_tls_teb_base`/`g_teb_base` (fixing `gs:[0x30]` lifted without `gs_base`) and initialized both in `outlast_entry.cpp` before `WinMain`.
-- **Next Action:** Trigger `phase5-apk-build.yml` on GitHub Actions, install `Outlast-Android-Recomp-v0.1.apk` on realme P3 Pro 5G, and verify `WinMain` progresses past `gs:[0x30]`.
+- **Active Step:** Phase 5 (IAT Patching & Kernel32 Registration) — Added `register_kernel32_shims()` (with `EncodePointer`/`DecodePointer`, `GetSystemTimeAsFileTime`, `TlsAlloc`/`FlsAlloc`, `GetCommandLineA`/`W`, `GetModuleHandle`, `GetStartupInfoW`, `GetVersionExW`, `GetSystemInfo`, critical sections/sync) and patched `OLGame.exe` PE IAT (`DataDirectory[1]`) in `outlast_entry.cpp` to resolve all DLL imports to mapped shim stubs.
+- **Next Action:** Trigger `phase5-apk-build.yml` on GitHub Actions, install `Outlast-Android-Recomp-v0.1.apk` on realme P3 Pro 5G, and verify CRT/UE3 boot milestones in `OutlastNative` logcat.

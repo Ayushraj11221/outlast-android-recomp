@@ -2,6 +2,7 @@
 
 #include "../../../../../runtime/cpu_context.h"
 #include "../../../../../shims/dxvk_adreno_backend.h"
+#include "../../../../../shims/shim_registry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -36,7 +37,10 @@ void register_all_lifted_functions() __attribute__((weak));
 }  // namespace outlast
 
 namespace outlast::shims {
-namespace kernel32 { void set_asset_root(const char* root) noexcept; }
+namespace kernel32 {
+void set_asset_root(const char* root) noexcept;
+void register_kernel32_shims();
+}
 namespace msvcr100 { void register_msvcr100_shims(); }
 namespace user32 { void register_user32_shims(); }
 namespace win32_misc { void register_win32_misc_shims(); }
@@ -232,9 +236,13 @@ bool map_pe_image_and_tls(const std::string& asset_root,
     // PE32+ Optional Header starts at nt_hdr + 24
     uint32_t entry_rva = 0;
     uint32_t size_of_headers = 0;
+    uint32_t import_dir_rva = 0;
     uint32_t tls_dir_rva = 0;
     std::memcpy(&entry_rva, nt_hdr + 24 + 16, sizeof(entry_rva));
     std::memcpy(&size_of_headers, nt_hdr + 24 + 60, sizeof(size_of_headers));
+    if (opt_hdr_size >= 128) {
+        std::memcpy(&import_dir_rva, nt_hdr + 24 + 112 + 1 * 8, sizeof(import_dir_rva));
+    }
     if (opt_hdr_size >= 192) {
         std::memcpy(&tls_dir_rva, nt_hdr + 24 + 112 + 9 * 8, sizeof(tls_dir_rva));
     }
@@ -272,6 +280,87 @@ bool map_pe_image_and_tls(const std::string& asset_root,
     }
 
     out_entry_va = outlast::OL_IMAGE_BASE + entry_rva;
+
+    // Patch PE Import Address Table (IAT) so indirect calls & data imports resolve to shims
+    if (import_dir_rva != 0 && import_dir_rva < outlast::g_mem_span) {
+        constexpr size_t kMaxIatStubs = 8192;
+        void* iat_mem = ::mmap(nullptr, kMaxIatStubs * 16, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (iat_mem != MAP_FAILED) {
+            auto* iat_base = static_cast<uint8_t*>(iat_mem);
+            size_t stub_idx = 0;
+            size_t shimmed_count = 0;
+            size_t unshimmed_count = 0;
+            auto unshimmed_stub = +[](outlast::CPUContext* c) noexcept { c->rax = 0; };
+            static const char kAmdCmdLine[] = "OLGame.exe -nosound -nomovies";
+
+            struct PeImportDesc {
+                uint32_t orig_first_thunk;
+                uint32_t time_date_stamp;
+                uint32_t forwarder_chain;
+                uint32_t name_rva;
+                uint32_t first_thunk;
+            };
+            for (size_t desc_off = import_dir_rva;
+                 desc_off + sizeof(PeImportDesc) <= outlast::g_mem_span;
+                 desc_off += sizeof(PeImportDesc)) {
+                PeImportDesc desc{};
+                std::memcpy(&desc, outlast::g_mem_base + desc_off, sizeof(desc));
+                if (desc.name_rva == 0 && desc.first_thunk == 0) {
+                    break;
+                }
+                if (desc.name_rva >= outlast::g_mem_span || desc.first_thunk >= outlast::g_mem_span) {
+                    continue;
+                }
+                const char* raw_dll = reinterpret_cast<const char*>(outlast::g_mem_base + desc.name_rva);
+                std::string dll_upper(raw_dll);
+                for (char& ch : dll_upper) {
+                    if (ch >= 'a' && ch <= 'z') {
+                        ch = static_cast<char>(ch - 'a' + 'A');
+                    }
+                }
+                const uint32_t lookup_rva = (desc.orig_first_thunk != 0) ? desc.orig_first_thunk : desc.first_thunk;
+                for (size_t slot = 0; stub_idx < kMaxIatStubs; ++slot) {
+                    const size_t l_off = lookup_rva + slot * 8;
+                    const size_t i_off = desc.first_thunk + slot * 8;
+                    if (l_off + 8 > outlast::g_mem_span || i_off + 8 > outlast::g_mem_span) {
+                        break;
+                    }
+                    uint64_t thunk = 0;
+                    std::memcpy(&thunk, outlast::g_mem_base + l_off, sizeof(thunk));
+                    if (thunk == 0) {
+                        break;
+                    }
+                    std::string sym_name;
+                    if ((thunk & (1ULL << 63)) != 0) {
+                        sym_name = "Ordinal_" + std::to_string(thunk & 0xFFFFULL);
+                    } else {
+                        const uint64_t hint_rva = thunk & 0x7FFFFFFFULL;
+                        if (hint_rva + 2 < outlast::g_mem_span) {
+                            sym_name = reinterpret_cast<const char*>(outlast::g_mem_base + hint_rva + 2);
+                        }
+                    }
+                    outlast::LiftedFunc fn = outlast::shims::lookup_shim(dll_upper.c_str(), sym_name.c_str());
+                    if (fn != nullptr) {
+                        ++shimmed_count;
+                    } else {
+                        fn = unshimmed_stub;
+                        ++unshimmed_count;
+                    }
+                    uint8_t* slot_ptr = iat_base + stub_idx * 16;
+                    const uint64_t stub_va = reinterpret_cast<uint64_t>(slot_ptr);
+                    if (sym_name == "_acmdln") {
+                        const uint64_t cmd_ptr = reinterpret_cast<uint64_t>(kAmdCmdLine);
+                        std::memcpy(slot_ptr, &cmd_ptr, sizeof(cmd_ptr));
+                    }
+                    outlast::register_lifted_func(stub_va, fn);
+                    std::memcpy(outlast::g_mem_base + i_off, &stub_va, sizeof(stub_va));
+                    ++stub_idx;
+                }
+            }
+            LOGI("Patched PE IAT: %zu shimmed, %zu unshimmed stubs", shimmed_count, unshimmed_count);
+        }
+    }
 
     // Set up page-aligned Win64 TEB, PEB, RTL_USER_PROCESS_PARAMETERS, and 64-slot TLS array
     auto alloc_page = []() noexcept -> uint8_t* {
@@ -382,6 +471,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         return -1;
     }
 
+    outlast::shims::kernel32::register_kernel32_shims();
     outlast::shims::msvcr100::register_msvcr100_shims();
     outlast::shims::user32::register_user32_shims();
     outlast::shims::win32_misc::register_win32_misc_shims();
