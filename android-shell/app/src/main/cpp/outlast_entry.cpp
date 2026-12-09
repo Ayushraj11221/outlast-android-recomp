@@ -81,7 +81,55 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
     uint64_t pc = 0;
 #if defined(__ANDROID__) && defined(__aarch64__)
     if (uctx != nullptr) {
-        pc = static_cast<uint64_t>(reinterpret_cast<const ucontext_t*>(uctx)->uc_mcontext.pc);
+        auto* uc = reinterpret_cast<ucontext_t*>(uctx);
+        pc = static_cast<uint64_t>(uc->uc_mcontext.pc);
+        if (sig == SIGSEGV && fault_addr < 0x1000ULL && outlast::g_teb_base != nullptr && pc >= 0x1000ULL) {
+            const uint32_t insn = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(pc));
+            const bool is_uimm = (insn & 0x3B000000u) == 0x39000000u;
+            const bool is_reg  = (insn & 0x3B200C00u) == 0x38200800u;
+            const bool is_unsc = (insn & 0x3B200C00u) == 0x38000000u;
+            const bool is_idx  = (insn & 0x3B200400u) == 0x38000400u;
+            if (is_uimm || is_reg || is_unsc || is_idx) {
+                const uint32_t size = (insn >> 30) & 3u;
+                const uint32_t opc  = (insn >> 22) & 3u;
+                const uint32_t rn   = (insn >> 5) & 0x1Fu;
+                const uint32_t rt   = insn & 0x1Fu;
+                uint8_t* host_ptr   = outlast::g_teb_base + fault_addr;
+                if (opc == 0u) {
+                    const uint64_t val = (rt == 31u) ? 0ULL : uc->uc_mcontext.regs[rt];
+                    if (size == 0u) { uint8_t v = static_cast<uint8_t>(val); std::memcpy(host_ptr, &v, 1); }
+                    else if (size == 1u) { uint16_t v = static_cast<uint16_t>(val); std::memcpy(host_ptr, &v, 2); }
+                    else if (size == 2u) { uint32_t v = static_cast<uint32_t>(val); std::memcpy(host_ptr, &v, 4); }
+                    else { std::memcpy(host_ptr, &val, 8); }
+                } else {
+                    uint64_t out = 0;
+                    if (size == 0u) {
+                        uint8_t v = 0; std::memcpy(&v, host_ptr, 1);
+                        if (opc == 2u) out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(v)));
+                        else if (opc == 3u) out = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v)));
+                        else out = v;
+                    } else if (size == 1u) {
+                        uint16_t v = 0; std::memcpy(&v, host_ptr, 2);
+                        if (opc == 2u) out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(v)));
+                        else if (opc == 3u) out = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v)));
+                        else out = v;
+                    } else if (size == 2u) {
+                        uint32_t v = 0; std::memcpy(&v, host_ptr, 4);
+                        if (opc == 2u) out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)));
+                        else out = v;
+                    } else {
+                        std::memcpy(&out, host_ptr, 8);
+                    }
+                    if (rt != 31u) uc->uc_mcontext.regs[rt] = out;
+                }
+                if (is_idx && rn != 31u) {
+                    const int64_t simm9 = (static_cast<int32_t>(insn << 11)) >> 23;
+                    uc->uc_mcontext.regs[rn] = static_cast<uint64_t>(static_cast<int64_t>(uc->uc_mcontext.regs[rn]) + simm9);
+                }
+                uc->uc_mcontext.pc += 4;
+                return;
+            }
+        }
     }
 #else
     (void)uctx;
@@ -104,7 +152,7 @@ void install_crash_handler() noexcept {
     struct sigaction sa{};
     sa.sa_sigaction = &crash_signal_handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGILL, &sa, nullptr);
 }
