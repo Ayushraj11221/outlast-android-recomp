@@ -44,9 +44,12 @@ public:
     static AdrenoVulkanBackend& instance() noexcept;
 
     bool initialize(ANativeWindow* native_window, const AdrenoConfig& cfg = {}) noexcept;
+    bool attach_window(ANativeWindow* native_window, uint32_t width, uint32_t height) noexcept;
     void shutdown() noexcept;
 
     bool is_initialized() const noexcept { return initialized_; }
+    bool has_swapchain() const noexcept { return swapchain_ != VK_NULL_HANDLE; }
+    uint64_t presented_frames() const noexcept { return presented_frames_; }
 
     // Optimization 1: Zero-Copy UMA Buffer (HOST_VISIBLE | DEVICE_LOCAL, persistently mapped).
     bool create_uma_buffer(VkDeviceSize size, VkBufferUsageFlags usage, UmaBuffer& out_buf) noexcept;
@@ -118,6 +121,7 @@ private:
     VkSemaphore render_finished_sems_[kMaxFramesInFlight]{};
     VkSemaphore timeline_semaphore_ = VK_NULL_HANDLE;
     uint64_t timeline_value_ = 0;
+    uint64_t presented_frames_ = 0;
     uint32_t frame_slot_ = 0;
 
     VkPhysicalDeviceMemoryProperties mem_props_{};

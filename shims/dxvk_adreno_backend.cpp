@@ -2,7 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#define VK_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OutlastNative", __VA_ARGS__)
+#define VK_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", __VA_ARGS__)
+#else
+#define VK_LOGI(...) ((void)0)
+#define VK_LOGE(...) ((void)0)
+#endif
 
 namespace outlast::gfx {
 
@@ -137,9 +147,7 @@ bool AdrenoVulkanBackend::create_logical_device() noexcept {
     timeline_features.timelineSemaphore = VK_TRUE;
 
     std::vector<const char*> dev_extensions;
-    if (has_android_surface_) {
-        dev_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    }
+    dev_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -228,8 +236,12 @@ bool AdrenoVulkanBackend::create_swapchain(uint32_t width, uint32_t height) noex
     sci.clipped = VK_TRUE;
 
     if (vkCreateSwapchainKHR(device_, &sci, nullptr, &swapchain_) != VK_SUCCESS) {
+        VK_LOGE("vkCreateSwapchainKHR failed (%ux%u)", swapchain_extent_.width, swapchain_extent_.height);
         return false;
     }
+    VK_LOGI("Vulkan swapchain created: %ux%u, presentMode=%d, minImages=%u",
+            swapchain_extent_.width, swapchain_extent_.height,
+            static_cast<int>(present_mode_), image_count);
 
     uint32_t sc_count = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &sc_count, nullptr);
@@ -312,12 +324,57 @@ bool AdrenoVulkanBackend::initialize(ANativeWindow* native_window, const AdrenoC
 
     if (!select_physical_device() || !create_logical_device() ||
         !create_swapchain(cfg.width, cfg.height) || !create_sync_objects()) {
+        VK_LOGE("AdrenoVulkanBackend::initialize failed");
         shutdown();
         return false;
     }
 
     initialized_ = true;
+    VK_LOGI("AdrenoVulkanBackend initialized (swapchain=%s)",
+            swapchain_ != VK_NULL_HANDLE ? "ready" : "deferred");
     return true;
+}
+
+bool AdrenoVulkanBackend::attach_window(
+    ANativeWindow* native_window, uint32_t width, uint32_t height) noexcept {
+    if (!initialized_) {
+        AdrenoConfig cfg{};
+        cfg.width = (width > 0) ? width : 1920U;
+        cfg.height = (height > 0) ? height : 1080U;
+        cfg.target_refresh_hz = 120U;
+        return initialize(native_window, cfg);
+    }
+    if (native_window == nullptr) {
+        return false;
+    }
+#ifdef __ANDROID__
+    vkDeviceWaitIdle(device_);
+    destroy_swapchain();
+    if (surface_ != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(instance_, surface_, nullptr);
+        surface_ = VK_NULL_HANDLE;
+    }
+    VkAndroidSurfaceCreateInfoKHR asci{};
+    asci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    asci.window = native_window;
+    auto create_android_surface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+        vkGetInstanceProcAddr(instance_, "vkCreateAndroidSurfaceKHR"));
+    if (create_android_surface == nullptr ||
+        create_android_surface(instance_, &asci, nullptr, &surface_) != VK_SUCCESS) {
+        VK_LOGE("attach_window: vkCreateAndroidSurfaceKHR failed");
+        return false;
+    }
+    has_android_surface_ = true;
+    const uint32_t w = (width > 0) ? width : config_.width;
+    const uint32_t h = (height > 0) ? height : config_.height;
+    const bool ok = create_swapchain(w, h);
+    VK_LOGI("attach_window: surface attached (%ux%u) -> %s", w, h, ok ? "OK" : "FAIL");
+    return ok;
+#else
+    (void)width;
+    (void)height;
+    return true;
+#endif
 }
 
 void AdrenoVulkanBackend::destroy_swapchain() noexcept {
@@ -608,6 +665,61 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
         return false;
     }
 
+    VkCommandBuffer cb = command_buffers_[image_index];
+    vkResetCommandBuffer(cb, 0);
+
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) {
+        return false;
+    }
+
+    const VkImage img = swapchain_images_[image_index];
+    VkImageMemoryBarrier to_clear{};
+    to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_clear.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_clear.image = img;
+    to_clear.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    to_clear.srcAccessMask = 0;
+    to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &to_clear);
+
+    // Subtle night-vision green pulse on the clear color so visible Vulkan frames are verifiable.
+    const float pulse = 0.04f + 0.03f * std::sin(static_cast<float>(presented_frames_) * 0.04f);
+    VkClearColorValue clear_val{};
+    clear_val.float32[0] = 0.01f;
+    clear_val.float32[1] = pulse;
+    clear_val.float32[2] = 0.02f;
+    clear_val.float32[3] = 1.0f;
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_val, 1, &range);
+
+    VkImageMemoryBarrier to_present{};
+    to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_present.image = img;
+    to_present.subresourceRange = range;
+    to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_present.dstAccessMask = 0;
+
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &to_present);
+
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+        return false;
+    }
+
     const uint64_t next_val = advance_timeline();
     std::array<VkSemaphore, 2> signal_sems{
         render_finished_sems_[frame_slot_],
@@ -623,7 +735,7 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
     tssi.signalSemaphoreValueCount = static_cast<uint32_t>(signal_vals.size());
     tssi.pSignalSemaphoreValues = signal_vals.data();
 
-    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.pNext = &tssi;
@@ -631,11 +743,12 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
     si.pWaitSemaphores = &image_available_sems_[frame_slot_];
     si.pWaitDstStageMask = &wait_stage;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &command_buffers_[image_index];
+    si.pCommandBuffers = &cb;
     si.signalSemaphoreCount = static_cast<uint32_t>(signal_sems.size());
     si.pSignalSemaphores = signal_sems.data();
 
     if (vkQueueSubmit(graphics_queue_, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) {
+        VK_LOGE("vkQueueSubmit failed");
         return false;
     }
 
@@ -649,6 +762,12 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
 
     const VkResult pres = vkQueuePresentKHR(graphics_queue_, &pi);
     frame_slot_ = (frame_slot_ + 1U) % kMaxFramesInFlight;
+    ++presented_frames_;
+    if (presented_frames_ == 1 || (presented_frames_ % 120ULL) == 0ULL) {
+        VK_LOGI("Vulkan frame presented: count=%llu, mode=%d, pres=%d",
+                static_cast<unsigned long long>(presented_frames_),
+                static_cast<int>(present_mode_), static_cast<int>(pres));
+    }
     return pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR;
 }
 

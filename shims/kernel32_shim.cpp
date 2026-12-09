@@ -29,6 +29,7 @@ constexpr uint32_t kFileCurrent = 1;
 constexpr uint32_t kFileEnd = 2;
 constexpr uint64_t kQpcFrequencyHz = 1000000000ULL;  // 1 GHz (nanosecond clock_gettime)
 constexpr const char* kAndroidAssetRoot = "/sdcard/Download/Outlast/";
+inline std::string g_dynamic_asset_root = kAndroidAssetRoot;
 
 // Snapdragon 7s Gen 3 default tier masks (overridden if dynamic topology detects fewer/different cores)
 constexpr uint64_t kMaskOsAudioIo = 0x03ULL;       // Efficiency cores 0-1
@@ -194,7 +195,7 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
         raw.erase(raw.begin());
     }
 
-    return std::string(kAndroidAssetRoot) + raw;
+    return g_dynamic_asset_root + raw;
 }
 
 }  // namespace
@@ -528,6 +529,16 @@ void GetLastError(CPUContext* ctx) noexcept {
 void SetLastError(CPUContext* ctx) noexcept {
     g_last_error = static_cast<uint32_t>(ctx->rcx);
     ctx->rax = 0;
+}
+
+void set_asset_root(const char* root) noexcept {
+    if (root == nullptr || root[0] == '\0') {
+        return;
+    }
+    g_dynamic_asset_root = root;
+    if (g_dynamic_asset_root.back() != '/') {
+        g_dynamic_asset_root.push_back('/');
+    }
 }
 
 }  // namespace outlast::shims::kernel32

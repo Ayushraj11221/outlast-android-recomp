@@ -48,6 +48,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         height: Int
     ): Int
 
+    private external fun nativeOnSurfaceReady(surface: Surface, width: Int, height: Int)
+    private external fun nativeGetTelemetry(): String
     private external fun nativeTickFrame(deltaSeconds: Double)
     private external fun nativeOnInputEvent(
         type: Int,
@@ -156,10 +158,13 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun showVulkanDriverSelector() {
-        val externalDriversDir = File(ASSET_ROOT, DRIVERS_SUBDIR)
-        val availableSo = externalDriversDir.listFiles { f ->
-            f.isFile && f.name.endsWith(".so")
-        }?.sortedBy { it.name } ?: emptyList()
+        val searchDirs = listOf(
+            File("/sdcard/Outlast", DRIVERS_SUBDIR),
+            File(ASSET_ROOT, DRIVERS_SUBDIR)
+        )
+        val availableSo = searchDirs.flatMap { dir ->
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".so") }?.toList() ?: emptyList()
+        }.distinctBy { it.name }.sortedBy { it.name }
 
         val labels = mutableListOf("Stock Adreno 810 (libvulkan.so)")
         val paths = mutableListOf(STOCK_DRIVER)
@@ -293,10 +298,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 Surface.CHANGE_FRAME_RATE_ALWAYS
             )
         }
-        maybeStartRenderLoop()
+        if (nativeLoaded && driverChosen) {
+            val w = surfaceView.width.coerceAtLeast(1280)
+            val h = surfaceView.height.coerceAtLeast(720)
+            nativeOnSurfaceReady(holder.surface, w, h)
+            maybeStartRenderLoop()
+        }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (nativeLoaded && driverChosen && holder.surface.isValid && width > 0 && height > 0) {
+            nativeOnSurfaceReady(holder.surface, width, height)
+        }
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         stopRenderLoop()
@@ -312,13 +326,25 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         renderThread = thread(name = "OutlastRenderThread") {
             hapticsBridge.register()
-            nativeInit(surface, ASSET_ROOT, selectedDriverPath, width, height)
+            val primaryRoot = if (File("/sdcard/Outlast").exists()) "/sdcard/Outlast" else ASSET_ROOT
+            nativeInit(surface, primaryRoot, selectedDriverPath, width, height)
+            nativeOnSurfaceReady(surface, width, height)
             var lastNs = System.nanoTime()
+            var lastHudNs = lastNs
             while (renderRunning) {
                 val nowNs = System.nanoTime()
                 val dt = (nowNs - lastNs) / 1_000_000_000.0
                 lastNs = nowNs
                 nativeTickFrame(dt)
+                if (nowNs - lastHudNs >= 500_000_000L) {
+                    lastHudNs = nowNs
+                    val telemetry = nativeGetTelemetry()
+                    runOnUiThread {
+                        if (renderRunning) {
+                            statusText.text = telemetry
+                        }
+                    }
+                }
             }
             nativeShutdown()
         }

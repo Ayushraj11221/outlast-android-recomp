@@ -30,5 +30,5 @@
 - **Phase 5 (Android Shell & APK):** Scoped `phase4-vulkan-build.yml` to `workflow_dispatch`; created reusable `android-shell/` (`game_entry.h` 4-hook C ABI, `outlast_entry.cpp`, `MainActivity.kt` with Turnip/Adreno driver selector + 120Hz + KB/M + touch overlay, `HapticsBridge.kt` LRA primitives, Gradle project) and `.github/workflows/phase5-apk-build.yml` linking `liboutlast.so` into `Outlast-Android-Recomp-v0.1.apk`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (APK Build Verification) — Resolved `vkWaitSemaphores` dynamically via `vkGetDeviceProcAddr` (with `vkWaitSemaphoresKHR` fallback) for `-Wl,--no-undefined` + Turnip compatibility.
+- **Active Step:** Phase 5 (On-Device Vulkan Presentation) — Wired `OutlastNative` logcat diagnostics, `/sdcard/Outlast/` auto-mount, `nativeOnSurfaceReady`, Vulkan swapchain clear+present loop, and live HUD telemetry.
 - **Next Action:** Download `Outlast-Android-Recomp-v0.1.apk`, install on realme P3 Pro 5G with assets in `/sdcard/Download/Outlast/`, and run on-device smoke tests.
