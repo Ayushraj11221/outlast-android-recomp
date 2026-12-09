@@ -1,3 +1,7 @@
+#include <csignal>
+#include <fcntl.h>
+#include <ucontext.h>
+#include <unistd.h>
 #include "game_entry.h"
 
 #include "../../../../../runtime/cpu_context.h"
@@ -242,7 +246,61 @@ std::atomic<uint32_t> g_last_iat_idx{0xFFFFFFFFu};
 std::mutex g_trace_file_mutex;
 FILE* g_trace_file = nullptr;
 
+char g_trace_file_path[512]{};
+
+void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
+    if (g_trace_file_path[0] != '\0') {
+        const int fd = ::open(g_trace_file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd >= 0) {
+            const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+            uintptr_t pc = 0;
+            uintptr_t lr = 0;
+#if defined(__aarch64__)
+            if (uctx != nullptr) {
+                const auto* uc = reinterpret_cast<const ucontext_t*>(uctx);
+                pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+                lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+            }
+#else
+            (void)uctx;
+#endif
+            const uint32_t idx = g_last_iat_idx.load(std::memory_order_relaxed);
+            const char* last_api = (idx < kMaxIatStubs) ? g_iat_names[idx] : "none";
+            char msg[320];
+            const int n = std::snprintf(
+                msg, sizeof(msg),
+                "\n[CRASH] signal=%d fault_addr=0x%llx pc=0x%llx lr=0x%llx last_api=%s\n",
+                sig,
+                static_cast<unsigned long long>(fault),
+                static_cast<unsigned long long>(pc),
+                static_cast<unsigned long long>(lr),
+                last_api);
+            if (n > 0) {
+                (void)::write(fd, msg, static_cast<size_t>(n));
+            }
+            ::close(fd);
+        }
+    }
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    ::sigaction(sig, &dfl, nullptr);
+    ::raise(sig);
+}
+
+void install_crash_trace_handler(const std::string& trace_path) noexcept {
+    std::snprintf(g_trace_file_path, sizeof(g_trace_file_path), "%s", trace_path.c_str());
+    struct sigaction sa{};
+    sa.sa_sigaction = &outlast_crash_signal_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    ::sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGSEGV, &sa, nullptr);
+    ::sigaction(SIGILL, &sa, nullptr);
+    ::sigaction(SIGBUS, &sa, nullptr);
+    ::sigaction(SIGABRT, &sa, nullptr);
+}
+
 void open_iat_trace_file(const std::string& root_dir) noexcept {
+    install_crash_trace_handler(root_dir + "/iat_trace.log");
     std::lock_guard<std::mutex> lock(g_trace_file_mutex);
     if (g_trace_file != nullptr) {
         std::fclose(g_trace_file);
