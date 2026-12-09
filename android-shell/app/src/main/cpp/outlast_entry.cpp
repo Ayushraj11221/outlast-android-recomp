@@ -231,6 +231,33 @@ int16_t norm_to_i16(float v) noexcept {
     return static_cast<int16_t>(c * 32767.0f);
 }
 
+namespace {
+constexpr size_t kMaxIatStubs = 8192;
+char g_iat_names[kMaxIatStubs][96]{};
+std::atomic<uint8_t> g_iat_logged[kMaxIatStubs]{};
+std::atomic<uint64_t> g_unshimmed_calls{0};
+std::atomic<uint32_t> g_last_unshimmed_idx{0xFFFFFFFFu};
+}  // namespace
+
+extern "C" void outlast_log_unshimmed_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
+    if (c != nullptr) {
+        c->rax = 0;
+    }
+    g_unshimmed_calls.fetch_add(1, std::memory_order_relaxed);
+    if (stub_idx < kMaxIatStubs) {
+        g_last_unshimmed_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        uint8_t expected = 0;
+        if (g_iat_logged[stub_idx].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            const uint64_t rcx = (c != nullptr) ? c->rcx : 0ULL;
+            const uint64_t rdx = (c != nullptr) ? c->rdx : 0ULL;
+            LOGI("IAT unshimmed: %s (rcx=0x%llx, rdx=0x%llx)",
+                 g_iat_names[stub_idx],
+                 static_cast<unsigned long long>(rcx),
+                 static_cast<unsigned long long>(rdx));
+        }
+    }
+}
+
 bool map_pe_image_and_tls(const std::string& asset_root,
                           uint64_t stack_base,
                           uint64_t stack_limit,
@@ -331,15 +358,13 @@ bool map_pe_image_and_tls(const std::string& asset_root,
 
     // Patch PE Import Address Table (IAT) so indirect calls & data imports resolve to shims
     if (import_dir_rva != 0 && import_dir_rva < outlast::g_mem_span) {
-        constexpr size_t kMaxIatStubs = 8192;
-        void* iat_mem = ::mmap(nullptr, kMaxIatStubs * 16, PROT_READ | PROT_WRITE,
+        void* iat_mem = ::mmap(nullptr, kMaxIatStubs * 32, PROT_READ | PROT_WRITE | PROT_EXEC,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (iat_mem != MAP_FAILED) {
             auto* iat_base = static_cast<uint8_t*>(iat_mem);
             size_t stub_idx = 0;
             size_t shimmed_count = 0;
             size_t unshimmed_count = 0;
-            auto unshimmed_stub = +[](outlast::CPUContext* c) noexcept { c->rax = 0; };
             static const char kAmdCmdLine[] = "OLGame.exe -nosound -nomovies";
 
             struct PeImportDesc {
@@ -389,13 +414,31 @@ bool map_pe_image_and_tls(const std::string& asset_root,
                         }
                     }
                     outlast::LiftedFunc fn = outlast::shims::lookup_shim(dll_upper.c_str(), sym_name.c_str());
+                    uint8_t* slot_ptr = iat_base + stub_idx * 32;
+                    if (stub_idx < kMaxIatStubs) {
+                        snprintf(g_iat_names[stub_idx], sizeof(g_iat_names[stub_idx]),
+                                 "%s!%s", dll_upper.c_str(), sym_name.c_str());
+                    }
                     if (fn != nullptr) {
                         ++shimmed_count;
                     } else {
-                        fn = unshimmed_stub;
                         ++unshimmed_count;
+#if defined(__aarch64__)
+                        // 32-byte slot: movz x1, #stub_idx; ldr x16, #12; br x16; nop; .quad target
+                        auto* code = reinterpret_cast<uint32_t*>(slot_ptr);
+                        code[0] = 0xD2800001u | ((static_cast<uint32_t>(stub_idx) & 0xFFFFu) << 5);
+                        code[1] = 0x58000070u;
+                        code[2] = 0xD61F0200u;
+                        code[3] = 0xD503201Fu;
+                        const uint64_t target_fn = reinterpret_cast<uint64_t>(&outlast_log_unshimmed_iat);
+                        std::memcpy(slot_ptr + 16, &target_fn, sizeof(target_fn));
+                        __builtin___clear_cache(reinterpret_cast<char*>(slot_ptr),
+                                                reinterpret_cast<char*>(slot_ptr + 24));
+                        fn = reinterpret_cast<outlast::LiftedFunc>(slot_ptr);
+#else
+                        fn = +[](outlast::CPUContext* c) noexcept { outlast_log_unshimmed_iat(c, kMaxIatStubs); };
+#endif
                     }
-                    uint8_t* slot_ptr = iat_base + stub_idx * 16;
                     const uint64_t stub_va = reinterpret_cast<uint64_t>(slot_ptr);
                     if (sym_name == "_acmdln") {
                         const uint64_t cmd_ptr = reinterpret_cast<uint64_t>(kAmdCmdLine);
@@ -607,10 +650,13 @@ extern "C" void Game_TickFrame(double delta_seconds) {
         g_fps_window_start = now;
     }
     if (total == 1 || (total % 120ULL) == 0ULL) {
-        LOGI("Game_TickFrame: frame=%llu, fps=%u, swapchain=%s",
+        const uint32_t last_idx = g_last_unshimmed_idx.load(std::memory_order_relaxed);
+        const char* last_api = (last_idx < kMaxIatStubs) ? g_iat_names[last_idx] : "none";
+        LOGI("Game_TickFrame: frame=%llu, fps=%u, unshimmed_calls=%llu, last_api=%s",
              static_cast<unsigned long long>(total),
              g_fps.load(std::memory_order_relaxed),
-             backend.has_swapchain() ? "active" : "none");
+             static_cast<unsigned long long>(g_unshimmed_calls.load(std::memory_order_relaxed)),
+             last_api);
     }
 }
 
