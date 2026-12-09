@@ -1,0 +1,5 @@
+=== Phase 2 Lift & NDK Compile Summary ===
+NDK: /usr/local/lib/android/sdk/ndk/30.0.16248370
+Total shards generated: 640
+Sample shards compiled: 2
+Sample shared library:  -rwxr-xr-x 1 runner runner 804K Dec  9 02:27 build/liboutlast_sample.so
