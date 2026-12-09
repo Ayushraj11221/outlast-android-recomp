@@ -97,6 +97,7 @@ private:
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
+    PFN_vkWaitSemaphores pfn_wait_semaphores_ = nullptr;
     VkQueue graphics_queue_ = VK_NULL_HANDLE;
     uint32_t graphics_queue_family_ = 0;
 

@@ -154,6 +154,12 @@ bool AdrenoVulkanBackend::create_logical_device() noexcept {
     }
 
     vkGetDeviceQueue(device_, graphics_queue_family_, 0, &graphics_queue_);
+    pfn_wait_semaphores_ = reinterpret_cast<PFN_vkWaitSemaphores>(
+        vkGetDeviceProcAddr(device_, "vkWaitSemaphores"));
+    if (pfn_wait_semaphores_ == nullptr) {
+        pfn_wait_semaphores_ = reinterpret_cast<PFN_vkWaitSemaphores>(
+            vkGetDeviceProcAddr(device_, "vkWaitSemaphoresKHR"));
+    }
 
     VkCommandPoolCreateInfo pci{};
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -361,6 +367,7 @@ void AdrenoVulkanBackend::shutdown() noexcept {
         }
         vkDestroyDevice(device_, nullptr);
         device_ = VK_NULL_HANDLE;
+        pfn_wait_semaphores_ = nullptr;
     }
     if (instance_ != VK_NULL_HANDLE) {
         if (surface_ != VK_NULL_HANDLE) {
@@ -650,7 +657,7 @@ uint64_t AdrenoVulkanBackend::advance_timeline() noexcept {
 }
 
 bool AdrenoVulkanBackend::wait_timeline(uint64_t value, uint64_t timeout_ns) noexcept {
-    if (!initialized_ || timeline_semaphore_ == VK_NULL_HANDLE) {
+    if (!initialized_ || timeline_semaphore_ == VK_NULL_HANDLE || pfn_wait_semaphores_ == nullptr) {
         return false;
     }
     VkSemaphoreWaitInfo wi{};
@@ -658,7 +665,7 @@ bool AdrenoVulkanBackend::wait_timeline(uint64_t value, uint64_t timeout_ns) noe
     wi.semaphoreCount = 1;
     wi.pSemaphores = &timeline_semaphore_;
     wi.pValues = &value;
-    return vkWaitSemaphores(device_, &wi, timeout_ns) == VK_SUCCESS;
+    return pfn_wait_semaphores_(device_, &wi, timeout_ns) == VK_SUCCESS;
 }
 
 }  // namespace outlast::gfx
