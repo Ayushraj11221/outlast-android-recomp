@@ -247,12 +247,19 @@ std::mutex g_trace_file_mutex;
 FILE* g_trace_file = nullptr;
 
 char g_trace_file_path[512]{};
+struct sigaction g_prev_sigsegv{};
 
 void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
+    const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+    if (sig == SIGSEGV && fault < 0x2000ULL &&
+        (g_prev_sigsegv.sa_flags & SA_SIGINFO) != 0 &&
+        g_prev_sigsegv.sa_sigaction != nullptr) {
+        g_prev_sigsegv.sa_sigaction(sig, info, uctx);
+        return;
+    }
     if (g_trace_file_path[0] != '\0') {
         const int fd = ::open(g_trace_file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
-            const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
             uintptr_t pc = 0;
             uintptr_t lr = 0;
 #if defined(__aarch64__)
@@ -291,9 +298,9 @@ void install_crash_trace_handler(const std::string& trace_path) noexcept {
     std::snprintf(g_trace_file_path, sizeof(g_trace_file_path), "%s", trace_path.c_str());
     struct sigaction sa{};
     sa.sa_sigaction = &outlast_crash_signal_handler;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sa.sa_flags = SA_SIGINFO;
     ::sigemptyset(&sa.sa_mask);
-    ::sigaction(SIGSEGV, &sa, nullptr);
+    ::sigaction(SIGSEGV, &sa, &g_prev_sigsegv);
     ::sigaction(SIGILL, &sa, nullptr);
     ::sigaction(SIGBUS, &sa, nullptr);
     ::sigaction(SIGABRT, &sa, nullptr);
