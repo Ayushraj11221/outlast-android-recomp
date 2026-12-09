@@ -38,10 +38,6 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         private const val INPUT_KEY_UP = 2
         private const val INPUT_MOUSE_MOVE = 3
         private const val INPUT_GAMEPAD_STATE = 5
-
-        init {
-            System.loadLibrary("outlast")
-        }
     }
 
     private external fun nativeInit(
@@ -69,8 +65,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: SurfaceView
     private lateinit var touchOverlay: FrameLayout
+    private lateinit var statusText: TextView
     private lateinit var hapticsBridge: HapticsBridge
 
+    @Volatile
+    private var nativeLoaded = false
     @Volatile
     private var renderRunning = false
     private var renderThread: Thread? = null
@@ -93,6 +92,21 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         touchOverlay = buildTouchOverlay()
         root.addView(touchOverlay)
+
+        statusText = TextView(this).apply {
+            text = "Outlast Recomp • 120Hz"
+            textSize = 11f
+            setTextColor(Color.LTGRAY)
+            alpha = 0.85f
+        }
+        root.addView(
+            statusText,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply { setMargins(24, 24, 0, 0) }
+        )
 
         val toggleBtn = Button(this).apply {
             text = "Touch"
@@ -167,9 +181,27 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     copyDriverToFilesDir(File(chosen)) ?: STOCK_DRIVER
                 }
                 driverChosen = true
-                maybeStartRenderLoop()
+                if (ensureNativeLoaded()) {
+                    maybeStartRenderLoop()
+                }
             }
             .show()
+    }
+
+    private fun ensureNativeLoaded(): Boolean {
+        if (nativeLoaded) return true
+        return try {
+            System.loadLibrary("outlast")
+            nativeLoaded = true
+            statusText.text = "Outlast Recomp • 120Hz ($selectedDriverPath)"
+            true
+        } catch (t: Throwable) {
+            val msg = "Native load failed: ${t.javaClass.simpleName}: ${t.message}"
+            statusText.setTextColor(Color.RED)
+            statusText.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            false
+        }
     }
 
     // Android blocks dlopen() from /sdcard/ (noexec); copy custom driver into app filesDir first.
@@ -245,25 +277,11 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ).apply { setMargins(0, 0, 32, 32) }
         )
 
-        val hint = TextView(this).apply {
-            text = "Outlast Recomp • 120Hz"
-            textSize = 11f
-            setTextColor(Color.LTGRAY)
-            alpha = 0.6f
-        }
-        overlay.addView(
-            hint,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START
-            ).apply { setMargins(24, 24, 0, 0) }
-        )
-
         return overlay
     }
 
     private fun pushTouchGamepad() {
+        if (!nativeLoaded) return
         nativeOnInputEvent(INPUT_GAMEPAD_STATE, 0, 0f, 0f, 0f, 0f, touchButtonsMask, 0, 0)
     }
 
@@ -286,7 +304,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun maybeStartRenderLoop() {
         val surface = surfaceView.holder.surface
-        if (!driverChosen || !surface.isValid || renderRunning) return
+        if (!driverChosen || !nativeLoaded || !surface.isValid || renderRunning) return
 
         val width = surfaceView.width.coerceAtLeast(1280)
         val height = surfaceView.height.coerceAtLeast(720)
@@ -313,6 +331,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!nativeLoaded) return super.dispatchKeyEvent(event)
         val type = when (event.action) {
             KeyEvent.ACTION_DOWN -> INPUT_KEY_DOWN
             KeyEvent.ACTION_UP -> INPUT_KEY_UP
@@ -323,6 +342,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (!nativeLoaded) return super.onGenericMotionEvent(event)
         if ((event.source and InputDevice.SOURCE_MOUSE) != 0) {
             nativeOnInputEvent(INPUT_MOUSE_MOVE, 0, event.x, event.y, 0f, 0f, 0, 0, 0)
             return true

@@ -15,7 +15,69 @@ permissions:
   actions: read
 
 jobs:
+  check-cache:
+    runs-on: ubuntu-latest
+    outputs:
+      need_compile: ${{ steps.check.outputs.need_compile }}
+      reuse_run_id: ${{ steps.check.outputs.reuse_run_id }}
+      reuse_prefix: ${{ steps.check.outputs.reuse_prefix }}
+    steps:
+      - name: Checkout repository (depth 2)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check if lifter changed or precompiled shard artifacts exist
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LIFTER_CHANGED=false
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            if git diff --name-only HEAD~1 HEAD -- lifter/ | grep -q .; then
+              LIFTER_CHANGED=true
+            fi
+          fi
+
+          if [ "$LIFTER_CHANGED" = "true" ]; then
+            echo "lifter/ changed -> full lift & compile required"
+            echo "need_compile=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          check_run() {
+            local wf="$1"
+            local prefix="$2"
+            local run_id
+            run_id=$(gh run list --workflow="$wf" --status=success --limit=1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
+            if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+              return 1
+            fi
+            local count
+            count=$(gh api "/repos/${{ github.repository }}/actions/runs/${run_id}/artifacts" --jq "[.artifacts[] | select(.expired == false and (.name == \"${prefix}-lifted-sources\" or .name == \"${prefix}-objs-g0\" or .name == \"${prefix}-objs-g1\" or .name == \"${prefix}-objs-g2\" or .name == \"${prefix}-objs-g3\"))] | length" 2>/dev/null || echo 0)
+            if [ "$count" -eq 5 ]; then
+              echo "Reusing ${prefix}-* artifacts from ${wf} run ${run_id}"
+              echo "need_compile=false" >> "$GITHUB_OUTPUT"
+              echo "reuse_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+              echo "reuse_prefix=${prefix}" >> "$GITHUB_OUTPUT"
+              return 0
+            fi
+            return 1
+          }
+
+          if check_run "phase5-apk-build.yml" "phase5"; then
+            exit 0
+          fi
+          if check_run "phase3-full-compile.yml" "phase3"; then
+            exit 0
+          fi
+
+          echo "No reusable non-expired shard artifacts found -> full lift & compile required"
+          echo "need_compile=true" >> "$GITHUB_OUTPUT"
+
   lift:
+    needs: check-cache
+    if: needs.check-cache.outputs.need_compile == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -72,7 +134,8 @@ jobs:
           retention-days: 1
 
   compile-shards:
-    needs: lift
+    needs: [check-cache, lift]
+    if: needs.check-cache.outputs.need_compile == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -138,7 +201,8 @@ jobs:
           retention-days: 1
 
   build-apk:
-    needs: [lift, compile-shards]
+    needs: [check-cache, lift, compile-shards]
+    if: always() && needs.check-cache.result == 'success' && (needs.check-cache.outputs.need_compile != 'true' || (needs.lift.result == 'success' && needs.compile-shards.result == 'success'))
     runs-on: ubuntu-latest
 
     steps:
@@ -150,17 +214,36 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq ccache
 
-      - name: Download lifted sources & compiled shard groups
+      - name: Download lifted sources & compiled shard groups (current run)
+        if: needs.check-cache.outputs.need_compile == 'true'
         uses: actions/download-artifact@v4
         with:
           path: build/artifacts
 
+      - name: Download precompiled shard groups (cached run)
+        if: needs.check-cache.outputs.need_compile != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RUN_ID="${{ needs.check-cache.outputs.reuse_run_id }}"
+          PREFIX="${{ needs.check-cache.outputs.reuse_prefix }}"
+          mkdir -p "build/artifacts/${PREFIX}-lifted-sources"
+          gh run download "$RUN_ID" --name "${PREFIX}-lifted-sources" --dir "build/artifacts/${PREFIX}-lifted-sources"
+          for g in 0 1 2 3; do
+            mkdir -p "build/artifacts/${PREFIX}-objs-g${g}"
+            gh run download "$RUN_ID" --name "${PREFIX}-objs-g${g}" --dir "build/artifacts/${PREFIX}-objs-g${g}"
+          done
+
       - name: Extract lifted sources and shard objects
         run: |
-          tar -xzf build/artifacts/phase5-lifted-sources/lifted_sources.tar.gz
+          PREFIX="phase5"
+          if [ "${{ needs.check-cache.outputs.need_compile }}" != "true" ]; then
+            PREFIX="${{ needs.check-cache.outputs.reuse_prefix }}"
+          fi
+          tar -xzf "build/artifacts/${PREFIX}-lifted-sources/lifted_sources.tar.gz"
           mkdir -p build/obj
           for g in 0 1 2 3; do
-            tar -xf "build/artifacts/phase5-objs-g${g}/objs_g${g}.tar" -C build/obj
+            tar -xf "build/artifacts/${PREFIX}-objs-g${g}/objs_g${g}.tar" -C build/obj
           done
 
       - name: Compile runtime, shims & entry (-O2) and link liboutlast.so
@@ -187,11 +270,16 @@ jobs:
 
           mkdir -p android-shell/app/src/main/jniLibs/arm64-v8a
           ls -1 build/obj/*.o > build/objs.rsp
-          "$CXX" --target=aarch64-linux-android28 -shared \
+          "$CXX" --target=aarch64-linux-android28 -shared -static-libstdc++ \
             -o android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so \
             @build/objs.rsp -lvulkan -landroid -ldl -llog
 
-          ls -lh android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so
+          LIBCPP_SO="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          if [ -f "$LIBCPP_SO" ]; then
+            cp "$LIBCPP_SO" android-shell/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+          fi
+
+          ls -lh android-shell/app/src/main/jniLibs/arm64-v8a/
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
