@@ -11,6 +11,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <mutex>
 #include <sched.h>
 #include <string>
@@ -488,9 +489,16 @@ void SetThreadAffinityMask(CPUContext* ctx) noexcept {
 }
 
 void VirtualAlloc(CPUContext* ctx) noexcept {
+    const uint64_t addr = ctx->rcx;
     const size_t size = static_cast<size_t>(ctx->rdx);
+    const uint32_t alloc_type = static_cast<uint32_t>(ctx->r8);
     if (size == 0) {
         ctx->rax = 0;
+        return;
+    }
+    // Commit-only on an already-reserved address: keep the existing block intact.
+    if (addr != 0 && (alloc_type & 0x2000U) == 0 && (alloc_type & 0x1000U) != 0) {
+        ctx->rax = addr;
         return;
     }
     void* mem = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
@@ -501,20 +509,70 @@ void VirtualAlloc(CPUContext* ctx) noexcept {
 void VirtualFree(CPUContext* ctx) noexcept {
     const uint64_t addr = ctx->rcx;
     const size_t size = static_cast<size_t>(ctx->rdx);
-    if (addr != 0 && size > 0) {
+    const uint32_t free_type = static_cast<uint32_t>(ctx->r8);
+    if (addr != 0 && size > 0 && (free_type & 0x8000U) != 0) {
         ::munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), size);
     }
     ctx->rax = 1;
+}
+
+void VirtualProtect(CPUContext* ctx) noexcept {
+    if (ctx->r9 != 0) {
+        mem_write<uint32_t>(ctx->r9, 0x04U);  // PAGE_READWRITE
+    }
+    ctx->rax = 1;
+}
+
+void VirtualQuery(CPUContext* ctx) noexcept {
+    const uint64_t addr = ctx->rcx;
+    const uint64_t mbi_va = ctx->rdx;
+    const size_t len = static_cast<size_t>(ctx->r8);
+    if (mbi_va == 0 || len < 48) {
+        ctx->rax = 0;
+        return;
+    }
+    const uint64_t base = addr & ~0xFFFULL;
+    std::memset(mem_translate(mbi_va), 0, 48);
+    mem_write<uint64_t>(mbi_va + 0, base);
+    mem_write<uint64_t>(mbi_va + 8, base);
+    mem_write<uint32_t>(mbi_va + 16, 0x04U);     // AllocationProtect = PAGE_READWRITE
+    mem_write<uint64_t>(mbi_va + 24, 0x10000ULL);// RegionSize
+    mem_write<uint32_t>(mbi_va + 32, 0x1000U);   // State = MEM_COMMIT
+    mem_write<uint32_t>(mbi_va + 36, 0x04U);     // Protect = PAGE_READWRITE
+    mem_write<uint32_t>(mbi_va + 40, 0x20000U);  // Type = MEM_PRIVATE
+    ctx->rax = 48;
 }
 
 void GetProcessHeap(CPUContext* ctx) noexcept {
     ctx->rax = 0x1ULL;
 }
 
+void HeapCreate(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = 0x1ULL;
+}
+
+void HeapDestroy(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = 1;
+}
+
 void HeapAlloc(CPUContext* ctx) noexcept {
     const uint32_t flags = static_cast<uint32_t>(ctx->rdx);
     const size_t bytes = static_cast<size_t>(ctx->r8);
-    void* ptr = ((flags & 0x08U) != 0) ? std::calloc(1, bytes) : std::malloc(bytes);
+    void* ptr = ((flags & 0x08U) != 0) ? std::calloc(1, bytes ? bytes : 1) : std::malloc(bytes ? bytes : 1);
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+}
+
+void HeapReAlloc(CPUContext* ctx) noexcept {
+    const uint32_t flags = static_cast<uint32_t>(ctx->rdx);
+    void* old_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->r8));
+    const size_t new_bytes = static_cast<size_t>(ctx->r9);
+    const size_t old_bytes = (old_ptr != nullptr) ? ::malloc_usable_size(old_ptr) : 0;
+    void* ptr = std::realloc(old_ptr, new_bytes ? new_bytes : 1);
+    if (ptr != nullptr && (flags & 0x08U) != 0 && new_bytes > old_bytes) {
+        std::memset(static_cast<uint8_t*>(ptr) + old_bytes, 0, new_bytes - old_bytes);
+    }
     ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
 }
 
@@ -523,6 +581,33 @@ void HeapFree(CPUContext* ctx) noexcept {
     std::free(ptr);
     ctx->rax = 1;
 }
+
+void HeapSize(CPUContext* ctx) noexcept {
+    void* ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->r8));
+    ctx->rax = (ptr != nullptr) ? static_cast<uint64_t>(::malloc_usable_size(ptr)) : 0ULL;
+}
+
+void LocalAlloc(CPUContext* ctx) noexcept {
+    const uint32_t flags = static_cast<uint32_t>(ctx->rcx);
+    const size_t bytes = static_cast<size_t>(ctx->rdx);
+    void* ptr = ((flags & 0x40U) != 0) ? std::calloc(1, bytes ? bytes : 1) : std::malloc(bytes ? bytes : 1);
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+}
+
+void LocalFree(CPUContext* ctx) noexcept {
+    std::free(reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->rcx)));
+    ctx->rax = 0;
+}
+
+void GlobalAlloc(CPUContext* ctx) noexcept {
+    const uint32_t flags = static_cast<uint32_t>(ctx->rcx);
+    const size_t bytes = static_cast<size_t>(ctx->rdx);
+    void* ptr = ((flags & 0x40U) != 0) ? std::calloc(1, bytes ? bytes : 1) : std::malloc(bytes ? bytes : 1);
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+}
+
+void GlobalLock(CPUContext* ctx) noexcept { ctx->rax = ctx->rcx; }
+void GlobalUnlock(CPUContext* ctx) noexcept { (void)ctx; ctx->rax = 1; }
 
 void GetLastError(CPUContext* ctx) noexcept {
     ctx->rax = g_last_error;
@@ -578,6 +663,19 @@ void GetModuleHandle(CPUContext* ctx) noexcept {
     ctx->rax = outlast::OL_IMAGE_BASE;
 }
 
+void GetModuleFileNameA(CPUContext* ctx) noexcept {
+    static const char kExePath[] = "C:\\Outlast\\Binaries\\Win64\\OLGame.exe";
+    const size_t len = sizeof(kExePath) - 1;
+    if (ctx->rdx != 0 && ctx->r8 > 0) {
+        const size_t copy_len = std::min<size_t>(len, static_cast<size_t>(ctx->r8) - 1);
+        std::memcpy(mem_translate(ctx->rdx), kExePath, copy_len);
+        mem_write<uint8_t>(ctx->rdx + copy_len, 0);
+        ctx->rax = copy_len;
+        return;
+    }
+    ctx->rax = 0;
+}
+
 void GetModuleFileNameW(CPUContext* ctx) noexcept {
     static const char16_t kExePath[] = u"C:\\Outlast\\Binaries\\Win64\\OLGame.exe";
     const size_t len = (sizeof(kExePath) / sizeof(char16_t)) - 1;
@@ -595,22 +693,72 @@ namespace {
 constexpr uint32_t kMaxTlsSlots = 64;
 std::atomic<uint32_t> g_next_tls_slot{1};
 thread_local std::array<uint64_t, kMaxTlsSlots> g_tls_values{};
+std::atomic<uint64_t> g_unhandled_exception_filter{0};
+std::atomic<uint32_t> g_error_mode{0};
+std::mutex g_cwd_mutex;
+std::string g_cwd_win = "C:\\Outlast\\Binaries\\Win64";
+
+inline uint8_t* active_teb() noexcept {
+    return (outlast::g_tls_teb_base != nullptr) ? outlast::g_tls_teb_base : outlast::g_teb_base;
+}
+
+inline void mirror_tls_to_teb(uint32_t idx, uint64_t val) noexcept {
+    uint8_t* teb = active_teb();
+    if (teb != nullptr && idx < kMaxTlsSlots) {
+        std::memcpy(teb + 0x1480ULL + static_cast<size_t>(idx) * 8ULL, &val, sizeof(val));
+    }
+}
 }  // namespace
 
 void TlsAlloc(CPUContext* ctx) noexcept {
     const uint32_t slot = g_next_tls_slot.fetch_add(1, std::memory_order_relaxed);
-    ctx->rax = (slot < kMaxTlsSlots) ? static_cast<uint64_t>(slot) : 0xFFFFFFFFULL;
+    if (slot < kMaxTlsSlots) {
+        g_tls_values[slot] = 0;
+        mirror_tls_to_teb(slot, 0);
+        ctx->rax = static_cast<uint64_t>(slot);
+    } else {
+        ctx->rax = 0xFFFFFFFFULL;
+    }
 }
 
 void TlsGetValue(CPUContext* ctx) noexcept {
     const uint32_t idx = static_cast<uint32_t>(ctx->rcx);
-    ctx->rax = (idx < kMaxTlsSlots) ? g_tls_values[idx] : 0;
+    if (idx >= kMaxTlsSlots) {
+        g_last_error = 87;  // ERROR_INVALID_PARAMETER
+        ctx->rax = 0;
+        return;
+    }
+    uint64_t val = g_tls_values[idx];
+    uint8_t* teb = active_teb();
+    if (teb != nullptr) {
+        uint64_t teb_val = 0;
+        std::memcpy(&teb_val, teb + 0x1480ULL + static_cast<size_t>(idx) * 8ULL, sizeof(teb_val));
+        if (val == 0 && teb_val != 0) {
+            val = teb_val;
+            g_tls_values[idx] = teb_val;
+        }
+    }
+    g_last_error = 0;
+    ctx->rax = val;
 }
 
 void TlsSetValue(CPUContext* ctx) noexcept {
     const uint32_t idx = static_cast<uint32_t>(ctx->rcx);
     if (idx < kMaxTlsSlots) {
         g_tls_values[idx] = ctx->rdx;
+        mirror_tls_to_teb(idx, ctx->rdx);
+        ctx->rax = 1;
+    } else {
+        g_last_error = 87;
+        ctx->rax = 0;
+    }
+}
+
+void TlsFree(CPUContext* ctx) noexcept {
+    const uint32_t idx = static_cast<uint32_t>(ctx->rcx);
+    if (idx < kMaxTlsSlots) {
+        g_tls_values[idx] = 0;
+        mirror_tls_to_teb(idx, 0);
         ctx->rax = 1;
     } else {
         ctx->rax = 0;
@@ -619,6 +767,223 @@ void TlsSetValue(CPUContext* ctx) noexcept {
 
 void FlsAlloc(CPUContext* ctx) noexcept {
     TlsAlloc(ctx);
+}
+
+void SetUnhandledExceptionFilter(CPUContext* ctx) noexcept {
+    ctx->rax = g_unhandled_exception_filter.exchange(ctx->rcx, std::memory_order_acq_rel);
+}
+
+void SetCriticalSectionSpinCount(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = 4000ULL;
+}
+
+void SetErrorMode(CPUContext* ctx) noexcept {
+    ctx->rax = static_cast<uint64_t>(g_error_mode.exchange(static_cast<uint32_t>(ctx->rcx), std::memory_order_acq_rel));
+}
+
+void GetCurrentThread(CPUContext* ctx) noexcept { (void)ctx; ctx->rax = 0xFFFFFFFFFFFFFFFEULL; }
+void GetCurrentProcess(CPUContext* ctx) noexcept { (void)ctx; ctx->rax = 0xFFFFFFFFFFFFFFFFULL; }
+
+void GetCurrentDirectoryA(CPUContext* ctx) noexcept {
+    const uint32_t cap = static_cast<uint32_t>(ctx->rcx);
+    std::lock_guard<std::mutex> lock(g_cwd_mutex);
+    if (cap == 0 || ctx->rdx == 0) {
+        ctx->rax = g_cwd_win.size() + 1;
+        return;
+    }
+    const size_t copy_len = std::min<size_t>(g_cwd_win.size(), cap - 1);
+    std::memcpy(mem_translate(ctx->rdx), g_cwd_win.data(), copy_len);
+    mem_write<uint8_t>(ctx->rdx + copy_len, 0);
+    ctx->rax = copy_len;
+}
+
+void GetCurrentDirectoryW(CPUContext* ctx) noexcept {
+    const uint32_t cap = static_cast<uint32_t>(ctx->rcx);
+    std::lock_guard<std::mutex> lock(g_cwd_mutex);
+    if (cap == 0 || ctx->rdx == 0) {
+        ctx->rax = g_cwd_win.size() + 1;
+        return;
+    }
+    const size_t copy_len = std::min<size_t>(g_cwd_win.size(), cap - 1);
+    for (size_t i = 0; i < copy_len; ++i) {
+        mem_write<uint16_t>(ctx->rdx + i * 2ULL, static_cast<uint8_t>(g_cwd_win[i]));
+    }
+    mem_write<uint16_t>(ctx->rdx + copy_len * 2ULL, 0);
+    ctx->rax = copy_len;
+}
+
+void SetCurrentDirectoryA(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        const char* p = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+        if (p != nullptr && p[0] != '\0') {
+            std::lock_guard<std::mutex> lock(g_cwd_mutex);
+            g_cwd_win = p;
+        }
+    }
+    ctx->rax = 1;
+}
+
+void SetCurrentDirectoryW(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        const uint64_t va = ctx->rcx;
+        std::string s;
+        for (size_t i = 0; i < 512; ++i) {
+            const uint16_t ch = mem_read<uint16_t>(va + i * 2ULL);
+            if (ch == 0) break;
+            s.push_back(static_cast<char>(ch & 0x7FU));
+        }
+        if (!s.empty()) {
+            std::lock_guard<std::mutex> lock(g_cwd_mutex);
+            g_cwd_win = std::move(s);
+        }
+    }
+    ctx->rax = 1;
+}
+
+void GetEnvironmentStringsW(CPUContext* ctx) noexcept {
+    static const char16_t kEmptyEnvW[2] = {0, 0};
+    ctx->rax = reinterpret_cast<uint64_t>(kEmptyEnvW);
+}
+
+void FreeEnvironmentStringsW(CPUContext* ctx) noexcept {
+    (void)ctx;
+    ctx->rax = 1;
+}
+
+void GetEnvironmentVariableA(CPUContext* ctx) noexcept {
+    (void)ctx;
+    g_last_error = 203;  // ERROR_ENVVAR_NOT_FOUND
+    ctx->rax = 0;
+}
+
+void GetEnvironmentVariableW(CPUContext* ctx) noexcept {
+    (void)ctx;
+    g_last_error = 203;  // ERROR_ENVVAR_NOT_FOUND
+    ctx->rax = 0;
+}
+
+void lstrlenA(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) {
+        ctx->rax = 0;
+        return;
+    }
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    ctx->rax = (s != nullptr) ? std::strlen(s) : 0ULL;
+}
+
+void lstrlenW(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) {
+        ctx->rax = 0;
+        return;
+    }
+    size_t len = 0;
+    while (mem_read<uint16_t>(ctx->rcx + len * 2ULL) != 0 && len < 65536ULL) {
+        ++len;
+    }
+    ctx->rax = len;
+}
+
+void MultiByteToWideChar(CPUContext* ctx) noexcept {
+    const uint64_t src_va = ctx->r8;
+    int cb = static_cast<int>(ctx->r9);
+    uint64_t dst_va = 0;
+    int cch_dst = 0;
+    if (ctx->rsp != 0) {
+        dst_va = mem_read<uint64_t>(ctx->rsp + 0x28);
+        cch_dst = static_cast<int>(mem_read<uint32_t>(ctx->rsp + 0x30));
+    }
+    if (src_va == 0) {
+        ctx->rax = 0;
+        return;
+    }
+    const char* src = reinterpret_cast<const char*>(mem_translate(src_va));
+    const size_t len = (cb < 0) ? (std::strlen(src) + 1) : static_cast<size_t>(cb);
+    if (cch_dst == 0 || dst_va == 0) {
+        ctx->rax = len;
+        return;
+    }
+    const size_t n = std::min<size_t>(len, static_cast<size_t>(cch_dst));
+    for (size_t i = 0; i < n; ++i) {
+        mem_write<uint16_t>(dst_va + i * 2ULL, static_cast<uint8_t>(src[i]));
+    }
+    ctx->rax = n;
+}
+
+void WideCharToMultiByte(CPUContext* ctx) noexcept {
+    const uint64_t src_va = ctx->r8;
+    int cch = static_cast<int>(ctx->r9);
+    uint64_t dst_va = 0;
+    int cb_dst = 0;
+    if (ctx->rsp != 0) {
+        dst_va = mem_read<uint64_t>(ctx->rsp + 0x28);
+        cb_dst = static_cast<int>(mem_read<uint32_t>(ctx->rsp + 0x30));
+    }
+    if (src_va == 0) {
+        ctx->rax = 0;
+        return;
+    }
+    size_t len = 0;
+    if (cch < 0) {
+        while (mem_read<uint16_t>(src_va + len * 2ULL) != 0 && len < 65536ULL) {
+            ++len;
+        }
+        ++len;
+    } else {
+        len = static_cast<size_t>(cch);
+    }
+    if (cb_dst == 0 || dst_va == 0) {
+        ctx->rax = len;
+        return;
+    }
+    const size_t n = std::min<size_t>(len, static_cast<size_t>(cb_dst));
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t w = mem_read<uint16_t>(src_va + i * 2ULL);
+        mem_write<uint8_t>(dst_va + i, (w < 0x80U) ? static_cast<uint8_t>(w) : '?');
+    }
+    ctx->rax = n;
+}
+
+void GlobalMemoryStatusEx(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        std::memset(mem_translate(ctx->rcx), 0, 64);
+        mem_write<uint32_t>(ctx->rcx + 0, 64U);
+        mem_write<uint32_t>(ctx->rcx + 4, 25U);
+        mem_write<uint64_t>(ctx->rcx + 8, 8ULL << 30);
+        mem_write<uint64_t>(ctx->rcx + 16, 6ULL << 30);
+        mem_write<uint64_t>(ctx->rcx + 24, 8ULL << 30);
+        mem_write<uint64_t>(ctx->rcx + 32, 6ULL << 30);
+        mem_write<uint64_t>(ctx->rcx + 40, 0x7FFFFFFE0000ULL);
+        mem_write<uint64_t>(ctx->rcx + 48, 0x7FF000000000ULL);
+    }
+    ctx->rax = 1;
+}
+
+void GetSystemTime(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        struct timespec ts{};
+        ::clock_gettime(CLOCK_REALTIME, &ts);
+        struct tm tm_utc{};
+        ::gmtime_r(&ts.tv_sec, &tm_utc);
+        mem_write<uint16_t>(ctx->rcx + 0, static_cast<uint16_t>(tm_utc.tm_year + 1900));
+        mem_write<uint16_t>(ctx->rcx + 2, static_cast<uint16_t>(tm_utc.tm_mon + 1));
+        mem_write<uint16_t>(ctx->rcx + 4, static_cast<uint16_t>(tm_utc.tm_wday));
+        mem_write<uint16_t>(ctx->rcx + 6, static_cast<uint16_t>(tm_utc.tm_mday));
+        mem_write<uint16_t>(ctx->rcx + 8, static_cast<uint16_t>(tm_utc.tm_hour));
+        mem_write<uint16_t>(ctx->rcx + 10, static_cast<uint16_t>(tm_utc.tm_min));
+        mem_write<uint16_t>(ctx->rcx + 12, static_cast<uint16_t>(tm_utc.tm_sec));
+        mem_write<uint16_t>(ctx->rcx + 14, static_cast<uint16_t>(ts.tv_nsec / 1000000L));
+    }
+    ctx->rax = 0;
+}
+
+void GetLocalTime(CPUContext* ctx) noexcept {
+    GetSystemTime(ctx);
+}
+
+void SystemTimeToFileTime(CPUContext* ctx) noexcept {
+    GetSystemTimeAsFileTime(ctx);
+    ctx->rax = 1;
 }
 
 void GetVersionExW(CPUContext* ctx) noexcept {
@@ -675,42 +1040,81 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "SetThreadAffinityMask", &SetThreadAffinityMask);
     register_shim("KERNEL32.DLL", "VirtualAlloc", &VirtualAlloc);
     register_shim("KERNEL32.DLL", "VirtualFree", &VirtualFree);
+    register_shim("KERNEL32.DLL", "VirtualProtect", &VirtualProtect);
+    register_shim("KERNEL32.DLL", "VirtualQuery", &VirtualQuery);
     register_shim("KERNEL32.DLL", "GetProcessHeap", &GetProcessHeap);
+    register_shim("KERNEL32.DLL", "HeapCreate", &HeapCreate);
+    register_shim("KERNEL32.DLL", "HeapDestroy", &HeapDestroy);
     register_shim("KERNEL32.DLL", "HeapAlloc", &HeapAlloc);
+    register_shim("KERNEL32.DLL", "HeapReAlloc", &HeapReAlloc);
     register_shim("KERNEL32.DLL", "HeapFree", &HeapFree);
+    register_shim("KERNEL32.DLL", "HeapSize", &HeapSize);
+    register_shim("KERNEL32.DLL", "LocalAlloc", &LocalAlloc);
+    register_shim("KERNEL32.DLL", "LocalFree", &LocalFree);
+    register_shim("KERNEL32.DLL", "GlobalAlloc", &GlobalAlloc);
+    register_shim("KERNEL32.DLL", "GlobalLock", &GlobalLock);
+    register_shim("KERNEL32.DLL", "GlobalUnlock", &GlobalUnlock);
     register_shim("KERNEL32.DLL", "GetLastError", &GetLastError);
     register_shim("KERNEL32.DLL", "SetLastError", &SetLastError);
     register_shim("KERNEL32.DLL", "EncodePointer", &EncodePointer);
     register_shim("KERNEL32.DLL", "DecodePointer", &DecodePointer);
     register_shim("KERNEL32.DLL", "GetCurrentThreadId", &GetCurrentThreadId);
     register_shim("KERNEL32.DLL", "GetCurrentProcessId", &GetCurrentProcessId);
+    register_shim("KERNEL32.DLL", "GetCurrentThread", &GetCurrentThread);
+    register_shim("KERNEL32.DLL", "GetCurrentProcess", &GetCurrentProcess);
     register_shim("KERNEL32.DLL", "GetProcessId", &GetProcessId);
     register_shim("KERNEL32.DLL", "IsDebuggerPresent", &IsDebuggerPresent);
     register_shim("KERNEL32.DLL", "GetSystemTimeAsFileTime", &GetSystemTimeAsFileTime);
+    register_shim("KERNEL32.DLL", "GetSystemTime", &GetSystemTime);
+    register_shim("KERNEL32.DLL", "GetLocalTime", &GetLocalTime);
+    register_shim("KERNEL32.DLL", "SystemTimeToFileTime", &SystemTimeToFileTime);
     register_shim("KERNEL32.DLL", "GetCommandLineA", &GetCommandLineA);
     register_shim("KERNEL32.DLL", "GetCommandLineW", &GetCommandLineW);
     register_shim("KERNEL32.DLL", "GetStartupInfoW", &GetStartupInfoW);
     register_shim("KERNEL32.DLL", "GetModuleHandleA", &GetModuleHandle);
     register_shim("KERNEL32.DLL", "GetModuleHandleW", &GetModuleHandle);
+    register_shim("KERNEL32.DLL", "GetModuleFileNameA", &GetModuleFileNameA);
     register_shim("KERNEL32.DLL", "GetModuleFileNameW", &GetModuleFileNameW);
+    register_shim("KERNEL32.DLL", "GetCurrentDirectoryA", &GetCurrentDirectoryA);
+    register_shim("KERNEL32.DLL", "GetCurrentDirectoryW", &GetCurrentDirectoryW);
+    register_shim("KERNEL32.DLL", "SetCurrentDirectoryA", &SetCurrentDirectoryA);
+    register_shim("KERNEL32.DLL", "SetCurrentDirectoryW", &SetCurrentDirectoryW);
+    register_shim("KERNEL32.DLL", "GetEnvironmentStringsW", &GetEnvironmentStringsW);
+    register_shim("KERNEL32.DLL", "FreeEnvironmentStringsW", &FreeEnvironmentStringsW);
+    register_shim("KERNEL32.DLL", "GetEnvironmentVariableA", &GetEnvironmentVariableA);
+    register_shim("KERNEL32.DLL", "GetEnvironmentVariableW", &GetEnvironmentVariableW);
+    register_shim("KERNEL32.DLL", "lstrlenA", &lstrlenA);
+    register_shim("KERNEL32.DLL", "lstrlenW", &lstrlenW);
+    register_shim("KERNEL32.DLL", "MultiByteToWideChar", &MultiByteToWideChar);
+    register_shim("KERNEL32.DLL", "WideCharToMultiByte", &WideCharToMultiByte);
+    register_shim("KERNEL32.DLL", "GlobalMemoryStatusEx", &GlobalMemoryStatusEx);
     register_shim("KERNEL32.DLL", "TlsAlloc", &TlsAlloc);
     register_shim("KERNEL32.DLL", "TlsGetValue", &TlsGetValue);
     register_shim("KERNEL32.DLL", "TlsSetValue", &TlsSetValue);
-    register_shim("KERNEL32.DLL", "TlsFree", &stub_one);
+    register_shim("KERNEL32.DLL", "TlsFree", &TlsFree);
     register_shim("KERNEL32.DLL", "FlsAlloc", &FlsAlloc);
     register_shim("KERNEL32.DLL", "FlsGetValue", &TlsGetValue);
     register_shim("KERNEL32.DLL", "FlsSetValue", &TlsSetValue);
-    register_shim("KERNEL32.DLL", "FlsFree", &stub_one);
+    register_shim("KERNEL32.DLL", "FlsFree", &TlsFree);
     register_shim("KERNEL32.DLL", "GetVersionExW", &GetVersionExW);
+    register_shim("KERNEL32.DLL", "VerifyVersionInfoW", &stub_one);
+    register_shim("KERNEL32.DLL", "VerSetConditionMask", &stub_one);
     register_shim("KERNEL32.DLL", "GetSystemInfo", &GetSystemInfo);
     register_shim("KERNEL32.DLL", "IsProcessorFeaturePresent", &IsProcessorFeaturePresent);
+    register_shim("KERNEL32.DLL", "SetUnhandledExceptionFilter", &SetUnhandledExceptionFilter);
+    register_shim("KERNEL32.DLL", "SetErrorMode", &SetErrorMode);
     register_shim("KERNEL32.DLL", "InitializeCriticalSection", &stub_zero);
     register_shim("KERNEL32.DLL", "InitializeCriticalSectionAndSpinCount", &stub_one);
+    register_shim("KERNEL32.DLL", "SetCriticalSectionSpinCount", &SetCriticalSectionSpinCount);
+    register_shim("KERNEL32.DLL", "TryEnterCriticalSection", &stub_one);
     register_shim("KERNEL32.DLL", "EnterCriticalSection", &stub_zero);
     register_shim("KERNEL32.DLL", "LeaveCriticalSection", &stub_zero);
     register_shim("KERNEL32.DLL", "DeleteCriticalSection", &stub_zero);
     register_shim("KERNEL32.DLL", "CreateEventA", &stub_handle);
     register_shim("KERNEL32.DLL", "CreateEventW", &stub_handle);
+    register_shim("KERNEL32.DLL", "SetEvent", &stub_one);
+    register_shim("KERNEL32.DLL", "ResetEvent", &stub_one);
+    register_shim("KERNEL32.DLL", "PulseEvent", &stub_one);
     register_shim("KERNEL32.DLL", "CreateMutexA", &stub_handle);
     register_shim("KERNEL32.DLL", "CreateMutexW", &stub_handle);
     register_shim("KERNEL32.DLL", "CreateSemaphoreA", &stub_handle);
@@ -718,6 +1122,8 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "ReleaseMutex", &stub_one);
     register_shim("KERNEL32.DLL", "WaitForSingleObject", &stub_zero);
     register_shim("KERNEL32.DLL", "WaitForMultipleObjectsEx", &stub_zero);
+    register_shim("KERNEL32.DLL", "SetThreadPriority", &stub_one);
+    register_shim("KERNEL32.DLL", "SetThreadIdealProcessor", &stub_zero);
     register_shim("KERNEL32.DLL", "OutputDebugStringW", &stub_zero);
 }
 

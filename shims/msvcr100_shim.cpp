@@ -1,15 +1,18 @@
 #include "shim_registry.h"
 
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <mutex>
+#include <vector>
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -182,6 +185,73 @@ void crt_time64(CPUContext* ctx) noexcept {
 }
 void crt_abort(CPUContext* ctx) noexcept { (void)ctx; std::abort(); }
 void crt_exit(CPUContext* ctx) noexcept { std::exit(static_cast<int>(ctx->rcx)); }
+
+namespace {
+std::array<std::recursive_mutex, 64> g_crt_locks;
+std::mutex g_onexit_mutex;
+std::vector<uint64_t> g_onexit_funcs;
+alignas(16) uint8_t g_iob_storage[3 * 48]{};
+}  // namespace
+
+void crt_amsg_exit(CPUContext* ctx) noexcept {
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
+                        "MSVCR100!_amsg_exit(%d)", static_cast<int>(ctx->rcx));
+#endif
+    std::exit(static_cast<int>(ctx->rcx ? ctx->rcx : 255));
+}
+
+void crt_cexit(CPUContext* ctx) noexcept {
+    std::vector<uint64_t> funcs;
+    {
+        std::lock_guard<std::mutex> lock(g_onexit_mutex);
+        funcs.swap(g_onexit_funcs);
+    }
+    for (auto it = funcs.rbegin(); it != funcs.rend(); ++it) {
+        if (*it != 0) {
+            dispatch_indirect_call(*it, ctx);
+        }
+    }
+    ctx->rax = 0;
+}
+
+void crt_lock(CPUContext* ctx) noexcept {
+    g_crt_locks[static_cast<size_t>(ctx->rcx) & 63U].lock();
+    ctx->rax = 0;
+}
+
+void crt_unlock(CPUContext* ctx) noexcept {
+    g_crt_locks[static_cast<size_t>(ctx->rcx) & 63U].unlock();
+    ctx->rax = 0;
+}
+
+void crt_onexit(CPUContext* ctx) noexcept {
+    if (ctx->rcx != 0) {
+        std::lock_guard<std::mutex> lock(g_onexit_mutex);
+        g_onexit_funcs.push_back(ctx->rcx);
+    }
+    ctx->rax = ctx->rcx;
+}
+
+void crt_purecall(CPUContext* ctx) noexcept {
+    (void)ctx;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", "MSVCR100!_purecall invoked");
+#endif
+    ctx->rax = 0;
+}
+
+void crt_terminate(CPUContext* ctx) noexcept {
+    (void)ctx;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", "MSVCR100!terminate invoked");
+#endif
+    std::abort();
+}
+
+void crt_iob_func(CPUContext* ctx) noexcept {
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_iob_storage));
+}
 
 // MSVC CRT startup initializers (_initterm / _initterm_e / __getmainargs / _ismbblead)
 void crt_initterm(CPUContext* ctx) noexcept {
@@ -466,6 +536,17 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "abort", &crt_abort);
     register_shim("MSVCR100.DLL", "exit", &crt_exit);
     register_shim("MSVCR100.DLL", "_exit", &crt_exit);
+    register_shim("MSVCR100.DLL", "_amsg_exit", &crt_amsg_exit);
+    register_shim("MSVCR100.DLL", "_cexit", &crt_cexit);
+    register_shim("MSVCR100.DLL", "_c_exit", &crt_cexit);
+    register_shim("MSVCR100.DLL", "_lock", &crt_lock);
+    register_shim("MSVCR100.DLL", "_unlock", &crt_unlock);
+    register_shim("MSVCR100.DLL", "_onexit", &crt_onexit);
+    register_shim("MSVCR100.DLL", "__dllonexit", &crt_onexit);
+    register_shim("MSVCR100.DLL", "_purecall", &crt_purecall);
+    register_shim("MSVCR100.DLL", "?terminate@@YAXXZ", &crt_terminate);
+    register_shim("MSVCR100.DLL", "unexpected", &crt_terminate);
+    register_shim("MSVCR100.DLL", "__iob_func", &crt_iob_func);
     register_shim("MSVCR100.DLL", "_initterm", &crt_initterm);
     register_shim("MSVCR100.DLL", "_initterm_e", &crt_initterm_e);
     register_shim("MSVCR100.DLL", "__getmainargs", &crt_getmainargs);
@@ -493,8 +574,7 @@ void register_msvcr100_shims() {
         "localeconv", "_wcsicoll", "wcscoll", "rewind", "fwrite", "fseek",
         "_wstat64", "strtoul", "_ftime64", "strtol", "strspn", "strcspn",
         "modf", "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
-        "_unlock", "__dllonexit", "_lock", "_onexit", "?terminate@@YAXXZ",
-        "_amsg_exit", "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
+        "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
         "_vsnprintf", "_wfopen_s", "fclose", "_set_abort_behavior",
         "_vsnprintf_s", "_vsnwprintf_s", "__C_specific_handler", "wprintf",
         "_wtoi64", "wcstoul", "swscanf_s",
@@ -502,11 +582,10 @@ void register_msvcr100_shims() {
         "_wstrtime_s", "_wstrdate_s", "_wcsnicmp", "wcstod", "_wtof",
         "_wstat64i32", "_gmtime64_s",
         "_wutime64", "_CxxThrowException", "ldexp", "__CxxFrameHandler3",
-        "_wtoi", "_wcsicmp", "_purecall", "frexp", "_vsnwprintf",
-        "iswpunct", "__iob_func", "sprintf",
+        "_wtoi", "_wcsicmp", "frexp", "_vsnwprintf",
+        "iswpunct", "sprintf",
         "_set_invalid_parameter_handler", "fgets", "fflush",
         "_set_purecall_handler", "printf", "_XcptFilter",
-        "_cexit",
         "_configthreadlocale", "__setusermatherr", "_commode", "_fmode",
         "__set_app_type", "__crt_debugger_hook",
         "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",

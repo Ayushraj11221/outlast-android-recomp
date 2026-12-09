@@ -115,7 +115,7 @@ inline uint8_t* mem_translate(uint64_t va) noexcept {
     if (__builtin_expect(va >= OL_IMAGE_BASE && va < OL_IMAGE_BASE + g_mem_span, 1)) {
         return g_mem_base + (va - OL_IMAGE_BASE);
     }
-    if (__builtin_expect(va < 0x1000ULL, 0)) {
+    if (__builtin_expect(va < 0x2000ULL, 0)) {
         uint8_t* teb = (g_tls_teb_base != nullptr) ? g_tls_teb_base : g_teb_base;
         if (teb != nullptr) {
             return teb + va;

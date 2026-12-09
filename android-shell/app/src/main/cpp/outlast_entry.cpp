@@ -87,7 +87,9 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
     if (uctx != nullptr) {
         auto* uc = reinterpret_cast<ucontext_t*>(uctx);
         pc = static_cast<uint64_t>(uc->uc_mcontext.pc);
-        if (sig == SIGSEGV && fault_addr < 0x1000ULL && outlast::g_teb_base != nullptr && pc >= 0x1000ULL) {
+        if (sig == SIGSEGV && fault_addr < 0x2000ULL && pc >= 0x1000ULL) {
+            uint8_t* teb_ptr = (outlast::g_tls_teb_base != nullptr) ? outlast::g_tls_teb_base : outlast::g_teb_base;
+            if (teb_ptr != nullptr) {
             const uint32_t insn = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(pc));
             const bool is_uimm = (insn & 0x3B000000u) == 0x39000000u;
             const bool is_reg  = (insn & 0x3B200C00u) == 0x38200800u;
@@ -98,7 +100,7 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
                 const uint32_t opc  = (insn >> 22) & 3u;
                 const uint32_t rn   = (insn >> 5) & 0x1Fu;
                 const uint32_t rt   = insn & 0x1Fu;
-                uint8_t* host_ptr   = outlast::g_teb_base + fault_addr;
+                uint8_t* host_ptr   = teb_ptr + fault_addr;
                 if (opc == 0u) {
                     const uint64_t val = (rt == 31u) ? 0ULL : uc->uc_mcontext.regs[rt];
                     if (size == 0u) { uint8_t v = static_cast<uint8_t>(val); std::memcpy(host_ptr, &v, 1); }
@@ -132,6 +134,7 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
                 }
                 uc->uc_mcontext.pc += 4;
                 return;
+            }
             }
         }
     }
@@ -237,17 +240,43 @@ int16_t norm_to_i16(float v) noexcept {
 
 namespace {
 constexpr size_t kMaxIatStubs = 8192;
+constexpr size_t kIatRingSize = 16;
 char g_iat_names[kMaxIatStubs][96]{};
 outlast::LiftedFunc g_iat_orig_fn[kMaxIatStubs]{};
 std::atomic<uint8_t> g_iat_logged[kMaxIatStubs]{};
 std::atomic<uint64_t> g_total_iat_calls{0};
 std::atomic<uint32_t> g_unique_iat_seq{0};
 std::atomic<uint32_t> g_last_iat_idx{0xFFFFFFFFu};
+std::atomic<uint32_t> g_iat_ring[kIatRingSize]{};
+std::atomic<uint64_t> g_iat_ring_seq{0};
 std::mutex g_trace_file_mutex;
 FILE* g_trace_file = nullptr;
 
 char g_trace_file_path[512]{};
 struct sigaction g_prev_sigsegv{};
+
+void format_dl_symbol(uintptr_t addr, char* out, size_t out_sz) noexcept {
+    if (addr == 0) {
+        std::snprintf(out, out_sz, "0x0");
+        return;
+    }
+    Dl_info dli{};
+    if (::dladdr(reinterpret_cast<const void*>(addr), &dli) != 0) {
+        if (dli.dli_sname != nullptr && dli.dli_saddr != nullptr) {
+            const uintptr_t off = addr - reinterpret_cast<uintptr_t>(dli.dli_saddr);
+            std::snprintf(out, out_sz, "%s+0x%llx", dli.dli_sname, static_cast<unsigned long long>(off));
+            return;
+        }
+        if (dli.dli_fname != nullptr && dli.dli_fbase != nullptr) {
+            const char* slash = std::strrchr(dli.dli_fname, '/');
+            const char* base_name = (slash != nullptr) ? (slash + 1) : dli.dli_fname;
+            const uintptr_t off = addr - reinterpret_cast<uintptr_t>(dli.dli_fbase);
+            std::snprintf(out, out_sz, "%s+0x%llx", base_name, static_cast<unsigned long long>(off));
+            return;
+        }
+    }
+    std::snprintf(out, out_sz, "unknown");
+}
 
 void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
     const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
@@ -257,37 +286,86 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
         g_prev_sigsegv.sa_sigaction(sig, info, uctx);
         return;
     }
+    uintptr_t pc = 0;
+    uintptr_t lr = 0;
+    uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, x8 = 0;
+#if defined(__aarch64__)
+    if (uctx != nullptr) {
+        const auto* uc = reinterpret_cast<const ucontext_t*>(uctx);
+        pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+        lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+        x0 = static_cast<uint64_t>(uc->uc_mcontext.regs[0]);
+        x1 = static_cast<uint64_t>(uc->uc_mcontext.regs[1]);
+        x2 = static_cast<uint64_t>(uc->uc_mcontext.regs[2]);
+        x3 = static_cast<uint64_t>(uc->uc_mcontext.regs[3]);
+        x8 = static_cast<uint64_t>(uc->uc_mcontext.regs[8]);
+    }
+#else
+    (void)uctx;
+#endif
+    char pc_sym[160]{};
+    char lr_sym[160]{};
+    format_dl_symbol(pc, pc_sym, sizeof(pc_sym));
+    format_dl_symbol(lr, lr_sym, sizeof(lr_sym));
+
+    const uint32_t idx = g_last_iat_idx.load(std::memory_order_relaxed);
+    const char* last_api = (idx < kMaxIatStubs) ? g_iat_names[idx] : "none";
+
+    std::snprintf(g_crash_hud, sizeof(g_crash_hud),
+                  "CRASH sig=%d fault=0x%llx pc=%s (%s)",
+                  sig,
+                  static_cast<unsigned long long>(fault),
+                  pc_sym,
+                  last_api);
+    g_has_crash.store(true, std::memory_order_release);
+
     if (g_trace_file_path[0] != '\0') {
         const int fd = ::open(g_trace_file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
         if (fd >= 0) {
-            uintptr_t pc = 0;
-            uintptr_t lr = 0;
-#if defined(__aarch64__)
-            if (uctx != nullptr) {
-                const auto* uc = reinterpret_cast<const ucontext_t*>(uctx);
-                pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
-                lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
-            }
-#else
-            (void)uctx;
-#endif
-            const uint32_t idx = g_last_iat_idx.load(std::memory_order_relaxed);
-            const char* last_api = (idx < kMaxIatStubs) ? g_iat_names[idx] : "none";
-            char msg[320];
+            char msg[1024];
             const int n = std::snprintf(
                 msg, sizeof(msg),
-                "\n[CRASH] signal=%d fault_addr=0x%llx pc=0x%llx lr=0x%llx last_api=%s\n",
+                "\n[CRASH] signal=%d fault_addr=0x%llx pc=0x%llx (%s) lr=0x%llx (%s) last_api=%s\n"
+                "[CRASH_REGS] x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=0x%llx\n",
                 sig,
                 static_cast<unsigned long long>(fault),
-                static_cast<unsigned long long>(pc),
-                static_cast<unsigned long long>(lr),
-                last_api);
+                static_cast<unsigned long long>(pc), pc_sym,
+                static_cast<unsigned long long>(lr), lr_sym,
+                last_api,
+                static_cast<unsigned long long>(x0),
+                static_cast<unsigned long long>(x1),
+                static_cast<unsigned long long>(x2),
+                static_cast<unsigned long long>(x3),
+                static_cast<unsigned long long>(x8));
             if (n > 0) {
                 (void)::write(fd, msg, static_cast<size_t>(n));
+            }
+            const uint64_t total_ring = g_iat_ring_seq.load(std::memory_order_relaxed);
+            const size_t count = static_cast<size_t>(std::min<uint64_t>(total_ring, kIatRingSize));
+            const uint64_t start = total_ring - count;
+            char ring_hdr[] = "[CRASH_IAT_RING] recent calls (oldest -> newest):\n";
+            (void)::write(fd, ring_hdr, sizeof(ring_hdr) - 1);
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t ridx = g_iat_ring[(start + i) & (kIatRingSize - 1)].load(std::memory_order_relaxed);
+                const char* rname = (ridx < kMaxIatStubs) ? g_iat_names[ridx] : "none";
+                char line[160];
+                const int ln = std::snprintf(line, sizeof(line), "  [%zu] %s\n", i, rname);
+                if (ln > 0) {
+                    (void)::write(fd, line, static_cast<size_t>(ln));
+                }
             }
             ::close(fd);
         }
     }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
+                        "[CRASH] sig=%d fault=0x%llx pc=0x%llx (%s) lr=0x%llx (%s) last_api=%s",
+                        sig,
+                        static_cast<unsigned long long>(fault),
+                        static_cast<unsigned long long>(pc), pc_sym,
+                        static_cast<unsigned long long>(lr), lr_sym,
+                        last_api);
+#endif
     struct sigaction dfl{};
     dfl.sa_handler = SIG_DFL;
     ::sigaction(sig, &dfl, nullptr);
@@ -336,6 +414,8 @@ extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noe
     outlast::LiftedFunc orig = nullptr;
     if (stub_idx < kMaxIatStubs) {
         g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        const uint64_t rseq = g_iat_ring_seq.fetch_add(1, std::memory_order_relaxed);
+        g_iat_ring[rseq & (kIatRingSize - 1)].store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
         orig = g_iat_orig_fn[stub_idx];
         uint8_t expected = 0;
         if (g_iat_logged[stub_idx].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
@@ -447,16 +527,104 @@ bool map_pe_image_and_tls(const std::string& asset_root,
         if (sec.virtual_address >= outlast::g_mem_span) {
             continue;
         }
-        const size_t max_copy = std::min<size_t>(sec.size_of_raw_data,
-                                                 outlast::g_mem_span - sec.virtual_address);
+        const size_t avail = outlast::g_mem_span - sec.virtual_address;
+        const size_t raw_cap = (sec.virtual_size > 0)
+                                   ? std::min<size_t>(sec.size_of_raw_data, sec.virtual_size)
+                                   : static_cast<size_t>(sec.size_of_raw_data);
+        const size_t max_copy = std::min<size_t>(raw_cap, avail);
         if (max_copy > 0 && sec.pointer_to_raw_data > 0) {
             pe_file.seekg(static_cast<std::streamoff>(sec.pointer_to_raw_data), std::ios::beg);
             pe_file.read(reinterpret_cast<char*>(outlast::g_mem_base + sec.virtual_address),
                          static_cast<std::streamsize>(max_copy));
         }
+        if (sec.virtual_size > max_copy) {
+            const size_t zero_len = std::min<size_t>(sec.virtual_size - max_copy, avail - max_copy);
+            if (zero_len > 0) {
+                std::memset(outlast::g_mem_base + sec.virtual_address + max_copy, 0, zero_len);
+            }
+        }
     }
 
     out_entry_va = outlast::OL_IMAGE_BASE + entry_rva;
+
+    // Allocate real guest .data buffers inside g_mem_base (0x144000000+) for MSVC CRT data imports.
+    size_t guest_data_cursor = 0x04000000ULL;
+    auto alloc_guest_data = [&](size_t bytes) noexcept -> uint64_t {
+        const size_t aligned = (bytes + 15ULL) & ~15ULL;
+        if (guest_data_cursor + aligned > outlast::g_mem_span) {
+            return 0ULL;
+        }
+        const uint64_t va = outlast::OL_IMAGE_BASE + guest_data_cursor;
+        std::memset(outlast::g_mem_base + guest_data_cursor, 0, aligned);
+        guest_data_cursor += aligned;
+        return va;
+    };
+
+    static const char kGuestCmdLineA[] = "OLGame.exe -nosound -nomovies";
+    static const char16_t kGuestCmdLineW[] = u"OLGame.exe -nosound -nomovies";
+    const uint64_t cmd_a_str_va = alloc_guest_data(sizeof(kGuestCmdLineA));
+    if (cmd_a_str_va != 0) {
+        std::memcpy(outlast::mem_translate(cmd_a_str_va), kGuestCmdLineA, sizeof(kGuestCmdLineA));
+    }
+    const uint64_t cmd_w_str_va = alloc_guest_data(sizeof(kGuestCmdLineW));
+    if (cmd_w_str_va != 0) {
+        std::memcpy(outlast::mem_translate(cmd_w_str_va), kGuestCmdLineW, sizeof(kGuestCmdLineW));
+    }
+    const uint64_t acmdln_va = alloc_guest_data(sizeof(uint64_t));
+    if (acmdln_va != 0) outlast::mem_write<uint64_t>(acmdln_va, cmd_a_str_va);
+    const uint64_t wcmdln_va = alloc_guest_data(sizeof(uint64_t));
+    if (wcmdln_va != 0) outlast::mem_write<uint64_t>(wcmdln_va, cmd_w_str_va);
+    const uint64_t commode_va = alloc_guest_data(sizeof(int32_t));
+    const uint64_t fmode_va = alloc_guest_data(sizeof(int32_t));
+    const uint64_t empty_env_a_va = alloc_guest_data(sizeof(uint64_t));
+    const uint64_t environ_va = alloc_guest_data(sizeof(uint64_t));
+    if (environ_va != 0) outlast::mem_write<uint64_t>(environ_va, empty_env_a_va);
+    const uint64_t initenv_va = alloc_guest_data(sizeof(uint64_t));
+    if (initenv_va != 0) outlast::mem_write<uint64_t>(initenv_va, empty_env_a_va);
+    const uint64_t empty_env_w_va = alloc_guest_data(sizeof(uint64_t));
+    const uint64_t wenviron_va = alloc_guest_data(sizeof(uint64_t));
+    if (wenviron_va != 0) outlast::mem_write<uint64_t>(wenviron_va, empty_env_w_va);
+    const uint64_t winitenv_va = alloc_guest_data(sizeof(uint64_t));
+    if (winitenv_va != 0) outlast::mem_write<uint64_t>(winitenv_va, empty_env_w_va);
+    const uint64_t mb_cur_max_va = alloc_guest_data(sizeof(int32_t));
+    if (mb_cur_max_va != 0) outlast::mem_write<int32_t>(mb_cur_max_va, 1);
+
+    const uint64_t ctype_table_va = alloc_guest_data(257 * sizeof(uint16_t));
+    if (ctype_table_va != 0) {
+        auto* tbl = reinterpret_cast<uint16_t*>(outlast::mem_translate(ctype_table_va));
+        for (int ch = 0; ch < 256; ++ch) {
+            uint16_t mask = 0;
+            if (ch >= 'A' && ch <= 'Z') mask |= 0x0001u | 0x0100u;
+            if (ch >= 'a' && ch <= 'z') mask |= 0x0002u | 0x0100u;
+            if (ch >= '0' && ch <= '9') mask |= 0x0004u | 0x0080u;
+            if (ch == ' ' || (ch >= '\t' && ch <= '\r')) mask |= 0x0008u;
+            if (ch == ' ' || ch == '\t') mask |= 0x0040u;
+            if ((ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f')) mask |= 0x0080u;
+            if (ch < 0x20 || ch == 0x7F) mask |= 0x0020u;
+            if (ch >= 0x21 && ch <= 0x7E && (mask & (0x0001u | 0x0002u | 0x0004u)) == 0) mask |= 0x0010u;
+            tbl[ch + 1] = mask;
+        }
+    }
+    const uint64_t ctype_base_va = (ctype_table_va != 0) ? (ctype_table_va + sizeof(uint16_t)) : 0ULL;
+    const uint64_t pctype_va = alloc_guest_data(sizeof(uint64_t));
+    if (pctype_va != 0) outlast::mem_write<uint64_t>(pctype_va, ctype_base_va);
+    const uint64_t pwctype_va = alloc_guest_data(sizeof(uint64_t));
+    if (pwctype_va != 0) outlast::mem_write<uint64_t>(pwctype_va, ctype_base_va);
+
+    auto resolve_data_import_va = [&](const std::string& sym) noexcept -> uint64_t {
+        if (sym == "_acmdln") return acmdln_va;
+        if (sym == "_wcmdln") return wcmdln_va;
+        if (sym == "_commode") return commode_va;
+        if (sym == "_fmode") return fmode_va;
+        if (sym == "_environ") return environ_va;
+        if (sym == "_wenviron") return wenviron_va;
+        if (sym == "__initenv") return initenv_va;
+        if (sym == "__winitenv") return winitenv_va;
+        if (sym == "_pctype") return pctype_va;
+        if (sym == "_pwctype") return pwctype_va;
+        if (sym == "__mb_cur_max") return mb_cur_max_va;
+        return 0ULL;
+    };
 
     // Patch PE Import Address Table (IAT) so indirect calls & data imports resolve to shims
     if (import_dir_rva != 0 && import_dir_rva < outlast::g_mem_span) {
@@ -467,7 +635,7 @@ bool map_pe_image_and_tls(const std::string& asset_root,
             size_t stub_idx = 0;
             size_t shimmed_count = 0;
             size_t unshimmed_count = 0;
-            static const char kAmdCmdLine[] = "OLGame.exe -nosound -nomovies";
+            size_t data_import_count = 0;
 
             struct PeImportDesc {
                 uint32_t orig_first_thunk;
@@ -515,6 +683,12 @@ bool map_pe_image_and_tls(const std::string& asset_root,
                             sym_name = reinterpret_cast<const char*>(outlast::g_mem_base + hint_rva + 2);
                         }
                     }
+                    const uint64_t data_va = resolve_data_import_va(sym_name);
+                    if (data_va != 0ULL) {
+                        std::memcpy(outlast::g_mem_base + i_off, &data_va, sizeof(data_va));
+                        ++data_import_count;
+                        continue;
+                    }
                     outlast::LiftedFunc fn = outlast::shims::lookup_shim(dll_upper.c_str(), sym_name.c_str());
                     uint8_t* slot_ptr = iat_base + stub_idx * 32;
                     if (stub_idx < kMaxIatStubs) {
@@ -547,29 +721,26 @@ bool map_pe_image_and_tls(const std::string& asset_root,
                     }
 #endif
                     const uint64_t stub_va = reinterpret_cast<uint64_t>(slot_ptr);
-                    if (sym_name == "_acmdln") {
-                        const uint64_t cmd_ptr = reinterpret_cast<uint64_t>(kAmdCmdLine);
-                        std::memcpy(slot_ptr, &cmd_ptr, sizeof(cmd_ptr));
-                    }
                     outlast::register_lifted_func(stub_va, fn);
                     std::memcpy(outlast::g_mem_base + i_off, &stub_va, sizeof(stub_va));
                     ++stub_idx;
                 }
             }
-            LOGI("Patched PE IAT: %zu shimmed, %zu unshimmed stubs", shimmed_count, unshimmed_count);
+            LOGI("Patched PE IAT: %zu shimmed, %zu unshimmed, %zu data imports",
+                 shimmed_count, unshimmed_count, data_import_count);
         }
     }
 
-    // Set up page-aligned Win64 TEB, PEB, RTL_USER_PROCESS_PARAMETERS, and 64-slot TLS array
-    auto alloc_page = []() noexcept -> uint8_t* {
-        void* p = ::mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+    // Set up page-aligned Win64 TEB (2 pages = 8192B for TlsSlots at +0x1480), PEB, ProcessParameters, and TLS array
+    auto alloc_pages = [](size_t bytes) noexcept -> uint8_t* {
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         return (p != MAP_FAILED) ? static_cast<uint8_t*>(p) : nullptr;
     };
-    uint8_t* teb = alloc_page();
-    uint8_t* peb = alloc_page();
-    uint8_t* proc_params = alloc_page();
-    uint8_t* tls_slots = alloc_page();
+    uint8_t* teb = alloc_pages(8192);
+    uint8_t* peb = alloc_pages(4096);
+    uint8_t* proc_params = alloc_pages(4096);
+    uint8_t* tls_slots = alloc_pages(4096);
     if (teb == nullptr || peb == nullptr || proc_params == nullptr || tls_slots == nullptr) {
         LOGW("Failed to mmap Win64 TEB/PEB/TLS pages");
         return false;
@@ -597,9 +768,11 @@ bool map_pe_image_and_tls(const std::string& asset_root,
         if (index_va != 0) {
             outlast::mem_write<uint32_t>(index_va, 0);
         }
-        const uint64_t tls0_va = reinterpret_cast<uint64_t>(out_tls_block.data());
-        std::memcpy(tls_slots, &tls0_va, sizeof(tls0_va));
+    } else {
+        out_tls_block.assign(4096, 0);
     }
+    const uint64_t tls0_va = reinterpret_cast<uint64_t>(out_tls_block.data());
+    std::memcpy(tls_slots, &tls0_va, sizeof(tls0_va));
 
     // Populate Win64 TEB
     const uint64_t pid = 1000ULL;
