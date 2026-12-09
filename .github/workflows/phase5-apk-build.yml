@@ -22,57 +22,52 @@ jobs:
       reuse_run_id: ${{ steps.check.outputs.reuse_run_id }}
       reuse_prefix: ${{ steps.check.outputs.reuse_prefix }}
     steps:
-      - name: Checkout repository (depth 2)
+      - name: Checkout repository (full history for tree comparison)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
-      - name: Check if lifter changed or precompiled shard artifacts exist
+      - name: Check if precompiled shard artifacts match current lifter/ & cpu_context.h
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          LIFTER_CHANGED=false
-          if git rev-parse HEAD~1 >/dev/null 2>&1; then
-            if git diff --name-only HEAD~1 HEAD -- lifter/ | grep -q .; then
-              LIFTER_CHANGED=true
-            fi
-          fi
-
-          if [ "$LIFTER_CHANGED" = "true" ]; then
-            echo "lifter/ changed -> full lift & compile required"
-            echo "need_compile=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          check_run() {
+          check_workflow_runs() {
             local wf="$1"
             local prefix="$2"
-            local run_id
-            run_id=$(gh run list --workflow="$wf" --status=success --limit=1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)
-            if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
-              return 1
-            fi
-            local count
-            count=$(gh api "/repos/${{ github.repository }}/actions/runs/${run_id}/artifacts" --jq "[.artifacts[] | select(.expired == false and (.name == \"${prefix}-lifted-sources\" or .name == \"${prefix}-objs-g0\" or .name == \"${prefix}-objs-g1\" or .name == \"${prefix}-objs-g2\" or .name == \"${prefix}-objs-g3\"))] | length" 2>/dev/null || echo 0)
-            if [ "$count" -eq 5 ]; then
-              echo "Reusing ${prefix}-* artifacts from ${wf} run ${run_id}"
-              echo "need_compile=false" >> "$GITHUB_OUTPUT"
-              echo "reuse_run_id=${run_id}" >> "$GITHUB_OUTPUT"
-              echo "reuse_prefix=${prefix}" >> "$GITHUB_OUTPUT"
-              return 0
-            fi
+            local runs_json
+            runs_json=$(gh run list --workflow="$wf" --status=success --limit=30 --json databaseId,headSha 2>/dev/null || echo "[]")
+            local row
+            while IFS=$'\t' read -r run_id head_sha; do
+              [ -z "$run_id" ] && continue
+              if ! git cat-file -e "${head_sha}^{commit}" 2>/dev/null; then
+                continue
+              fi
+              if ! git diff --quiet "$head_sha" HEAD -- lifter/ runtime/cpu_context.h; then
+                echo "Skipping ${wf} run ${run_id} (${head_sha:0:7}): lifter/ or runtime/cpu_context.h differs from HEAD"
+                continue
+              fi
+              local count
+              count=$(gh api "/repos/${{ github.repository }}/actions/runs/${run_id}/artifacts" --jq "[.artifacts[] | select(.expired == false and (.name == \"${prefix}-lifted-sources\" or .name == \"${prefix}-objs-g0\" or .name == \"${prefix}-objs-g1\" or .name == \"${prefix}-objs-g2\" or .name == \"${prefix}-objs-g3\"))] | length" 2>/dev/null || echo 0)
+              if [ "$count" -eq 5 ]; then
+                echo "Reusing ${prefix}-* artifacts from ${wf} run ${run_id} (commit ${head_sha:0:7}, matching lifter/ tree)"
+                echo "need_compile=false" >> "$GITHUB_OUTPUT"
+                echo "reuse_run_id=${run_id}" >> "$GITHUB_OUTPUT"
+                echo "reuse_prefix=${prefix}" >> "$GITHUB_OUTPUT"
+                return 0
+              fi
+            done < <(printf '%s' "$runs_json" | jq -r '.[] | "\(.databaseId)\t\(.headSha)"')
             return 1
           }
 
-          if check_run "phase5-apk-build.yml" "phase5"; then
+          if check_workflow_runs "phase5-apk-build.yml" "phase5"; then
             exit 0
           fi
-          if check_run "phase3-full-compile.yml" "phase3"; then
+          if check_workflow_runs "phase3-full-compile.yml" "phase3"; then
             exit 0
           fi
 
-          echo "No reusable non-expired shard artifacts found -> full lift & compile required"
+          echo "No reusable non-expired shard artifacts matching current lifter/ -> full lift & compile required"
           echo "need_compile=true" >> "$GITHUB_OUTPUT"
 
   lift:
@@ -122,7 +117,7 @@ jobs:
         with:
           name: phase5-lifted-sources
           path: build/lifted_sources.tar.gz
-          retention-days: 1
+          retention-days: 7
 
   compile-shards:
     needs: [check-cache, lift]
@@ -189,7 +184,7 @@ jobs:
         with:
           name: phase5-objs-g${{ matrix.group }}
           path: build/objs_g${{ matrix.group }}.tar
-          retention-days: 1
+          retention-days: 7
 
   build-apk:
     needs: [check-cache, lift, compile-shards]
@@ -236,6 +231,18 @@ jobs:
           for g in 0 1 2 3; do
             tar -xf "build/artifacts/${PREFIX}-objs-g${g}/objs_g${g}.tar" -C build/obj
           done
+          OBJ_COUNT=$(ls -1 build/obj/shard_*.o | wc -l)
+          echo "Extracted $OBJ_COUNT compiled shard objects"
+          if [ "$OBJ_COUNT" -lt 600 ]; then
+            echo "::error::Too few shard objects ($OBJ_COUNT < 600); aborting stale/corrupt archive"
+            exit 1
+          fi
+          COOKIE_SHARD=$(grep -l 'void sub_0000000141219c20' lifter/out/shard_*.cpp | head -n 1 || true)
+          if [ -z "$COOKIE_SHARD" ] || ! grep -A 25 'void sub_0000000141219c20' "$COOKIE_SHARD" | grep -q 'return;'; then
+            echo "::error::Stale lifted archive detected: sub_0000000141219c20 (__security_check_cookie) missing repz ret -> return; fix!"
+            exit 1
+          fi
+          echo "Verified __security_check_cookie (repz ret fix) in $COOKIE_SHARD"
 
       - name: Compile runtime, shims & entry (-O2) and link liboutlast.so
         run: |

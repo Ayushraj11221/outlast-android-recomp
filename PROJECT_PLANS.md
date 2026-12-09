@@ -33,6 +33,8 @@
 
 - **Phase 5 (8 MiB Stack & Shim Logging):** Expanded guest stack to 8 MiB with `PROT_NONE` guard page in `outlast_entry.cpp`, added `trace_shim_msg`/`utf16_to_utf8` in `shim_registry.h`, and logged `_vsnwprintf_s`/`_vsnprintf_s`/`OutputDebugString*`/`MessageBox*` to `iat_trace.log`.
 
+- **Phase 5 (Printf/LoadLibrary Logging & Path Fix):** Implemented all printf variants (`_vsnwprintf*`, `_vsnprintf*`, `vswprintf_s`, `swprintf_s`, `sprintf*`) + `LoadLibraryA/W` logging to `iat_trace.log`, zeroed `BackTrace[0]` in `RtlCaptureStackBackTrace`, and stripped duplicate `Outlast/` prefix in `utf16_to_posix_path`.
+
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (Full Printf/LoadLibrary Visibility & Path Root Fix) — Implemented `_vsnwprintf`, `_vsnprintf`, `vswprintf_s`, `swprintf_s`, `sprintf`, `sprintf_s`, and `_snprintf` in `shims/msvcr100_shim.cpp` (all logging to `iat_trace.log` via `format_win64_va`); updated `LoadLibraryA/W` in `shims/kernel32_shim.cpp` to log requested DLLs to `iat_trace.log`, zeroed `BackTrace[0]` in `RtlCaptureStackBackTrace` (`rax=0`), and stripped duplicate `Outlast/` prefix in `utf16_to_posix_path` (`lifter/` untouched for cached CI).
-- **Next Action:** Push to `origin/main` for ~2m CI APK build, then inspect `/sdcard/Outlast/iat_trace.log` on device to verify the exact `LoadLibrary*` / `_vsnwprintf*` messages.
+- **Active Step:** Phase 5 (CI Shard Cache Lookup Fix) — Fixed `.github/workflows/phase5-apk-build.yml` `check-cache` (which used `--limit=1`, failed when cached runs had no shard artifacts, and fell back to stale `phase3-*` artifacts) to scan the last 30 successful runs, match `git diff --quiet "$head_sha" HEAD -- lifter/ runtime/cpu_context.h`, bump shard retention to 7 days, and verify `OBJ_COUNT >= 600` + `sub_0000000141219c20` `return;` before linking (`lifter/` untouched).
+- **Next Action:** Monitor the `phase5-apk-build.yml` run for this push (reusing `e7c1e29` shards in ~2 min), install the APK, and inspect `/sdcard/Outlast/iat_trace.log`.
