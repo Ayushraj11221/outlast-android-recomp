@@ -75,15 +75,26 @@ void crt_aligned_free(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 void crt_memcpy(CPUContext* ctx) noexcept {
-    std::memcpy(mem_translate(ctx->rcx), mem_translate(ctx->rdx), static_cast<size_t>(ctx->r8));
+    void* dst = mem_translate(ctx->rcx);
+    const void* src = mem_translate(ctx->rdx);
+    if (dst != nullptr && src != nullptr && static_cast<int64_t>(ctx->r8) > 0) {
+        std::memcpy(dst, src, static_cast<size_t>(ctx->r8));
+    }
     ctx->rax = ctx->rcx;
 }
 void crt_memmove(CPUContext* ctx) noexcept {
-    std::memmove(mem_translate(ctx->rcx), mem_translate(ctx->rdx), static_cast<size_t>(ctx->r8));
+    void* dst = mem_translate(ctx->rcx);
+    const void* src = mem_translate(ctx->rdx);
+    if (dst != nullptr && src != nullptr && static_cast<int64_t>(ctx->r8) > 0) {
+        std::memmove(dst, src, static_cast<size_t>(ctx->r8));
+    }
     ctx->rax = ctx->rcx;
 }
 void crt_memset(CPUContext* ctx) noexcept {
-    std::memset(mem_translate(ctx->rcx), static_cast<int>(ctx->rdx), static_cast<size_t>(ctx->r8));
+    void* dst = mem_translate(ctx->rcx);
+    if (dst != nullptr && static_cast<int64_t>(ctx->r8) > 0) {
+        std::memset(dst, static_cast<int>(ctx->rdx), static_cast<size_t>(ctx->r8));
+    }
     ctx->rax = ctx->rcx;
 }
 void crt_memcmp(CPUContext* ctx) noexcept {

@@ -512,9 +512,25 @@ void VirtualAlloc(CPUContext* ctx) noexcept {
         ctx->rax = addr;
         return;
     }
-    void* mem = ::mmap(nullptr, size, PROT_READ | PROT_WRITE,
+    constexpr size_t kGranularity = 0x10000ULL;
+    const size_t aligned_size = (size + 0xFFFULL) & ~0xFFFULL;
+    void* raw = ::mmap(nullptr, aligned_size + kGranularity, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    ctx->rax = (mem == MAP_FAILED) ? 0 : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem));
+    if (raw == MAP_FAILED) {
+        ctx->rax = 0;
+        return;
+    }
+    const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t aligned_addr = (raw_addr + kGranularity - 1) & ~(kGranularity - 1);
+    const size_t prefix = aligned_addr - raw_addr;
+    if (prefix > 0) {
+        ::munmap(raw, prefix);
+    }
+    const size_t suffix = kGranularity - prefix;
+    if (suffix > 0) {
+        ::munmap(reinterpret_cast<void*>(aligned_addr + aligned_size), suffix);
+    }
+    ctx->rax = static_cast<uint64_t>(aligned_addr);
 }
 
 void VirtualFree(CPUContext* ctx) noexcept {
@@ -834,9 +850,9 @@ void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
 }
 
 void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
-    const uint32_t frames_to_capture = static_cast<uint32_t>(ctx->rdx);
+    const int32_t frames_to_capture = static_cast<int32_t>(ctx->rdx);
     if (frames_to_capture > 0 && ctx->r8 != 0) {
-        const size_t n = std::min<size_t>(frames_to_capture, 256U);
+        const size_t n = std::min<size_t>(static_cast<size_t>(frames_to_capture), 256U);
         std::memset(mem_translate(ctx->r8), 0, n * sizeof(uint64_t));
     }
     if (ctx->r9 != 0) {

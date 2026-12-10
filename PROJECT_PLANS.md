@@ -37,6 +37,8 @@
 
 - **Phase 5 (CI Shard Cache Fix):** Fixed `.github/workflows/phase5-apk-build.yml` `check-cache` to scan 30 runs, match `lifter/`+`cpu_context.h` tree hash, bump retention to 7d, and verify `sub_0000000141219c20` `return;` before linking.
 
+- **Phase 5 (Win64 UTF-16 `char16_t` ABI):** Added `shims/win64_abi.h` (`char16_t` marshaling, UTF-8/UTF-16 converters), migrated `msvcr100_shim.cpp` wide string/printf shims to `char16_t`, and zeroed the full `BackTrace` buffer in `RtlCaptureStackBackTrace`.
+
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (Win64 UTF-16 `char16_t` ABI & Full `RtlCaptureStackBackTrace` Zeroing) — Added reusable `shims/win64_abi.h` (`WCHAR = char16_t`, `win64_wrap<&fn>`, `win64_arg<T>`, UTF-8/UTF-16 converters, `static_assert` against 4-byte `wchar_t`); migrated all `msvcr100_shim.cpp` wide string (`wcs*`) and wide printf (`_vsnwprintf_s`/`_vsnwprintf`/`vswprintf*`/`swprintf_s`/`_snwprintf_s`/`_scwprintf`/`_vscwprintf`) shims to `char16_t`, and zeroed the full `BackTrace` buffer in `RtlCaptureStackBackTrace` (`lifter/` untouched).
-- **Next Action:** Monitor `phase5-apk-build.yml` (~2m cached build), install the APK, and inspect `/sdcard/Outlast/iat_trace.log` for the plain-English `_vsnwprintf_s` assertion message.
+- **Active Step:** Phase 5 (`VirtualAlloc` 64 KiB Alignment & `memset`/`RtlCaptureStackBackTrace` Guards) — Aligned `VirtualAlloc` `mmap` blocks to 64 KiB (`0x10000`) in `shims/kernel32_shim.cpp` for UE3 `FMallocBinned` pool lookups, guarded `crt_memset`/`crt_memcpy`/`crt_memmove` against null/negative lengths in `shims/msvcr100_shim.cpp`, and guarded negative `frames_to_capture` in `RtlCaptureStackBackTrace` (`lifter/` untouched).
+- **Next Action:** Monitor `phase5-apk-build.yml` (~2m cached build), install the APK, and inspect `/sdcard/Outlast/iat_trace.log`.
