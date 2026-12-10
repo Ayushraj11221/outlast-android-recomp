@@ -466,6 +466,9 @@ def lift_instruction(
     if insn.address in local_labels:
         out.append(f"L_{insn.address:016x}:")
 
+    if insn.address in (0x1400c172a, 0x1400a9650):
+        out.append("    { extern \"C\" void outlast_trace_assert_state(const outlast::CPUContext*, uint64_t) __attribute__((weak)); if (outlast_trace_assert_state) outlast_trace_assert_state(ctx, 0x" + f"{insn.address:x}ULL); }}")
+
     if mnem in ("nop", "int3", "endbr64"):
         return out
 

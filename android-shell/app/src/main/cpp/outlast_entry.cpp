@@ -824,6 +824,26 @@ extern "C" void outlast_report_boot_milestone(const char* milestone) {
     LOGI("UE3 Boot Milestone: %s", milestone);
 }
 
+extern "C" void outlast_trace_assert_state(const outlast::CPUContext* ctx, uint64_t pc) {
+    if (ctx == nullptr) {
+        return;
+    }
+    const uint32_t entry_idx = (ctx->rbx != 0) ? outlast::mem_read<uint32_t>(ctx->rbx + 8ULL) : 0U;
+    const uint32_t names_num = outlast::mem_read<uint32_t>(0x141ff8fa8ULL);
+    const uint64_t caller_ret = (ctx->rsp != 0) ? outlast::mem_read<uint64_t>(ctx->rsp) : 0ULL;
+    char buf[256];
+    std::snprintf(buf, sizeof(buf),
+                  "[ASSERT_TRACE] pc=0x%llx rbx=0x%llx [rbx+8]=0x%x Names.ArrayNum=0x%x rcx=0x%llx rdx=0x%llx ret=0x%llx",
+                  static_cast<unsigned long long>(pc),
+                  static_cast<unsigned long long>(ctx->rbx),
+                  entry_idx,
+                  names_num,
+                  static_cast<unsigned long long>(ctx->rcx),
+                  static_cast<unsigned long long>(ctx->rdx),
+                  static_cast<unsigned long long>(caller_ret));
+    write_iat_trace_line(buf);
+}
+
 extern "C" int32_t Game_Init(ANativeWindow* window,
                              const char* asset_root,
                              const char* vulkan_driver_path,

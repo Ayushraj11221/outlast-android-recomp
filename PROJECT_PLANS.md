@@ -40,5 +40,5 @@
 - **Phase 5 (Win64 UTF-16 `char16_t` ABI):** Added `shims/win64_abi.h` (`char16_t` marshaling, UTF-8/UTF-16 converters), migrated `msvcr100_shim.cpp` wide string/printf shims to `char16_t`, and zeroed the full `BackTrace` buffer in `RtlCaptureStackBackTrace`.
 
 ## Active Step & Next Action
-- **Active Step:** Phase 5 (`VirtualAlloc` 64 KiB Alignment & `memset`/`RtlCaptureStackBackTrace` Guards) — Aligned `VirtualAlloc` `mmap` blocks to 64 KiB (`0x10000`) in `shims/kernel32_shim.cpp` for UE3 `FMallocBinned` pool lookups, guarded `crt_memset`/`crt_memcpy`/`crt_memmove` against null/negative lengths in `shims/msvcr100_shim.cpp`, and guarded negative `frames_to_capture` in `RtlCaptureStackBackTrace` (`lifter/` untouched).
-- **Next Action:** Monitor `phase5-apk-build.yml` (~2m cached build), install the APK, and inspect `/sdcard/Outlast/iat_trace.log`.
+- **Active Step:** Phase 5 (Assert Trace Instrumentation) — Added `outlast_trace_assert_state` in `outlast_entry.cpp` and surgical hooks in `lifter/pe_lifter.py` at `0x1400c172a` and `0x1400a9650` (`appFailAssert`) to log `rbx`, `[rbx+8]`, `Names.ArrayNum` (`0x141ff8fa8`), `rcx`, `rdx`, and caller return address to `iat_trace.log`.
+- **Next Action:** Rebuild APK on GitHub Actions, run on device, and inspect `[ASSERT_TRACE]` in `iat_trace.log`.
