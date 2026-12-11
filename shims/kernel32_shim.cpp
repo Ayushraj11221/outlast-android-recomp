@@ -850,23 +850,44 @@ void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
 }
 
 void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
-    const int32_t frames_to_capture = static_cast<int32_t>(ctx->rdx);
-    uint64_t caller_rip = ctx->rip;
-    if (ctx->rsp != 0) {
-        uint64_t ret_addr = mem_read<uint64_t>(ctx->rsp);
-        if (ret_addr >= 0x140000000ULL && ret_addr < 0x150000000ULL) {
-            caller_rip = ret_addr;
+    if (FILE* f = std::fopen("/sdcard/Outlast/iat_trace.log", "a")) {
+        std::fprintf(f, "\n=== [UE3 ASSERT STACK DUMP] rip=0x%llx rsp=0x%llx ===\n",
+                     (unsigned long long)ctx->rip, (unsigned long long)ctx->rsp);
+        if (ctx->rsp >= 0x10000ULL) {
+            for (uint64_t off = 0; off < 0x800ULL; off += 8ULL) {
+                uint64_t val = mem_read<uint64_t>(ctx->rsp + off);
+                if ((val >= 0x140000000ULL && val < 0x145000000ULL) ||
+                    (val >= 0x6000000000ULL && val < 0x8000000000ULL)) {
+                    const uint16_t* w = reinterpret_cast<const uint16_t*>(mem_translate(val));
+                    char u8[256] = {0};
+                    size_t n = 0;
+                    while (n < 240 && w[n] >= 0x20 && w[n] < 0x7F) {
+                        u8[n] = static_cast<char>(w[n]);
+                        ++n;
+                    }
+                    if (n >= 4 && w[n] == 0) {
+                        std::fprintf(f, "  [rsp+0x%03llx] -> 0x%llx (W): \"%s\"\n",
+                                     (unsigned long long)off, (unsigned long long)val, u8);
+                        continue;
+                    }
+                    const char* a = reinterpret_cast<const char*>(w);
+                    n = 0;
+                    while (n < 240 && static_cast<unsigned char>(a[n]) >= 0x20 &&
+                           static_cast<unsigned char>(a[n]) < 0x7F) {
+                        u8[n] = a[n];
+                        ++n;
+                    }
+                    if (n >= 4 && a[n] == 0) {
+                        std::fprintf(f, "  [rsp+0x%03llx] -> 0x%llx (A): \"%s\"\n",
+                                     (unsigned long long)off, (unsigned long long)val, u8);
+                    }
+                }
+            }
         }
+        std::fflush(f);
+        std::fclose(f);
     }
-    if (frames_to_capture > 0 && ctx->r8 != 0) {
-        const size_t n = std::min<size_t>(static_cast<size_t>(frames_to_capture), 256U);
-        std::memset(mem_translate(ctx->r8), 0, n * sizeof(uint64_t));
-        mem_write<uint64_t>(ctx->r8, caller_rip);
-    }
-    if (ctx->r9 != 0) {
-        mem_write<uint32_t>(ctx->r9, 0x12345678U);
-    }
-    ctx->rax = (frames_to_capture > 0) ? 1ULL : 0ULL;
+    std::_Exit(0);
 }
 
 void LoadLibraryW(CPUContext* ctx) noexcept {
