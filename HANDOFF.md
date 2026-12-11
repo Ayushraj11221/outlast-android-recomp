@@ -20,6 +20,9 @@ Log: `/sdcard/Outlast/iat_trace.log` (huge; ask the user to attach the file, not
 - `[MISSED CALL] target=0x..` lines show indirect calls that hit nothing (remaining ones target 0x0).
 - D3D9 COM methods now go through `com_method<>` (registers in dispatch table, pops return address). Caps report SM3.0.
 
+## Working method
+Stub what blocks, log it, reach the menu, replace stubs by priority. Every stub is tracked in **STUBS.md** (read it before adding shims). Update it in the same commit as any new stub.
+
 ## Next steps, in order
 1. **PhysX**: game needs PhysXLoader64 + PhysXCore etc. Options: (a) lift the PhysX DLLs with the same lifter, (b) write a stub PhysX that satisfies the game's NxCreatePhysicsSDK calls with simple collision. Decide after reading what OLGame calls from the loader.
 2. **Threads**: CreateThread exists from the AI Studio commit; verify real threads vs. run-inline, plus TLS, events, critical sections under real concurrency. `lock` prefix is currently lifted as NON-atomic: make Interlocked*/lock ops use std::atomic before enabling multithreading.
