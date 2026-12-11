@@ -360,6 +360,15 @@ void ReadFile(CPUContext* ctx) noexcept {
     if (bytes_read_va != 0) {
         mem_write<uint32_t>(bytes_read_va, actual);
     }
+    static int traced = 0;
+    if (traced < 40) {
+        ++traced;
+        char line[160];
+        std::snprintf(line, sizeof(line), "asked=%u got=%u size=%zu offset=%zu from=0x%llx",
+                      bytes_to_read, actual, h.size, h.offset,
+                      static_cast<unsigned long long>(mem_read<uint64_t>(ctx->rsp)));
+        trace_shim_msg("ReadFile", line);
+    }
     g_last_error = 0;
     ctx->rax = 1;
 }
@@ -420,6 +429,37 @@ void GetFileSizeEx(CPUContext* ctx) noexcept {
     }
     mem_write<uint64_t>(size_out_va, static_cast<uint64_t>(it->second.size));
     ctx->rax = 1;
+}
+
+void GetFileSize(CPUContext* ctx) noexcept {
+    const uint64_t handle_id = ctx->rcx;
+    const uint64_t high_out_va = ctx->rdx;
+
+    std::lock_guard<std::mutex> lock(g_handle_mutex);
+    auto it = g_handles.find(handle_id);
+    if (it == g_handles.end()) {
+        g_last_error = 6;  // ERROR_INVALID_HANDLE
+        ctx->rax = 0xFFFFFFFFU;
+        return;
+    }
+    const uint64_t size = static_cast<uint64_t>(it->second.size);
+    if (high_out_va != 0) {
+        mem_write<uint32_t>(high_out_va, static_cast<uint32_t>(size >> 32));
+    }
+    g_last_error = 0;
+    ctx->rax = static_cast<uint32_t>(size);
+}
+
+void GetTempPathW(CPUContext* ctx) noexcept {
+    static constexpr char16_t kTemp[] = u"C:\\Temp\\";
+    constexpr uint32_t kChars = sizeof(kTemp) / sizeof(char16_t);  // includes NUL
+    const uint32_t capacity = static_cast<uint32_t>(ctx->rcx);
+    if (ctx->rdx != 0 && capacity >= kChars) {
+        std::memcpy(mem_translate(ctx->rdx), kTemp, sizeof(kTemp));
+        ctx->rax = kChars - 1;
+    } else {
+        ctx->rax = kChars;
+    }
 }
 
 void CloseHandle(CPUContext* ctx) noexcept {
@@ -1183,6 +1223,8 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "SetFilePointer", &SetFilePointer);
     register_shim("KERNEL32.DLL", "SetFilePointerEx", &SetFilePointer);
     register_shim("KERNEL32.DLL", "GetFileSizeEx", &GetFileSizeEx);
+    register_shim("KERNEL32.DLL", "GetFileSize", &GetFileSize);
+    register_shim("KERNEL32.DLL", "GetTempPathW", &GetTempPathW);
     register_shim("KERNEL32.DLL", "CloseHandle", &CloseHandle);
     register_shim("KERNEL32.DLL", "QueryPerformanceCounter", &QueryPerformanceCounter);
     register_shim("KERNEL32.DLL", "QueryPerformanceFrequency", &QueryPerformanceFrequency);
