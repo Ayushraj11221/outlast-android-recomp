@@ -972,6 +972,14 @@ void physx_NxCreatePhysicsSDK(CPUContext* ctx) noexcept {
     ctx->rsp += 8;
 }
 
+// NxGetCookingLib(version) returns an NxCookingInterface*. Fake object, every method returns 0.
+void physx_NxGetCookingLib(CPUContext* ctx) noexcept {
+    trace_shim_msg("PhysX", "NxGetCookingLib called");
+    ensure_physx_vtable();
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_dummy_nx_sdk));
+    ctx->rsp += 8;
+}
+
 void physx_stub_zero_ret(CPUContext* ctx) noexcept {
     ctx->rax = 0;
     ctx->rsp += 8;
@@ -1052,9 +1060,13 @@ void GetProcAddress(CPUContext* ctx) noexcept {
     trace_shim_msg("GetProcAddress", std::string(proc_name) + (hmod == kModPhysXLoader ? " (PhysXLoader)" : " (other module)"));
     outlast::LiftedFunc fn = nullptr;
     if (hmod == kModPhysXLoader) {
-        fn = (std::strcmp(proc_name, "NxCreatePhysicsSDK") == 0)
-                 ? &physx_NxCreatePhysicsSDK
-                 : &physx_stub_zero_ret;
+        if (std::strcmp(proc_name, "NxCreatePhysicsSDK") == 0) {
+            fn = &physx_NxCreatePhysicsSDK;
+        } else if (std::strcmp(proc_name, "NxGetCookingLib") == 0) {
+            fn = &physx_NxGetCookingLib;
+        } else {
+            fn = &physx_stub_zero_ret;
+        }
     }
     if (fn != nullptr) {
         const uint64_t fn_va = reinterpret_cast<uint64_t>(fn);
