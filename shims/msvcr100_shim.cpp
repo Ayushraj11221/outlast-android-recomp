@@ -788,7 +788,7 @@ void crt_vscwprintf(CPUContext* ctx) noexcept {
 }namespace win64_vararg_detail {
 
 struct Win64VarArgCursor {
-    const outlast::CpuContext* ctx;
+    const outlast::CPUContext* ctx;
     size_t arg_index; // 0=rcx, 1=rdx, 2=r8, 3=r9, 4=[rsp+0x28], ...
 
     uint64_t next_u64() {

@@ -897,7 +897,7 @@ static std::string read_guest_utf16_preview(uint64_t guest_ptr, size_t max_chars
 
 } // namespace outlast_assert_guard
 
-extern "C" void outlast_trace_assert_state(outlast::CpuContext* ctx, uint64_t site_va) {
+extern "C" void outlast_trace_assert_state(outlast::CPUContext* ctx, uint64_t site_va) {
     if (!ctx) return;
 
     uint32_t rbx_plus_8 = 0;
