@@ -34,7 +34,8 @@ Hardware (verify on device with `/proc/cpuinfo`, `getprop`): 1x Cortex-A720 prim
 - **Memory translation**: `mem_translate` runs on every access. Make guest image/stack mappings fixed-offset so translation is one add, drop branches for the hot ranges.
 - **Graphics**: target 720p or lower render scale with upscaling; DXVK async pipeline compile, persistent pipeline cache, shader pre-warm. Adreno 810 is a mid-range GPU: expect to need lowered shadows/effects (the ini `SystemSettingsMobile` profile exists in the game config as a start).
 - **Thermals**: 7s Gen 3 throttles. Provide a 30 fps cap option and frame pacing (AChoreographer / Swappy).
-- Honest expectation: another Outlast port reports 25-40 fps at 720p on a Pixel 6 (Mali-G78); the 810 is likely not faster, so plan for 30 fps with a cap, then optimize.
+- **GOAL: 60 fps minimum** (user's decision; Winlator already runs Outlast at 60 on this phone via DXVK+Turnip, so the GPU path is proven; the recompiled CPU code is the thing to make fast). Benchmark against Winlator: same scene, same settings, record fps and frame times for both.
+- Older note (before the 60 fps goal): Honest expectation: another Outlast port reports 25-40 fps at 720p on a Pixel 6 (Mali-G78); the 810 is likely not faster, so plan for 30 fps with a cap, then optimize.
 
 ## References (study structure only, do not copy code, licences unchecked)
 VinTeRuS/outlast-re (Outlast, DXVK, SDL2), phys-winner/pc_decomp_ut3 (UE3, GLES + DXVK + Turnip), Plastiquewind/BatmanArkhamCityRecomp (Turnip via libadrenotools, per-function re-lift, crash journal).
