@@ -785,7 +785,199 @@ void crt_vscwprintf(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->rdx);
     write_wide_buf(ctx, nullptr, 0, 0, formatted);
+}namespace win64_vararg_detail {
+
+struct Win64VarArgCursor {
+    const outlast::CpuContext* ctx;
+    size_t arg_index; // 0=rcx, 1=rdx, 2=r8, 3=r9, 4=[rsp+0x28], ...
+
+    uint64_t next_u64() {
+        const size_t idx = arg_index++;
+        switch (idx) {
+            case 0: return ctx->rcx;
+            case 1: return ctx->rdx;
+            case 2: return ctx->r8;
+            case 3: return ctx->r9;
+            default: {
+                const uint64_t slot_va = ctx->rsp + 0x28ULL + (idx - 4ULL) * 8ULL;
+                return outlast::mem_read<uint64_t>(slot_va);
+            }
+        }
+    }
+};
+
+static std::string read_guest_cstr(uint64_t ptr, size_t max_len = 2048) {
+    if (ptr < 0x10000ULL) return "(null)";
+    std::string out;
+    for (size_t i = 0; i < max_len; ++i) {
+        const char ch = outlast::mem_read<char>(ptr + i);
+        if (ch == '\0') break;
+        out.push_back(ch);
+    }
+    return out;
 }
+
+static std::string read_guest_wstr_utf8(uint64_t ptr, size_t max_len = 2048) {
+    if (ptr < 0x10000ULL) return "(null)";
+    std::string out;
+    for (size_t i = 0; i < max_len; ++i) {
+        const uint16_t ch = outlast::mem_read<uint16_t>(ptr + i * sizeof(uint16_t));
+        if (ch == 0) break;
+        if (ch < 0x80) {
+            out.push_back(static_cast<char>(ch));
+        } else if (ch < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        }
+    }
+    return out;
+}
+
+static std::string format_win64_printf(const std::string& fmt, Win64VarArgCursor& args, bool wide_default_s) {
+    std::string out;
+    out.reserve(fmt.size() + 64);
+    size_t i = 0;
+    while (i < fmt.size()) {
+        if (fmt[i] != '%') {
+            out.push_back(fmt[i++]);
+            continue;
+        }
+        if (i + 1 < fmt.size() && fmt[i + 1] == '%') {
+            out.push_back('%');
+            i += 2;
+            continue;
+        }
+        size_t start = i++;
+        std::string spec = "%";
+        while (i < fmt.size() && std::strchr("-+ #0", fmt[i])) {
+            spec.push_back(fmt[i++]);
+        }
+        if (i < fmt.size() && fmt[i] == '*') {
+            int w = static_cast<int>(args.next_u64() & 0xFFFFFFFFULL);
+            spec += std::to_string(w);
+            i++;
+        } else {
+            while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                spec.push_back(fmt[i++]);
+            }
+        }
+        if (i < fmt.size() && fmt[i] == '.') {
+            spec.push_back(fmt[i++]);
+            if (i < fmt.size() && fmt[i] == '*') {
+                int p = static_cast<int>(args.next_u64() & 0xFFFFFFFFULL);
+                spec += std::to_string(p);
+                i++;
+            } else {
+                while (i < fmt.size() && std::isdigit(static_cast<unsigned char>(fmt[i]))) {
+                    spec.push_back(fmt[i++]);
+                }
+            }
+        }
+        bool is_long = false;
+        bool is_long_long = false;
+        if (i < fmt.size() && fmt[i] == 'l') {
+            is_long = true;
+            i++;
+            if (i < fmt.size() && fmt[i] == 'l') {
+                is_long_long = true;
+                i++;
+            }
+        } else if (i + 2 < fmt.size() && fmt.compare(i, 3, "I64") == 0) {
+            is_long_long = true;
+            i += 3;
+        } else if (i < fmt.size() && (fmt[i] == 'h' || fmt[i] == 'z' || fmt[i] == 't')) {
+            if (fmt[i] == 'z' || fmt[i] == 't') is_long_long = true;
+            i++;
+            if (i < fmt.size() && fmt[i] == 'h') i++;
+        }
+
+        if (i >= fmt.size()) {
+            out.append(fmt.substr(start));
+            break;
+        }
+
+        char conv = fmt[i++];
+        char tmp[512];
+        switch (conv) {
+            case 's':
+            case 'S': {
+                uint64_t ptr = args.next_u64();
+                bool use_wide = (conv == 'S') ? !wide_default_s : (wide_default_s || is_long);
+                std::string s = use_wide ? read_guest_wstr_utf8(ptr) : read_guest_cstr(ptr);
+                out.append(s);
+                break;
+            }
+            case 'c':
+            case 'C': {
+                uint32_t ch = static_cast<uint32_t>(args.next_u64() & 0xFFFFU);
+                if (ch < 0x80) out.push_back(static_cast<char>(ch));
+                else out.push_back('?');
+                break;
+            }
+            case 'd':
+            case 'i': {
+                uint64_t raw = args.next_u64();
+                if (is_long_long) {
+                    std::string f = spec + "lld";
+                    std::snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<long long>(raw));
+                } else {
+                    std::string f = spec + "d";
+                    std::snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<int>(raw));
+                }
+                out.append(tmp);
+                break;
+            }
+            case 'u':
+            case 'x':
+            case 'X':
+            case 'o': {
+                uint64_t raw = args.next_u64();
+                if (is_long_long) {
+                    std::string f = spec + "ll" + conv;
+                    std::snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<unsigned long long>(raw));
+                } else {
+                    std::string f = spec + conv;
+                    std::snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<unsigned int>(raw));
+                }
+                out.append(tmp);
+                break;
+            }
+            case 'p': {
+                uint64_t raw = args.next_u64();
+                std::snprintf(tmp, sizeof(tmp), "0x%llx", static_cast<unsigned long long>(raw));
+                out.append(tmp);
+                break;
+            }
+            case 'f':
+            case 'F':
+            case 'e':
+            case 'E':
+            case 'g':
+            case 'G': {
+                uint64_t raw = args.next_u64();
+                double d = 0.0;
+                std::memcpy(&d, &raw, sizeof(double));
+                std::string f = spec + conv;
+                std::snprintf(tmp, sizeof(tmp), f.c_str(), d);
+                out.append(tmp);
+                break;
+            }
+            default: {
+                out.append(fmt.substr(start, i - start));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace win64_vararg_detail
+
+
 
 void crt_scwprintf(CPUContext* ctx) noexcept {
     const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->rcx));

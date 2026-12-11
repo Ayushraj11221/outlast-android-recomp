@@ -26,6 +26,7 @@
 #include <ucontext.h>
 #include <vector>
 
+#include <csetjmp>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -822,25 +823,116 @@ extern "C" void outlast_report_boot_milestone(const char* milestone) {
         g_first_present_done.store(true, std::memory_order_release);
     }
     LOGI("UE3 Boot Milestone: %s", milestone);
+}namespace outlast_assert_guard {
+
+static thread_local sigjmp_buf g_probe_jmp;
+static thread_local volatile sig_atomic_t g_probe_active = 0;
+
+static void probe_fault_handler(int sig, siginfo_t* info, void* uctx) {
+    (void)sig;
+    (void)info;
+    (void)uctx;
+    if (g_probe_active) {
+        g_probe_active = 0;
+        siglongjmp(g_probe_jmp, 1);
+    }
+    _exit(128 + sig);
 }
 
-void outlast_trace_assert_state(const outlast::CPUContext* ctx, uint64_t pc) {
-    if (ctx == nullptr) {
-        return;
+template <typename T>
+static bool safe_guest_read(uint64_t addr, T* out) {
+    if (addr < 0x10000ULL || !out) {
+        return false;
     }
-    const uint32_t entry_idx = (ctx->rbx != 0) ? outlast::mem_read<uint32_t>(ctx->rbx + 8ULL) : 0U;
-    const uint32_t names_num = outlast::mem_read<uint32_t>(0x141ff8fa8ULL);
-    const uint64_t caller_ret = (ctx->rsp != 0) ? outlast::mem_read<uint64_t>(ctx->rsp) : 0ULL;
-    char buf[256];
-    std::snprintf(buf, sizeof(buf),
-                  "[ASSERT_TRACE] pc=0x%llx rbx=0x%llx [rbx+8]=0x%x Names.ArrayNum=0x%x rcx=0x%llx rdx=0x%llx ret=0x%llx",
-                  static_cast<unsigned long long>(pc),
-                  static_cast<unsigned long long>(ctx->rbx),
-                  entry_idx,
-                  names_num,
-                  static_cast<unsigned long long>(ctx->rcx),
-                  static_cast<unsigned long long>(ctx->rdx),
-                  static_cast<unsigned long long>(caller_ret));
+    struct sigaction sa{}, old_segv{}, old_bus{};
+    sa.sa_sigaction = probe_fault_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigaction(SIGSEGV, &sa, &old_segv);
+    sigaction(SIGBUS, &sa, &old_bus);
+
+    bool ok = false;
+    g_probe_active = 1;
+    if (sigsetjmp(g_probe_jmp, 1) == 0) {
+        *out = outlast::mem_read<T>(addr);
+        ok = true;
+    }
+    g_probe_active = 0;
+
+    sigaction(SIGSEGV, &old_segv, nullptr);
+    sigaction(SIGBUS, &old_bus, nullptr);
+    return ok;
+}
+
+static std::string read_guest_utf16_preview(uint64_t guest_ptr, size_t max_chars = 160) {
+    uint16_t first_ch = 0;
+    if (!safe_guest_read<uint16_t>(guest_ptr, &first_ch)) {
+        return "<unmapped>";
+    }
+    std::string out;
+    out.reserve(max_chars);
+    for (size_t i = 0; i < max_chars; ++i) {
+        uint16_t ch = 0;
+        if (!safe_guest_read<uint16_t>(guest_ptr + i * sizeof(uint16_t), &ch)) {
+            out += "<trunc>";
+            break;
+        }
+        if (ch == 0) break;
+        if (ch < 0x80) {
+            if (ch == '\n') out += "\\n";
+            else if (ch == '\r') out += "\\r";
+            else if (ch == '"') out += "'";
+            else out.push_back(static_cast<char>(ch));
+        } else if (ch < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (ch >> 6)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (ch >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((ch >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (ch & 0x3F)));
+        }
+    }
+    return out;
+}
+
+} // namespace outlast_assert_guard
+
+extern "C" void outlast_trace_assert_state(outlast::CpuContext* ctx, uint64_t site_va) {
+    if (!ctx) return;
+
+    uint32_t rbx_plus_8 = 0;
+    const bool rbx_valid = outlast_assert_guard::safe_guest_read<uint32_t>(ctx->rbx + 8ULL, &rbx_plus_8);
+
+    uint32_t names_array_num = 0;
+    constexpr uint64_t kNamesArrayNumVA = 0x141ff8fa8ULL;
+    const bool names_valid = outlast_assert_guard::safe_guest_read<uint32_t>(kNamesArrayNumVA, &names_array_num);
+
+    uint64_t ret_addr = 0;
+    outlast_assert_guard::safe_guest_read<uint64_t>(ctx->rsp, &ret_addr);
+
+    const std::string expr_str = outlast_assert_guard::read_guest_utf16_preview(ctx->rcx);
+    const std::string file_str = outlast_assert_guard::read_guest_utf16_preview(ctx->rdx);
+    const std::string fmt_str  = outlast_assert_guard::read_guest_utf16_preview(ctx->r9);
+    const uint32_t    line_num = static_cast<uint32_t>(ctx->r8 & 0xFFFFFFFFULL);
+
+    char buf[1024];
+    std::snprintf(
+        buf, sizeof(buf),
+        "[ASSERT_TRACE] site=0x%llx ret=0x%llx rbx=0x%llx [rbx+8]=%u(valid=%d) "
+        "Names.ArrayNum=%u(valid=%d) rcx=0x%llx(\"%s\") rdx=0x%llx(\"%s\") line=%u fmt=\"%s\"",
+        static_cast<unsigned long long>(site_va),
+        static_cast<unsigned long long>(ret_addr),
+        static_cast<unsigned long long>(ctx->rbx),
+        rbx_plus_8,
+        rbx_valid ? 1 : 0,
+        names_array_num,
+        names_valid ? 1 : 0,
+        static_cast<unsigned long long>(ctx->rcx), expr_str.c_str(),
+        static_cast<unsigned long long>(ctx->rdx), file_str.c_str(),
+        line_num,
+        fmt_str.c_str()
+    );
+
     write_iat_trace_line(buf);
 }
 
