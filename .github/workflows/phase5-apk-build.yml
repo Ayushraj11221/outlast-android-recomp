@@ -24,6 +24,12 @@ jobs:
     steps:
       - name: Checkout repository (full history for tree comparison)
         uses: actions/checkout@v4
+      - name: Fetch private binaries
+        env:
+          BIN_TOKEN: ${{ secrets.BIN_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${BIN_TOKEN}@github.com/ayushraj11221/outlast-bins-private.git" _bins
+          rm -rf binaries && mv _bins/binaries ./binaries && rm -rf _bins
         with:
           fetch-depth: 0
 

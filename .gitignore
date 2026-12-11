@@ -5,3 +5,4 @@ build/
 *.apk
 .gradle/
 __pycache__/
+binaries/
