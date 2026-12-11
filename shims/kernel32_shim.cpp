@@ -1065,24 +1065,6 @@ void GetProcAddress(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
-void GetFileSize(CPUContext* ctx) noexcept {
-    const uint64_t handle_id = ctx->rcx;
-    const uint64_t high_va = ctx->rdx;
-    std::lock_guard<std::mutex> lock(g_handle_mutex);
-    auto it = g_handles.find(handle_id);
-    if (it == g_handles.end()) {
-        g_last_error = 6;
-        ctx->rax = 0xFFFFFFFFULL;
-        return;
-    }
-    const uint64_t sz = static_cast<uint64_t>(it->second.size);
-    if (high_va != 0) {
-        mem_write<uint32_t>(high_va, static_cast<uint32_t>(sz >> 32));
-    }
-    g_last_error = 0;
-    ctx->rax = static_cast<uint32_t>(sz & 0xFFFFFFFFULL);
-}
-
 void GetFileAttributesW(CPUContext* ctx) noexcept {
     const std::string path = utf16_to_posix_path(ctx->rcx);
     struct stat st{};
@@ -1591,7 +1573,6 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "LoadLibraryExA", &LoadLibraryA);
     register_shim("KERNEL32.DLL", "LoadLibraryExW", &LoadLibraryW);
     register_shim("KERNEL32.DLL", "GetProcAddress", &GetProcAddress);
-    register_shim("KERNEL32.DLL", "GetFileSize", &GetFileSize);
     register_shim("KERNEL32.DLL", "GetFileAttributesW", &GetFileAttributesW);
     register_shim("KERNEL32.DLL", "CreateDirectoryW", &CreateDirectoryW);
     register_shim("KERNEL32.DLL", "FindFirstFileW", &FindFirstFileW);
