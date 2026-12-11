@@ -851,14 +851,22 @@ void RtlLookupFunctionEntry(CPUContext* ctx) noexcept {
 
 void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
     const int32_t frames_to_capture = static_cast<int32_t>(ctx->rdx);
+    uint64_t caller_rip = ctx->rip;
+    if (ctx->rsp != 0) {
+        uint64_t ret_addr = mem_read<uint64_t>(ctx->rsp);
+        if (ret_addr >= 0x140000000ULL && ret_addr < 0x150000000ULL) {
+            caller_rip = ret_addr;
+        }
+    }
     if (frames_to_capture > 0 && ctx->r8 != 0) {
         const size_t n = std::min<size_t>(static_cast<size_t>(frames_to_capture), 256U);
         std::memset(mem_translate(ctx->r8), 0, n * sizeof(uint64_t));
+        mem_write<uint64_t>(ctx->r8, caller_rip);
     }
     if (ctx->r9 != 0) {
-        mem_write<uint32_t>(ctx->r9, 0U);
+        mem_write<uint32_t>(ctx->r9, 0x12345678U);
     }
-    ctx->rax = 0;
+    ctx->rax = (frames_to_capture > 0) ? 1ULL : 0ULL;
 }
 
 void LoadLibraryW(CPUContext* ctx) noexcept {
