@@ -960,6 +960,7 @@ void ensure_physx_vtable() noexcept {
 }
 
 void physx_NxCreatePhysicsSDK(CPUContext* ctx) noexcept {
+    trace_shim_msg("PhysX", "NxCreatePhysicsSDK called");
     ensure_physx_vtable();
     if (ctx->rsp != 0) {
         const uint64_t err_ptr = mem_read<uint64_t>(ctx->rsp + 0x28);
@@ -1028,8 +1029,8 @@ void LoadLibraryW(CPUContext* ctx) noexcept {
 void LoadLibraryA(CPUContext* ctx) noexcept {
     const char* name = (ctx->rcx != 0) ? reinterpret_cast<const char*>(mem_translate(ctx->rcx)) : "";
     const std::string dll_name = name ? name : "";
-    trace_shim_msg("LoadLibraryA", dll_name);
     const uint64_t h = resolve_module_handle(dll_name);
+    trace_shim_msg("LoadLibraryA", dll_name + " -> 0x" + [&] { char b[24]; std::snprintf(b, sizeof(b), "%llx", static_cast<unsigned long long>(h)); return std::string(b); }());
     g_last_error = (h != 0) ? 0U : 126U;
     ctx->rax = h;
 }
@@ -1048,6 +1049,7 @@ void GetProcAddress(CPUContext* ctx) noexcept {
         ctx->rax = 0;
         return;
     }
+    trace_shim_msg("GetProcAddress", std::string(proc_name) + (hmod == kModPhysXLoader ? " (PhysXLoader)" : " (other module)"));
     outlast::LiftedFunc fn = nullptr;
     if (hmod == kModPhysXLoader) {
         fn = (std::strcmp(proc_name, "NxCreatePhysicsSDK") == 0)
