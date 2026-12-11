@@ -466,8 +466,58 @@ def lift_instruction(
     if insn.address in local_labels:
         out.append(f"L_{insn.address:016x}:")
 
-    if insn.address in (0x1400c172a, 0x1400a9650):
+    if insn.address in (0x1400c172a, 0x1400a9650, 0x1400c1610, 0x1400c1668, 0x1400c167c, 0x1400c1717):
         out.append("    { void outlast_trace_assert_state(const outlast::CPUContext*, uint64_t) __attribute__((weak)); if (outlast_trace_assert_state) outlast_trace_assert_state(ctx, 0x%xULL); }" % insn.address)
+
+    # Lift LOCK-prefixed instructions as their plain form (not yet atomic).
+    if mnem.startswith("lock "):
+        mnem = mnem[5:]
+
+    if mnem.startswith(("repe ", "repne ", "repz ", "repnz ")) and mnem.split()[1][:4] in ("scas", "cmps"):
+        prefix, op = mnem.split()
+        step = {"b": 1, "w": 2, "d": 4, "q": 8}[op[-1]]
+        ctype = SIZE_TO_CTYPE[step]
+        stop = "ctx->zf" if prefix in ("repne", "repnz") else "!ctx->zf"
+        delta = f"ctx->df ? -{step}ULL : {step}ULL"
+        if op.startswith("scas"):
+            a = f"static_cast<{ctype}>(ctx->rax)"
+            move = f"ctx->rdi += {delta};"
+        else:
+            a = f"outlast::mem_read<{ctype}>(ctx->rsi)"
+            move = f"ctx->rsi += {delta}; ctx->rdi += {delta};"
+        out.append(f"    while (ctx->rcx != 0) {{ const uint64_t _a = static_cast<uint64_t>({a}); "
+                   f"const uint64_t _b = static_cast<uint64_t>(outlast::mem_read<{ctype}>(ctx->rdi)); "
+                   f"ctx->update_flags_sub(_a, _b, _a - _b, {step * 8}U); {move} --ctx->rcx; if ({stop}) break; }}")
+        return out
+
+    # One-operand MUL / IMUL: widening multiply into rdx:rax (or ax).
+    if mnem in ("mul", "imul") and len(ops) == 1:
+        sz = ops[0].size
+        src = read_op(insn, ops[0])
+        if src is not None and sz in (1, 2, 4, 8):
+            bits = sz * 8
+            signed = mnem == "imul"
+            ut = f"uint{bits}_t"
+            st = f"int{bits}_t"
+            wide = "__int128" if signed else "unsigned __int128"
+            conv = (lambda x: f"static_cast<{wide}>(static_cast<{st if signed else ut}>({x}))")
+            out.append("    {")
+            out.append(f"        const unsigned __int128 _p = static_cast<unsigned __int128>({conv('ctx->rax')} * {conv(src)});")
+            out.append(f"        const {ut} _lo = static_cast<{ut}>(_p);")
+            out.append(f"        const {ut} _hi = static_cast<{ut}>(_p >> {bits});")
+            if signed:
+                out.append(f"        ctx->cf = ctx->of = (_hi != static_cast<{ut}>(static_cast<{st}>(_lo) < 0 ? -1 : 0)) ? 1 : 0;")
+            else:
+                out.append("        ctx->cf = ctx->of = (_hi != 0) ? 1 : 0;")
+            if sz == 1:
+                out.append("        ctx->rax = (ctx->rax & ~0xFFFFULL) | static_cast<uint16_t>(_p);")
+                out.append("        (void)_lo; (void)_hi;")
+            elif sz == 2:
+                out.append("        ctx->rax = (ctx->rax & ~0xFFFFULL) | _lo; ctx->rdx = (ctx->rdx & ~0xFFFFULL) | _hi;")
+            else:
+                out.append("        ctx->rax = _lo; ctx->rdx = _hi;")
+            out.append("    }")
+            return out
 
     if mnem in ("nop", "int3", "endbr64"):
         return out

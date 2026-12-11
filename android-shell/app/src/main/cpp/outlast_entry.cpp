@@ -902,6 +902,18 @@ static std::string read_guest_utf16_preview(uint64_t guest_ptr, size_t max_chars
 void outlast_trace_assert_state(const outlast::CPUContext* ctx, uint64_t site_va) {
     if (!ctx) return;
 
+    // Name-table probes fire once per name, so only log the first few.
+    if (site_va != 0x1400a9650ULL) {
+        static int probes = 0;
+        if (probes++ >= 40) return;
+        char line[256];
+        std::snprintf(line, sizeof(line), "[PROBE] 0x%llx rax=0x%llx rbx=0x%llx rcx=0x%llx rdi=0x%llx r12=0x%llx",
+                      static_cast<unsigned long long>(site_va), static_cast<unsigned long long>(ctx->rax),
+                      static_cast<unsigned long long>(ctx->rbx), static_cast<unsigned long long>(ctx->rcx),
+                      static_cast<unsigned long long>(ctx->rdi), static_cast<unsigned long long>(ctx->r12));
+        write_iat_trace_line(line);
+    }
+
     uint32_t rbx_plus_8 = 0;
     const bool rbx_valid = outlast_assert_guard::safe_guest_read<uint32_t>(ctx->rbx + 8ULL, &rbx_plus_8);
 
