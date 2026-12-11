@@ -9,7 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <thread>
 #include <fcntl.h>
 #include <malloc.h>
 #include <mutex>
@@ -909,19 +911,336 @@ void RtlCaptureStackBackTrace(CPUContext* ctx) noexcept {
     ctx->rax = (frames_to_capture > 0) ? 1ULL : 0ULL;
 }
 
+namespace {
+
+constexpr uint64_t kModKernel32    = 0x7FFF0001ULL;
+constexpr uint64_t kModPhysXLoader = 0x7FFF0002ULL;
+constexpr uint64_t kModD3D9        = 0x7FFF0003ULL;
+constexpr uint64_t kModUser32      = 0x7FFF0004ULL;
+
+uint64_t resolve_module_handle(const std::string& raw_name) noexcept {
+    std::string upper;
+    upper.reserve(raw_name.size());
+    for (char ch : raw_name) {
+        if (ch == '/' || ch == '\\') {
+            upper.clear();
+            continue;
+        }
+        upper.push_back((ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch);
+    }
+    if (upper == "KERNEL32.DLL" || upper == "KERNEL32") return kModKernel32;
+    if (upper == "PHYSXLOADER64.DLL" || upper == "PHYSXLOADER64") return kModPhysXLoader;
+    if (upper == "D3D9.DLL" || upper == "D3D9") return kModD3D9;
+    if (upper == "USER32.DLL" || upper == "USER32") return kModUser32;
+    return 0;
+}
+
+void physx_vtable_stub(CPUContext* ctx) noexcept {
+    ctx->rax = 0;
+    ctx->rsp += 8;
+}
+
+struct DummyNxPhysicsSDK {
+    uint64_t* vtable = nullptr;
+};
+
+uint64_t g_dummy_physx_vtbl[64]{};
+DummyNxPhysicsSDK g_dummy_nx_sdk{};
+std::once_flag g_physx_once;
+
+void ensure_physx_vtable() noexcept {
+    std::call_once(g_physx_once, []() {
+        const uint64_t fn_va = reinterpret_cast<uint64_t>(&physx_vtable_stub);
+        outlast::register_lifted_func(fn_va, &physx_vtable_stub);
+        for (auto& slot : g_dummy_physx_vtbl) {
+            slot = fn_va;
+        }
+        g_dummy_nx_sdk.vtable = g_dummy_physx_vtbl;
+    });
+}
+
+void physx_NxCreatePhysicsSDK(CPUContext* ctx) noexcept {
+    ensure_physx_vtable();
+    if (ctx->rsp != 0) {
+        const uint64_t err_ptr = mem_read<uint64_t>(ctx->rsp + 0x28);
+        if (err_ptr != 0) {
+            mem_write<uint32_t>(err_ptr, 0);  // NXCE_NO_ERROR
+        }
+    }
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_dummy_nx_sdk));
+    ctx->rsp += 8;
+}
+
+void physx_stub_zero_ret(CPUContext* ctx) noexcept {
+    ctx->rax = 0;
+    ctx->rsp += 8;
+}
+
+struct FindHandleState {
+    DIR* dir = nullptr;
+    std::string dir_path;
+    std::string pattern;
+};
+
+std::mutex g_find_mutex;
+std::unordered_map<uint64_t, FindHandleState> g_find_handles;
+uint64_t g_next_find_handle = 0x50000ULL;
+std::atomic<uint32_t> g_next_tid{1002};
+
+bool match_wildcard(const char* pat, const char* name) noexcept {
+    if (pat == nullptr || pat[0] == '\0' || std::strcmp(pat, "*.*") == 0 || std::strcmp(pat, "*") == 0) {
+        return true;
+    }
+    if (pat[0] == '*' && pat[1] == '.') {
+        const char* ext = std::strrchr(name, '.');
+        return ext != nullptr && ::strcasecmp(ext + 1, pat + 2) == 0;
+    }
+    return ::strcasecmp(pat, name) == 0;
+}
+
+void fill_find_data_w(uint64_t data_va, const std::string& full_path, const char* name) noexcept {
+    std::memset(mem_translate(data_va), 0, 592);
+    struct stat st{};
+    uint32_t attrs = 0x80U;
+    if (::stat(full_path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        attrs = 0x10U;
+    }
+    mem_write<uint32_t>(data_va + 0, attrs);
+    const uint64_t sz = static_cast<uint64_t>(st.st_size);
+    mem_write<uint32_t>(data_va + 28, static_cast<uint32_t>(sz >> 32));
+    mem_write<uint32_t>(data_va + 32, static_cast<uint32_t>(sz & 0xFFFFFFFFULL));
+    for (size_t i = 0; i < 259 && name[i] != '\0'; ++i) {
+        mem_write<uint16_t>(data_va + 44 + i * 2ULL, static_cast<uint8_t>(name[i]));
+    }
+}
+
+}  // namespace
+
 void LoadLibraryW(CPUContext* ctx) noexcept {
     const uint16_t* ws = (ctx->rcx != 0) ? reinterpret_cast<const uint16_t*>(mem_translate(ctx->rcx)) : nullptr;
     const std::string dll_name = utf16_to_utf8(ws, 260);
     trace_shim_msg("LoadLibraryW", dll_name);
-    g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
-    ctx->rax = 0;
+    const uint64_t h = resolve_module_handle(dll_name);
+    g_last_error = (h != 0) ? 0U : 126U;
+    ctx->rax = h;
 }
 
 void LoadLibraryA(CPUContext* ctx) noexcept {
     const char* name = (ctx->rcx != 0) ? reinterpret_cast<const char*>(mem_translate(ctx->rcx)) : "";
-    trace_shim_msg("LoadLibraryA", name ? name : "");
-    g_last_error = 126U;  // ERROR_MOD_NOT_FOUND
+    const std::string dll_name = name ? name : "";
+    trace_shim_msg("LoadLibraryA", dll_name);
+    const uint64_t h = resolve_module_handle(dll_name);
+    g_last_error = (h != 0) ? 0U : 126U;
+    ctx->rax = h;
+}
+
+void GetProcAddress(CPUContext* ctx) noexcept {
+    const uint64_t hmod = ctx->rcx;
+    const uint64_t proc_va = ctx->rdx;
+    if (proc_va <= 0xFFFFULL) {
+        g_last_error = 127U;
+        ctx->rax = 0;
+        return;
+    }
+    const char* proc_name = reinterpret_cast<const char*>(mem_translate(proc_va));
+    if (proc_name == nullptr) {
+        g_last_error = 127U;
+        ctx->rax = 0;
+        return;
+    }
+    outlast::LiftedFunc fn = nullptr;
+    if (hmod == kModPhysXLoader) {
+        fn = (std::strcmp(proc_name, "NxCreatePhysicsSDK") == 0)
+                 ? &physx_NxCreatePhysicsSDK
+                 : &physx_stub_zero_ret;
+    }
+    if (fn != nullptr) {
+        const uint64_t fn_va = reinterpret_cast<uint64_t>(fn);
+        outlast::register_lifted_func(fn_va, fn);
+        g_last_error = 0;
+        ctx->rax = fn_va;
+        return;
+    }
+    g_last_error = 127U;
     ctx->rax = 0;
+}
+
+void GetFileSize(CPUContext* ctx) noexcept {
+    const uint64_t handle_id = ctx->rcx;
+    const uint64_t high_va = ctx->rdx;
+    std::lock_guard<std::mutex> lock(g_handle_mutex);
+    auto it = g_handles.find(handle_id);
+    if (it == g_handles.end()) {
+        g_last_error = 6;
+        ctx->rax = 0xFFFFFFFFULL;
+        return;
+    }
+    const uint64_t sz = static_cast<uint64_t>(it->second.size);
+    if (high_va != 0) {
+        mem_write<uint32_t>(high_va, static_cast<uint32_t>(sz >> 32));
+    }
+    g_last_error = 0;
+    ctx->rax = static_cast<uint32_t>(sz & 0xFFFFFFFFULL);
+}
+
+void GetFileAttributesW(CPUContext* ctx) noexcept {
+    const std::string path = utf16_to_posix_path(ctx->rcx);
+    struct stat st{};
+    if (path.empty() || ::stat(path.c_str(), &st) != 0) {
+        g_last_error = 2;
+        ctx->rax = 0xFFFFFFFFULL;  // INVALID_FILE_ATTRIBUTES
+        return;
+    }
+    g_last_error = 0;
+    ctx->rax = S_ISDIR(st.st_mode) ? 0x10ULL : 0x80ULL;
+}
+
+void CreateDirectoryW(CPUContext* ctx) noexcept {
+    const std::string path = utf16_to_posix_path(ctx->rcx);
+    if (path.empty()) {
+        ctx->rax = 0;
+        return;
+    }
+    for (size_t pos = 1; pos < path.size(); ++pos) {
+        if (path[pos] == '/') {
+            ::mkdir(path.substr(0, pos).c_str(), 0755);
+        }
+    }
+    const int rc = ::mkdir(path.c_str(), 0755);
+    ctx->rax = (rc == 0 || errno == EEXIST) ? 1ULL : 0ULL;
+}
+
+void FindFirstFileW(CPUContext* ctx) noexcept {
+    const std::string full = utf16_to_posix_path(ctx->rcx);
+    const uint64_t data_va = ctx->rdx;
+    const size_t slash = full.find_last_of('/');
+    const std::string dir_path = (slash != std::string::npos) ? full.substr(0, slash) : ".";
+    const std::string pat = (slash != std::string::npos) ? full.substr(slash + 1) : full;
+    DIR* d = ::opendir(dir_path.c_str());
+    if (d == nullptr) {
+        g_last_error = 2;
+        ctx->rax = kInvalidHandleValue;
+        return;
+    }
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        if (match_wildcard(pat.c_str(), ent->d_name)) {
+            if (data_va != 0) {
+                fill_find_data_w(data_va, dir_path + "/" + ent->d_name, ent->d_name);
+            }
+            std::lock_guard<std::mutex> lock(g_find_mutex);
+            const uint64_t id = g_next_find_handle++;
+            g_find_handles.emplace(id, FindHandleState{d, dir_path, pat});
+            g_last_error = 0;
+            ctx->rax = id;
+            return;
+        }
+    }
+    ::closedir(d);
+    g_last_error = 2;
+    ctx->rax = kInvalidHandleValue;
+}
+
+void FindNextFileW(CPUContext* ctx) noexcept {
+    const uint64_t id = ctx->rcx;
+    const uint64_t data_va = ctx->rdx;
+    std::lock_guard<std::mutex> lock(g_find_mutex);
+    auto it = g_find_handles.find(id);
+    if (it == g_find_handles.end()) {
+        g_last_error = 6;
+        ctx->rax = 0;
+        return;
+    }
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(it->second.dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        if (match_wildcard(it->second.pattern.c_str(), ent->d_name)) {
+            if (data_va != 0) {
+                fill_find_data_w(data_va, it->second.dir_path + "/" + ent->d_name, ent->d_name);
+            }
+            g_last_error = 0;
+            ctx->rax = 1;
+            return;
+        }
+    }
+    g_last_error = 18;  // ERROR_NO_MORE_FILES
+    ctx->rax = 0;
+}
+
+void FindClose(CPUContext* ctx) noexcept {
+    const uint64_t id = ctx->rcx;
+    std::lock_guard<std::mutex> lock(g_find_mutex);
+    auto it = g_find_handles.find(id);
+    if (it == g_find_handles.end()) {
+        ctx->rax = 0;
+        return;
+    }
+    if (it->second.dir != nullptr) {
+        ::closedir(it->second.dir);
+    }
+    g_find_handles.erase(it);
+    ctx->rax = 1;
+}
+
+void GetComputerNameW(CPUContext* ctx) noexcept {
+    static constexpr char16_t kName[] = u"ANDROID";
+    if (ctx->rcx != 0 && ctx->rdx != 0) {
+        const uint32_t cap = mem_read<uint32_t>(ctx->rdx);
+        const uint32_t n = std::min<uint32_t>(cap > 0 ? cap - 1 : 0, 7U);
+        for (uint32_t i = 0; i < n; ++i) {
+            mem_write<uint16_t>(ctx->rcx + i * 2ULL, static_cast<uint16_t>(kName[i]));
+        }
+        if (cap > 0) mem_write<uint16_t>(ctx->rcx + n * 2ULL, 0);
+        mem_write<uint32_t>(ctx->rdx, n);
+        ctx->rax = 1;
+        return;
+    }
+    ctx->rax = 0;
+}
+
+void RaiseException(CPUContext* ctx) noexcept {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "code=0x%08x", static_cast<uint32_t>(ctx->rcx));
+    trace_shim_msg("RaiseException", buf);
+    ctx->rax = 0;
+}
+
+void CreateThread(CPUContext* ctx) noexcept {
+    const uint64_t start_va = ctx->r8;
+    const uint64_t param_va = ctx->r9;
+    const uint64_t out_tid_va = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x30) : 0ULL;
+    const uint32_t tid = g_next_tid.fetch_add(1, std::memory_order_relaxed);
+    if (out_tid_va != 0) {
+        mem_write<uint32_t>(out_tid_va, tid);
+    }
+    if (start_va != 0) {
+        std::thread([start_va, param_va, tid]() {
+            constexpr size_t kStackSz = 2ULL * 1024ULL * 1024ULL;
+            void* stk = ::mmap(nullptr, kStackSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* teb = ::mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (stk != MAP_FAILED && teb != MAP_FAILED) {
+                uint8_t* teb_p = static_cast<uint8_t*>(teb);
+                const uint64_t teb_va = reinterpret_cast<uint64_t>(teb_p);
+                const uint64_t stack_base = reinterpret_cast<uint64_t>(stk) + kStackSz;
+                std::memcpy(teb_p + 0x08, &stack_base, 8);
+                std::memcpy(teb_p + 0x30, &teb_va, 8);
+                const uint64_t tid64 = tid;
+                std::memcpy(teb_p + 0x48, &tid64, 8);
+                outlast::g_tls_teb_base = teb_p;
+                outlast::CPUContext tctx{};
+                tctx.rsp = (stack_base - 64) & ~0xFULL;
+                tctx.rsp -= 8;
+                outlast::mem_write<uint64_t>(tctx.rsp, 0ULL);
+                tctx.gs_base = teb_va;
+                tctx.rcx = param_va;
+                (void)outlast::g_func_table.dispatch(start_va, &tctx);
+            }
+            if (stk != MAP_FAILED) ::munmap(stk, kStackSz);
+            if (teb != MAP_FAILED) ::munmap(teb, 8192);
+        }).detach();
+    }
+    ctx->rax = 0x2000ULL + tid;
 }
 
 void TerminateProcess(CPUContext* ctx) noexcept {
@@ -1271,6 +1590,18 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "LoadLibraryW", &LoadLibraryW);
     register_shim("KERNEL32.DLL", "LoadLibraryExA", &LoadLibraryA);
     register_shim("KERNEL32.DLL", "LoadLibraryExW", &LoadLibraryW);
+    register_shim("KERNEL32.DLL", "GetProcAddress", &GetProcAddress);
+    register_shim("KERNEL32.DLL", "GetFileSize", &GetFileSize);
+    register_shim("KERNEL32.DLL", "GetFileAttributesW", &GetFileAttributesW);
+    register_shim("KERNEL32.DLL", "CreateDirectoryW", &CreateDirectoryW);
+    register_shim("KERNEL32.DLL", "FindFirstFileW", &FindFirstFileW);
+    register_shim("KERNEL32.DLL", "FindNextFileW", &FindNextFileW);
+    register_shim("KERNEL32.DLL", "FindClose", &FindClose);
+    register_shim("KERNEL32.DLL", "GetComputerNameW", &GetComputerNameW);
+    register_shim("KERNEL32.DLL", "RaiseException", &RaiseException);
+    register_shim("KERNEL32.DLL", "CreateThread", &CreateThread);
+    register_shim("KERNEL32.DLL", "SetStdHandle", &stub_one);
+    register_shim("KERNEL32.DLL", "FormatMessageW", &stub_zero);
     register_shim("KERNEL32.DLL", "RtlCaptureContext", &RtlCaptureContext);
     register_shim("KERNEL32.DLL", "RtlLookupFunctionEntry", &RtlLookupFunctionEntry);
     register_shim("KERNEL32.DLL", "RtlCaptureStackBackTrace", &RtlCaptureStackBackTrace);
