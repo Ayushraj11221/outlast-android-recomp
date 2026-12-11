@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -897,7 +898,8 @@ static std::string read_guest_utf16_preview(uint64_t guest_ptr, size_t max_chars
 
 } // namespace outlast_assert_guard
 
-extern "C" void outlast_trace_assert_state(outlast::CPUContext* ctx, uint64_t site_va) {
+// Linkage and signature must match the declaration emitted by pe_lifter.py.
+void outlast_trace_assert_state(const outlast::CPUContext* ctx, uint64_t site_va) {
     if (!ctx) return;
 
     uint32_t rbx_plus_8 = 0;
@@ -934,6 +936,33 @@ extern "C" void outlast_trace_assert_state(outlast::CPUContext* ctx, uint64_t si
     );
 
     write_iat_trace_line(buf);
+
+    if (site_va != 0x1400a9650ULL) return;
+
+    // First UE3 assert: print it, print the guest call chain, then stop.
+    std::snprintf(buf, sizeof(buf), "[ASSERT] %.300s | %.300s:%u",
+                  reinterpret_cast<const char*>(outlast::mem_translate(ctx->rcx)),
+                  reinterpret_cast<const char*>(outlast::mem_translate(ctx->rdx)),
+                  line_num);
+    write_iat_trace_line(buf);
+
+    const uint64_t stack_base = outlast::mem_read<uint64_t>(0x8ULL);  // TEB StackBase
+    int frames = 0;
+    for (uint64_t sp = ctx->rsp; sp + 8 <= stack_base && frames < 48; sp += 8) {
+        const uint64_t va = outlast::mem_read<uint64_t>(sp);
+        if (va < 0x140001010ULL || va >= 0x141460000ULL) continue;
+        const uint8_t* ip = outlast::mem_translate(va);
+        // Keep only values that directly follow a call instruction.
+        const bool after_call = ip[-5] == 0xE8 || (ip[-6] == 0xFF && ip[-5] == 0x15) ||
+                                (ip[-2] == 0xFF && (ip[-1] & 0xF8) == 0xD0) ||
+                                (ip[-3] == 0xFF && (ip[-2] & 0xF8) == 0x50) ||
+                                (ip[-6] == 0xFF && (ip[-5] & 0xF8) == 0x90);
+        if (!after_call) continue;
+        std::snprintf(buf, sizeof(buf), "[STACK] #%d 0x%llx", frames++,
+                      static_cast<unsigned long long>(va));
+        write_iat_trace_line(buf);
+    }
+    std::abort();
 }
 
 extern "C" int32_t Game_Init(ANativeWindow* window,
