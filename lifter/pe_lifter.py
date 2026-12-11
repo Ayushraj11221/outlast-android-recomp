@@ -980,6 +980,27 @@ def pointed_to_code(pe: "pefile.PE", known: Set[int]) -> List[int]:
         for (value,) in struct.iter_unpack("<Q", data[: len(data) & ~7]):
             if lo <= value < hi and value % 16 == 0 and value not in known:
                 found.add(value)
+    # Targets of direct calls (E8) and tail jumps (E9) that start a function.
+    code = text.get_data()[: hi - lo]
+    for opcode, before in ((b"\xe8", (0xCC, 0xC3)), (b"\xe9", (0xCC,))):
+        pos = code.find(opcode)
+        while 0 <= pos <= len(code) - 5:
+            off = pos + 5 + struct.unpack_from("<i", code, pos + 1)[0]
+            value = lo + off
+            if 0 < off < len(code) and value % 16 == 0 and code[off - 1] in before and value not in known:
+                found.add(value)
+            pos = code.find(opcode, pos + 1)
+    # Code addresses taken with `lea reg, [rip + x]` (constructor and callback
+    # pointers). The target may also follow a backward `jmp rel32`.
+    pos = code.find(b"\x8d", 1)
+    while 0 <= pos <= len(code) - 6:
+        if code[pos - 1] & 0xF8 == 0x48 and code[pos + 1] & 0xC7 == 0x05:
+            off = pos + 6 + struct.unpack_from("<i", code, pos + 2)[0]
+            value = lo + off
+            if (5 < off < len(code) and value % 16 == 0 and value not in known
+                    and (code[off - 1] in (0xCC, 0xC3) or code[off - 5] == 0xE9)):
+                found.add(value)
+        pos = code.find(b"\x8d", pos + 1)
     return sorted(found)
 
 
@@ -1154,7 +1175,7 @@ def run_lifter(
     added = {va: leaf_size(md, read_va, va) for va in pointed_to_code(pe, listed)}
     added = {va: size for va, size in added.items() if size > 0}
     parsed_funcs = sorted(parsed_funcs + list(added.items()))
-    print(f"Added {len(added)} pointer-only functions missing from the symbol list")
+    print(f"Added {len(added)} unlisted functions missing from the symbol list")
 
     if max_functions is not None:
         parsed_funcs = parsed_funcs[:max_functions]

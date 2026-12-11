@@ -59,6 +59,21 @@ struct D3D11ContextObject {
     uint32_t ref_count = 1;
 };
 
+// Lifted code reaches vtable methods through the dispatch table, so each method
+// must be registered there and must pop the return address the caller pushed.
+template <LiftedFunc Fn>
+void com_thunk(CPUContext* ctx) noexcept {
+    Fn(ctx);
+    ctx->rsp += 8;
+}
+
+template <LiftedFunc Fn>
+uint64_t com_method() noexcept {
+    const uint64_t va = reinterpret_cast<uint64_t>(&com_thunk<Fn>);
+    register_lifted_func(va, &com_thunk<Fn>);
+    return va;
+}
+
 void com_query_interface(CPUContext* ctx) noexcept {
     if (ctx->r8 != 0) {
         mem_write<uint64_t>(ctx->r8, ctx->rcx);
@@ -92,6 +107,15 @@ void d3d9_get_adapter_display_mode(CPUContext* ctx) noexcept {
 void d3d9_get_device_caps(CPUContext* ctx) noexcept {
     if (ctx->r9 != 0) {
         std::memset(mem_translate(ctx->r9), 0, 304);
+        // D3DCAPS9 fields the engine needs to accept the adapter.
+        mem_write<uint32_t>(ctx->r9 + 88, 4096);          // MaxTextureWidth
+        mem_write<uint32_t>(ctx->r9 + 92, 4096);          // MaxTextureHeight
+        mem_write<uint32_t>(ctx->r9 + 152, 8);            // MaxSimultaneousTextures
+        mem_write<uint32_t>(ctx->r9 + 188, 16);           // MaxStreams
+        mem_write<uint32_t>(ctx->r9 + 196, 0xFFFE0300U);  // VertexShaderVersion 3.0
+        mem_write<uint32_t>(ctx->r9 + 200, 256);          // MaxVertexShaderConst
+        mem_write<uint32_t>(ctx->r9 + 204, 0xFFFF0300U);  // PixelShaderVersion 3.0
+        mem_write<uint32_t>(ctx->r9 + 240, 4);            // NumSimultaneousRTs
     }
     ctx->rax = kS_OK;
 }
@@ -115,10 +139,10 @@ void d3d9_device_present(CPUContext* ctx) noexcept {
 void d3d9_create_device(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDeviceVtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
-        v.methods[17] = reinterpret_cast<uint64_t>(&d3d9_device_present);
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
+        v.methods[17] = com_method<&d3d9_device_present>();
         return v;
     }();
     static D3D9DeviceObject g_d3d9_device{&kDeviceVtbl, 1, 0, {}, {}};
@@ -150,13 +174,13 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
 void d3d9_Direct3DCreate9(CPUContext* ctx) noexcept {
     static const ComVtableHeader kD3D9Vtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
-        v.methods[4] = reinterpret_cast<uint64_t>(&d3d9_get_adapter_count);
-        v.methods[8] = reinterpret_cast<uint64_t>(&d3d9_get_adapter_display_mode);
-        v.methods[14] = reinterpret_cast<uint64_t>(&d3d9_get_device_caps);
-        v.methods[16] = reinterpret_cast<uint64_t>(&d3d9_create_device);
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
+        v.methods[4] = com_method<&d3d9_get_adapter_count>();
+        v.methods[8] = com_method<&d3d9_get_adapter_display_mode>();
+        v.methods[14] = com_method<&d3d9_get_device_caps>();
+        v.methods[16] = com_method<&d3d9_create_device>();
         return v;
     }();
     static D3D9Object g_d3d9{&kD3D9Vtbl, 1};
@@ -211,11 +235,11 @@ void dxgi_swapchain_present(CPUContext* ctx) noexcept {
 void dxgi_factory_create_swapchain(CPUContext* ctx) noexcept {
     static const ComVtableHeader kSwapChainVtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
-        v.methods[8] = reinterpret_cast<uint64_t>(&dxgi_swapchain_present);
-        v.methods[9] = reinterpret_cast<uint64_t>(&stub_s_ok);  // GetBuffer
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
+        v.methods[8] = com_method<&dxgi_swapchain_present>();
+        v.methods[9] = com_method<&stub_s_ok>();  // GetBuffer
         return v;
     }();
     static DXGISwapChainObject g_swapchain{&kSwapChainVtbl, 1};
@@ -229,20 +253,20 @@ void dxgi_factory_create_swapchain(CPUContext* ctx) noexcept {
 void d3d11_CreateDevice(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDev11Vtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
         return v;
     }();
     static const ComVtableHeader kCtx11Vtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
-        v.methods[12] = reinterpret_cast<uint64_t>(&d3d11_ctx_draw);  // DrawIndexed
-        v.methods[13] = reinterpret_cast<uint64_t>(&d3d11_ctx_draw);  // Draw
-        v.methods[50] = reinterpret_cast<uint64_t>(&stub_zero);       // ClearRenderTargetView
-        v.methods[51] = reinterpret_cast<uint64_t>(&stub_zero);       // ClearDepthStencilView
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
+        v.methods[12] = com_method<&d3d11_ctx_draw>();  // DrawIndexed
+        v.methods[13] = com_method<&d3d11_ctx_draw>();  // Draw
+        v.methods[50] = com_method<&stub_zero>();       // ClearRenderTargetView
+        v.methods[51] = com_method<&stub_zero>();       // ClearDepthStencilView
         return v;
     }();
     static D3D11DeviceObject g_dev11{&kDev11Vtbl, 1};
@@ -272,10 +296,10 @@ void d3d11_CreateDevice(CPUContext* ctx) noexcept {
 void dxgi_CreateDXGIFactory(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDxgiVtbl = []() {
         ComVtableHeader v{};
-        v.methods[0] = reinterpret_cast<uint64_t>(&com_query_interface);
-        v.methods[1] = reinterpret_cast<uint64_t>(&com_add_ref);
-        v.methods[2] = reinterpret_cast<uint64_t>(&com_release);
-        v.methods[10] = reinterpret_cast<uint64_t>(&dxgi_factory_create_swapchain);
+        v.methods[0] = com_method<&com_query_interface>();
+        v.methods[1] = com_method<&com_add_ref>();
+        v.methods[2] = com_method<&com_release>();
+        v.methods[10] = com_method<&dxgi_factory_create_swapchain>();
         return v;
     }();
     static DXGIFactoryObject g_factory{&kDxgiVtbl, 1};
