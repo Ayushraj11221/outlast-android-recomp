@@ -837,7 +837,7 @@ static std::string read_guest_wstr_utf8(uint64_t ptr, size_t max_len = 2048) {
     return out;
 }
 
-static std::string format_win64_printf(const std::string& fmt, Win64VarArgCursor& args, bool wide_default_s) {
+[[maybe_unused]] static std::string format_win64_printf(const std::string& fmt, Win64VarArgCursor& args, bool wide_default_s) {
     std::string out;
     out.reserve(fmt.size() + 64);
     size_t i = 0;
