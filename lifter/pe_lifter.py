@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import struct
 from typing import Dict, List, Optional, Set, Tuple
 
 try:
@@ -466,7 +467,7 @@ def lift_instruction(
     if insn.address in local_labels:
         out.append(f"L_{insn.address:016x}:")
 
-    if insn.address in (0x1400c172a, 0x1400a9650, 0x1400c1610, 0x1400c1668, 0x1400c167c, 0x1400c1717):
+    if insn.address in (0x1400c172a, 0x1400a9650):
         out.append("    { void outlast_trace_assert_state(const outlast::CPUContext*, uint64_t) __attribute__((weak)); if (outlast_trace_assert_state) outlast_trace_assert_state(ctx, 0x%xULL); }" % insn.address)
 
     # Lift LOCK-prefixed instructions as their plain form (not yet atomic).
@@ -949,11 +950,57 @@ def lift_instruction(
     return out
 
 
+def function_end(va: int, size: int, next_va: Optional[int], pdata_end: int) -> int:
+    """Exclusive end of the bytes to disassemble.
+
+    The exported size counts only the addresses in the function body, which can
+    have gaps (e.g. unresolved switch cases), so va + size may cut off the tail.
+    """
+    end = va + size
+    if next_va is not None:
+        end = max(end, min(next_va, va + size * 2 + 0x400))
+    return max(end, pdata_end)
+
+
+def read_pdata(pe: "pefile.PE", read_va) -> Dict[int, int]:
+    """Map function start VA -> end VA from the x64 exception directory."""
+    base = pe.OPTIONAL_HEADER.ImageBase
+    d = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+    raw = read_va(base + d.VirtualAddress, d.Size)
+    ends: Dict[int, int] = {}
+    for off in range(0, len(raw) - 11, 12):
+        begin, end, _ = struct.unpack_from("<III", raw, off)
+        if begin and end > begin:
+            ends[base + begin] = base + end
+    return ends
+
+
+def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> List[int]:
+    """Targets of MSVC jump tables: dword RVAs read as [base + index*4 + table]."""
+    targets: Set[int] = set()
+    for i in insns:
+        if i.mnemonic != "mov" or len(i.operands) != 2 or i.operands[1].type != X86_OP_MEM:
+            continue
+        mem = i.operands[1].mem
+        if mem.scale != 4 or mem.base == 0 or mem.disp < 0x1000:
+            continue
+        raw = read_va(image_base + mem.disp, 4 * 512)
+        for off in range(0, len(raw) - 3, 4):
+            target = image_base + struct.unpack_from("<I", raw, off)[0]
+            if not start <= target < end:
+                break
+            targets.add(target)
+    return sorted(targets)
+
+
 def lift_function(
     md: "Cs",
     code: bytes,
     func_va: int,
     known_funcs: Set[int],
+    read_va,
+    image_base: int,
+    jump_targets: Dict[int, List[int]],
 ) -> str:
     insns = list(md.disasm(code, func_va))
     func_end = func_va + len(code)
@@ -968,8 +1015,32 @@ def lift_function(
                 if t in insn_addrs:
                     local_labels.add(t)
 
+    # Indirect jumps that stay inside this function (switch statements).
+    cases: Dict[int, List[int]] = {}
+    indirect = [i for i in insns
+                if i.mnemonic == "jmp" and len(i.operands) == 1 and i.operands[0].type != X86_OP_IMM]
+    if indirect:
+        scanned = switch_targets(insns, read_va, image_base, func_va, func_end)
+        for i in indirect:
+            found = set(scanned) | set(jump_targets.get(i.address, []))
+            inside = sorted(t for t in found if t in insn_addrs)
+            if inside:
+                cases[i.address] = inside
+                local_labels.update(inside)
+
     lines = [f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{"]
     for i in insns:
+        if i.address in cases:
+            expr = read_op(i, i.operands[0])
+            if expr is not None:
+                if i.address in local_labels:
+                    lines.append(f"L_{i.address:016x}:")
+                lines.append(f"    {{ const uint64_t _t = static_cast<uint64_t>({expr});")
+                lines.append("      switch (_t) {")
+                lines.extend(f"      case 0x{t:x}ULL: goto L_{t:016x};" for t in cases[i.address])
+                lines.append("      default: outlast::dispatch_indirect_call(_t, ctx); return;")
+                lines.append("      } }")
+                continue
         lines.extend(lift_instruction(i, func_va, func_end, known_funcs, local_labels))
     lines.append("}")
     return "\n".join(lines)
@@ -1048,6 +1119,14 @@ def run_lifter(
 
     os.makedirs(out_dir, exist_ok=True)
 
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+    pdata_ends = read_pdata(pe, read_va)
+    jump_targets = {
+        int(t["address"], 16): [int(x, 16) for x in t.get("targets", [])]
+        for t in symbols.get("jump_tables", [])
+    }
+    next_starts = dict(zip((v for v, _ in parsed_funcs), (v for v, _ in parsed_funcs[1:])))
+
     decls_path = os.path.join(out_dir, "lifted_decls.h")
     with open(decls_path, "w", encoding="utf-8") as df:
         df.write("#pragma once\n#include \"../../runtime/cpu_context.h\"\n\n")
@@ -1061,8 +1140,9 @@ def run_lifter(
         with open(shard_path, "w", encoding="utf-8") as sf:
             sf.write('#include "lifted_decls.h"\n\n')
             for va, size in batch:
-                code = read_va(va, size)
-                sf.write(lift_function(md, code, va, known_funcs))
+                end = function_end(va, size, next_starts.get(va), pdata_ends.get(va, 0))
+                code = read_va(va, end - va).rstrip(b"\xcc")
+                sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets))
                 sf.write("\n\n")
         shard_count += 1
 
