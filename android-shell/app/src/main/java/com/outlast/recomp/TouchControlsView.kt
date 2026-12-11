@@ -1,0 +1,334 @@
+package com.outlast.recomp
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.view.MotionEvent
+import android.view.View
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * One view draws and handles every on-screen control, so any number of fingers work at once.
+ * Layout, opacity and size are saved in SharedPreferences ("touch_prefs").
+ * Output uses XInput conventions: sticks in -1..1 (up is positive), plus a button bit mask.
+ */
+class TouchControlsView(context: Context) : View(context) {
+
+    enum class Kind { STICK, BUTTON }
+
+    class Control(
+        val id: String,
+        val label: String,
+        val kind: Kind,
+        val mask: Int,
+        val defX: Float,
+        val defY: Float,
+        val defDp: Float
+    ) {
+        var x = defX          // centre, fraction of view width
+        var y = defY          // centre, fraction of view height
+        var scale = 1f        // per-control size multiplier
+        var pointerId = -1
+        var pressed = false
+        var stickX = 0f
+        var stickY = 0f
+    }
+
+    /** Called with (buttons, lx, ly, rx, ry) whenever anything changes. */
+    var onState: ((Int, Float, Float, Float, Float) -> Unit)? = null
+    /** Called once per button press so the activity can play haptics. */
+    var onPress: (() -> Unit)? = null
+
+    private val prefs = context.getSharedPreferences("touch_prefs", Context.MODE_PRIVATE)
+    private val density = context.resources.displayMetrics.density
+
+    val controls: List<Control> = listOf(
+        Control("move", "MOVE", Kind.STICK, 0, 0.15f, 0.70f, 120f),
+        Control("use", "USE", Kind.BUTTON, 0x1000, 0.90f, 0.62f, 64f),      // A
+        Control("nv", "NV", Kind.BUTTON, 0x4000, 0.80f, 0.78f, 64f),        // X night vision
+        Control("run", "RUN", Kind.BUTTON, 0x0040, 0.92f, 0.82f, 64f),      // left thumb
+        Control("crouch", "CRCH", Kind.BUTTON, 0x2000, 0.70f, 0.86f, 56f),  // B
+        Control("leanl", "LEAN L", Kind.BUTTON, 0x0100, 0.06f, 0.36f, 52f), // LB
+        Control("leanr", "LEAN R", Kind.BUTTON, 0x0200, 0.94f, 0.36f, 52f), // RB
+        Control("pause", "II", Kind.BUTTON, 0x0010, 0.50f, 0.09f, 44f)      // Start
+    )
+
+    var opacity = 0.5f
+        set(v) { field = v.coerceIn(0.1f, 1f); invalidate() }
+    var globalScale = 1f
+        set(v) { field = v.coerceIn(0.5f, 1.6f); invalidate() }
+    var lookSensitivity = 1f
+        set(v) { field = v.coerceIn(0.3f, 3f) }
+
+    var editMode = false
+        set(v) {
+            field = v
+            if (v) releaseAll()
+            selected = if (v) controls.firstOrNull() else null
+            invalidate()
+        }
+
+    private var selected: Control? = null
+    private var dragDx = 0f
+    private var dragDy = 0f
+
+    private var lookPointer = -1
+    private var lookLastX = 0f
+    private var lookLastY = 0f
+    private var lookX = 0f
+    private var lookY = 0f
+    private val lookDecay = Runnable { lookX = 0f; lookY = 0f; emit() }
+
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * density
+    }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        textSize = 13f * density
+        isFakeBoldText = true
+    }
+
+    init {
+        loadPrefs()
+    }
+
+    // ---- saved settings ----
+
+    fun loadPrefs() {
+        opacity = prefs.getFloat("opacity", 0.5f)
+        globalScale = prefs.getFloat("global_scale", 1f)
+        lookSensitivity = prefs.getFloat("look_sens", 1f)
+        for (c in controls) {
+            c.x = prefs.getFloat("${c.id}.x", c.defX)
+            c.y = prefs.getFloat("${c.id}.y", c.defY)
+            c.scale = prefs.getFloat("${c.id}.s", 1f)
+        }
+    }
+
+    fun savePrefs() {
+        val e = prefs.edit()
+        e.putFloat("opacity", opacity)
+        e.putFloat("global_scale", globalScale)
+        e.putFloat("look_sens", lookSensitivity)
+        for (c in controls) {
+            e.putFloat("${c.id}.x", c.x)
+            e.putFloat("${c.id}.y", c.y)
+            e.putFloat("${c.id}.s", c.scale)
+        }
+        e.apply()
+    }
+
+    fun resetLayout() {
+        for (c in controls) {
+            c.x = c.defX
+            c.y = c.defY
+            c.scale = 1f
+        }
+        savePrefs()
+        invalidate()
+    }
+
+    fun resizeSelected(delta: Float) {
+        val c = selected ?: return
+        c.scale = (c.scale + delta).coerceIn(0.5f, 2.2f)
+        savePrefs()
+        invalidate()
+    }
+
+    // ---- geometry ----
+
+    private fun radiusPx(c: Control): Float = c.defDp * density * c.scale * globalScale / 2f
+    private fun cx(c: Control): Float = c.x * width
+    private fun cy(c: Control): Float = c.y * height
+
+    private fun hit(c: Control, px: Float, py: Float): Boolean {
+        val grow = if (c.kind == Kind.STICK) 1.4f else 1.15f
+        return hypot(px - cx(c), py - cy(c)) <= radiusPx(c) * grow
+    }
+
+    // ---- drawing ----
+
+    override fun onDraw(canvas: Canvas) {
+        val a = opacity
+        for (c in controls) {
+            val r = radiusPx(c)
+            val x = cx(c)
+            val y = cy(c)
+            val isSel = editMode && c === selected
+
+            fill.color = Color.argb(((if (c.pressed) 0.55f else 0.22f) * a * 255).toInt(), 255, 255, 255)
+            canvas.drawCircle(x, y, r, fill)
+
+            stroke.pathEffect = if (editMode) DashPathEffect(floatArrayOf(14f, 10f), 0f) else null
+            stroke.color = if (isSel) Color.argb(255, 255, 214, 0)
+            else Color.argb((a * 255).toInt(), 255, 255, 255)
+            canvas.drawCircle(x, y, r, stroke)
+
+            if (c.kind == Kind.STICK) {
+                val kr = r * 0.42f
+                fill.color = Color.argb(((if (c.pressed) 0.75f else 0.40f) * a * 255).toInt(), 255, 255, 255)
+                canvas.drawCircle(x + c.stickX * (r - kr), y - c.stickY * (r - kr), kr, fill)
+            } else {
+                text.color = Color.argb(max(60, (a * 255).toInt()), 255, 255, 255)
+                text.textSize = min(15f * density, r * 0.62f)
+                canvas.drawText(c.label, x, y + text.textSize * 0.35f, text)
+            }
+        }
+        if (editMode) {
+            text.color = Color.argb(255, 255, 214, 0)
+            text.textSize = 13f * density
+            canvas.drawText("Edit mode: drag a control to move it, tap to select, then use the size buttons", width / 2f, height * 0.2f, text)
+        }
+    }
+
+    // ---- touch ----
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        if (editMode) return editTouch(ev)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = ev.actionIndex
+                down(ev.getPointerId(i), ev.getX(i), ev.getY(i))
+            }
+            MotionEvent.ACTION_MOVE -> {
+                for (i in 0 until ev.pointerCount) {
+                    move(ev.getPointerId(i), ev.getX(i), ev.getY(i))
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> up(ev.getPointerId(ev.actionIndex))
+            MotionEvent.ACTION_CANCEL -> releaseAll()
+        }
+        emit()
+        invalidate()
+        return true
+    }
+
+    private fun down(id: Int, px: Float, py: Float) {
+        for (c in controls) {
+            if (c.pointerId == -1 && hit(c, px, py)) {
+                c.pointerId = id
+                c.pressed = true
+                if (c.kind == Kind.STICK) updateStick(c, px, py) else onPress?.invoke()
+                return
+            }
+        }
+        // Anything not on a control drags the camera (right stick).
+        if (lookPointer == -1 && px > width * 0.35f) {
+            lookPointer = id
+            lookLastX = px
+            lookLastY = py
+        }
+    }
+
+    private fun move(id: Int, px: Float, py: Float) {
+        for (c in controls) {
+            if (c.pointerId == id && c.kind == Kind.STICK) {
+                updateStick(c, px, py)
+                return
+            }
+        }
+        if (id == lookPointer) {
+            val range = 14f * density
+            lookX = ((px - lookLastX) / range * lookSensitivity).coerceIn(-1f, 1f)
+            lookY = (-(py - lookLastY) / range * lookSensitivity).coerceIn(-1f, 1f)
+            lookLastX = px
+            lookLastY = py
+            removeCallbacks(lookDecay)
+            postDelayed(lookDecay, 45)
+        }
+    }
+
+    private fun up(id: Int) {
+        for (c in controls) {
+            if (c.pointerId == id) {
+                c.pointerId = -1
+                c.pressed = false
+                c.stickX = 0f
+                c.stickY = 0f
+            }
+        }
+        if (id == lookPointer) {
+            lookPointer = -1
+            lookX = 0f
+            lookY = 0f
+        }
+    }
+
+    private fun releaseAll() {
+        for (c in controls) {
+            c.pointerId = -1
+            c.pressed = false
+            c.stickX = 0f
+            c.stickY = 0f
+        }
+        lookPointer = -1
+        lookX = 0f
+        lookY = 0f
+        emit()
+        invalidate()
+    }
+
+    private fun updateStick(c: Control, px: Float, py: Float) {
+        val r = radiusPx(c)
+        var dx = (px - cx(c)) / r
+        var dy = -(py - cy(c)) / r
+        val len = hypot(dx, dy)
+        if (len > 1f) {
+            dx /= len
+            dy /= len
+        }
+        c.stickX = dx
+        c.stickY = dy
+    }
+
+    private fun emit() {
+        var buttons = 0
+        var lx = 0f
+        var ly = 0f
+        for (c in controls) {
+            if (c.kind == Kind.BUTTON && c.pressed) buttons = buttons or c.mask
+            if (c.kind == Kind.STICK) {
+                lx = c.stickX
+                ly = c.stickY
+            }
+        }
+        onState?.invoke(buttons, lx, ly, lookX, lookY)
+    }
+
+    private fun editTouch(ev: MotionEvent): Boolean {
+        val px = ev.x
+        val py = ev.y
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val c = controls.lastOrNull { hit(it, px, py) }
+                if (c != null) {
+                    selected = c
+                    dragDx = cx(c) - px
+                    dragDy = cy(c) - py
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val c = selected
+                if (c != null && width > 0 && height > 0) {
+                    c.x = ((px + dragDx) / width).coerceIn(0.03f, 0.97f)
+                    c.y = ((py + dragDy) / height).coerceIn(0.05f, 0.95f)
+                }
+            }
+            MotionEvent.ACTION_UP -> savePrefs()
+        }
+        invalidate()
+        return true
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(lookDecay)
+        super.onDetachedFromWindow()
+    }
+}

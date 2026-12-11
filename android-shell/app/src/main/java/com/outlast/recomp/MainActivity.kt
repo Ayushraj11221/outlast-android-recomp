@@ -18,6 +18,9 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -66,7 +69,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private external fun nativeShutdown()
 
     private lateinit var surfaceView: SurfaceView
-    private lateinit var touchOverlay: FrameLayout
+    private lateinit var touchControls: TouchControlsView
+    private lateinit var editBar: LinearLayout
     private lateinit var statusText: TextView
     private lateinit var hapticsBridge: HapticsBridge
 
@@ -92,8 +96,22 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         surfaceView.holder.addCallback(this)
         root.addView(surfaceView)
 
-        touchOverlay = buildTouchOverlay()
-        root.addView(touchOverlay)
+        touchControls = TouchControlsView(this)
+        touchControls.onPress = { hapticsBridge.uiTick() }
+        touchControls.onState = { buttons, lx, ly, rx, ry ->
+            touchButtonsMask = buttons
+            pushTouchGamepad(lx, ly, rx, ry)
+        }
+        getSharedPreferences("touch_prefs", MODE_PRIVATE).let {
+            touchControls.visibility = if (it.getBoolean("visible", true)) View.VISIBLE else View.GONE
+        }
+        root.addView(
+            touchControls,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
         statusText = TextView(this).apply {
             text = "Outlast Recomp • 120Hz"
@@ -111,13 +129,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         )
 
         val toggleBtn = Button(this).apply {
-            text = "Touch"
+            text = "Controls"
             textSize = 11f
             alpha = 0.65f
-            setOnClickListener {
-                touchOverlay.visibility =
-                    if (touchOverlay.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
+            setOnClickListener { showControlsDialog() }
         }
         val toggleLp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -125,6 +140,34 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             Gravity.TOP or Gravity.END
         ).apply { setMargins(0, 24, 24, 0) }
         root.addView(toggleBtn, toggleLp)
+
+        editBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        fun editButton(label: String, action: () -> Unit) {
+            editBar.addView(Button(this).apply {
+                text = label
+                setOnClickListener { action() }
+            })
+        }
+        editButton("Smaller") { touchControls.resizeSelected(-0.1f) }
+        editButton("Bigger") { touchControls.resizeSelected(0.1f) }
+        editButton("Reset") { touchControls.resetLayout() }
+        editButton("Done") {
+            touchControls.editMode = false
+            touchControls.savePrefs()
+            editBar.visibility = View.GONE
+        }
+        root.addView(
+            editBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(0, 0, 0, 24) }
+        )
 
         setContentView(root)
         showVulkanDriverSelector()
@@ -226,68 +269,92 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun buildTouchOverlay(): FrameLayout {
-        val overlay = FrameLayout(this)
-
-        val dpadRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+    private fun showControlsDialog() {
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
         }
 
-        fun makePadBtn(label: String, mask: Int): Button = Button(this).apply {
-            text = label
-            alpha = 0.55f
-            setBackgroundColor(Color.DKGRAY)
-            setTextColor(Color.WHITE)
-            setOnTouchListener { _, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        touchButtonsMask = touchButtonsMask or mask
-                        pushTouchGamepad()
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        touchButtonsMask = touchButtonsMask and mask.inv()
-                        pushTouchGamepad()
-                    }
+        fun addSlider(title: String, lo: Int, hi: Int, value: Int, onChange: (Int) -> Unit) {
+            val label = TextView(this@MainActivity)
+            label.text = "$title: $value%"
+            val bar = SeekBar(this@MainActivity)
+            bar.max = hi - lo
+            bar.progress = (value - lo).coerceIn(0, hi - lo)
+            bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = p + lo
+                    label.text = "$title: $v%"
+                    if (fromUser) onChange(v)
                 }
-                true
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) { touchControls.savePrefs() }
+            })
+            box.addView(label)
+            box.addView(bar)
+        }
+
+        val show = CheckBox(this)
+        show.text = "Show touch controls"
+        show.isChecked = touchControls.visibility == View.VISIBLE
+        show.setOnCheckedChangeListener { _, checked ->
+            touchControls.visibility = if (checked) View.VISIBLE else View.GONE
+            getSharedPreferences("touch_prefs", MODE_PRIVATE).edit().putBoolean("visible", checked).apply()
+        }
+        box.addView(show)
+
+        addSlider("Opacity", 10, 100, (touchControls.opacity * 100).toInt()) {
+            touchControls.opacity = it / 100f
+        }
+        addSlider("Control size", 50, 160, (touchControls.globalScale * 100).toInt()) {
+            touchControls.globalScale = it / 100f
+        }
+        addSlider("Look speed", 30, 300, (touchControls.lookSensitivity * 100).toInt()) {
+            touchControls.lookSensitivity = it / 100f
+        }
+
+        val btnHaptics = CheckBox(this)
+        btnHaptics.text = "Haptics on button press"
+        btnHaptics.isChecked = hapticsBridge.buttonHaptics
+        btnHaptics.setOnCheckedChangeListener { _, c -> hapticsBridge.buttonHaptics = c }
+        box.addView(btnHaptics)
+
+        val gameHaptics = CheckBox(this)
+        gameHaptics.text = "Haptics from the game"
+        gameHaptics.isChecked = hapticsBridge.gameHaptics
+        gameHaptics.setOnCheckedChangeListener { _, c -> hapticsBridge.gameHaptics = c }
+        box.addView(gameHaptics)
+
+        addSlider("Haptic strength", 0, 100, (hapticsBridge.strength * 100).toInt()) {
+            hapticsBridge.strength = it / 100f
+        }
+
+        val test = Button(this)
+        test.text = "Test haptics"
+        test.setOnClickListener { hapticsBridge.uiTick(force = true) }
+        box.addView(test)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Touch controls")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Close", null)
+            .setNeutralButton("Edit layout", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                dialog.dismiss()
+                touchControls.visibility = View.VISIBLE
+                touchControls.editMode = true
+                editBar.visibility = View.VISIBLE
             }
         }
-
-        dpadRow.addView(makePadBtn("L", 0x0004))
-        dpadRow.addView(makePadBtn("FWD", 0x0001))
-        dpadRow.addView(makePadBtn("R", 0x0008))
-        overlay.addView(
-            dpadRow,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.START
-            ).apply { setMargins(32, 0, 0, 32) }
-        )
-
-        actionRow.addView(makePadBtn("NV", 0x4000))      // XINPUT_GAMEPAD_X (Night Vision)
-        actionRow.addView(makePadBtn("USE", 0x1000))     // XINPUT_GAMEPAD_A (Interact)
-        actionRow.addView(makePadBtn("RUN", 0x0040))     // XINPUT_GAMEPAD_LEFT_THUMB (Sprint)
-        overlay.addView(
-            actionRow,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply { setMargins(0, 0, 32, 32) }
-        )
-
-        return overlay
+        dialog.show()
     }
 
-    private fun pushTouchGamepad() {
+    private fun pushTouchGamepad(lx: Float, ly: Float, rx: Float, ry: Float) {
         if (!nativeLoaded) return
-        nativeOnInputEvent(INPUT_GAMEPAD_STATE, 0, 0f, 0f, 0f, 0f, touchButtonsMask, 0, 0)
+        nativeOnInputEvent(INPUT_GAMEPAD_STATE, 0, lx, ly, rx, ry, touchButtonsMask, 0, 0)
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
