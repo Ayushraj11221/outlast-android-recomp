@@ -962,6 +962,41 @@ def function_end(va: int, size: int, next_va: Optional[int], pdata_end: int) -> 
     return max(end, pdata_end)
 
 
+def pointed_to_code(pe: "pefile.PE", known: Set[int]) -> List[int]:
+    """16-byte aligned code addresses stored in data (vtables, callback tables).
+
+    Tiny leaf functions reached only through such pointers can be missing from
+    the exported symbol list, which makes calls to them silently do nothing.
+    """
+    base = pe.OPTIONAL_HEADER.ImageBase
+    text = next(s for s in pe.sections if s.Name.rstrip(b"\0") == b".text")
+    lo = base + text.VirtualAddress
+    hi = lo + min(text.Misc_VirtualSize, text.SizeOfRawData)
+    found: Set[int] = set()
+    for s in pe.sections:
+        if s.Name.rstrip(b"\0") not in (b".rdata", b".data"):
+            continue
+        data = s.get_data()
+        for (value,) in struct.iter_unpack("<Q", data[: len(data) & ~7]):
+            if lo <= value < hi and value % 16 == 0 and value not in known:
+                found.add(value)
+    return sorted(found)
+
+
+def leaf_size(md: "Cs", read_va, va: int) -> int:
+    """Bytes up to the first ret/jmp that no earlier branch jumps past."""
+    furthest = va
+    for i in md.disasm(read_va(va, 0x1000), va):
+        end = i.address + i.size
+        if i.mnemonic.startswith("j") and len(i.operands) == 1 and i.operands[0].type == X86_OP_IMM:
+            target = i.operands[0].imm
+            if va < target < va + 0x1000 and i.mnemonic != "jmp":
+                furthest = max(furthest, target)
+        if (i.mnemonic == "jmp" or i.mnemonic.endswith(("ret", "int3"))) and end > furthest:
+            return end - va
+    return 0
+
+
 def read_pdata(pe: "pefile.PE", read_va) -> Dict[int, int]:
     """Map function start VA -> end VA from the x64 exception directory."""
     base = pe.OPTIONAL_HEADER.ImageBase
@@ -1110,13 +1145,21 @@ def run_lifter(
             parsed_funcs.append((va, size))
     parsed_funcs.sort(key=lambda x: x[0])
 
+    md = Cs(CS_ARCH_X86, CS_MODE_64)
+    md.detail = True
+
+    # Add functions that are only reachable through pointers. They get an exact
+    # size and must not be stretched towards the next function below.
+    listed = {va for va, _ in parsed_funcs}
+    added = {va: leaf_size(md, read_va, va) for va in pointed_to_code(pe, listed)}
+    added = {va: size for va, size in added.items() if size > 0}
+    parsed_funcs = sorted(parsed_funcs + list(added.items()))
+    print(f"Added {len(added)} pointer-only functions missing from the symbol list")
+
     if max_functions is not None:
         parsed_funcs = parsed_funcs[:max_functions]
 
     known_funcs: Set[int] = {va for va, _ in parsed_funcs}
-    md = Cs(CS_ARCH_X86, CS_MODE_64)
-    md.detail = True
-
     os.makedirs(out_dir, exist_ok=True)
 
     image_base = pe.OPTIONAL_HEADER.ImageBase
@@ -1125,7 +1168,8 @@ def run_lifter(
         int(t["address"], 16): [int(x, 16) for x in t.get("targets", [])]
         for t in symbols.get("jump_tables", [])
     }
-    next_starts = dict(zip((v for v, _ in parsed_funcs), (v for v, _ in parsed_funcs[1:])))
+    starts = [v for v, _ in parsed_funcs if v not in added]
+    next_starts = dict(zip(starts, starts[1:]))
 
     decls_path = os.path.join(out_dir, "lifted_decls.h")
     with open(decls_path, "w", encoding="utf-8") as df:
@@ -1140,7 +1184,10 @@ def run_lifter(
         with open(shard_path, "w", encoding="utf-8") as sf:
             sf.write('#include "lifted_decls.h"\n\n')
             for va, size in batch:
-                end = function_end(va, size, next_starts.get(va), pdata_ends.get(va, 0))
+                if va in added:
+                    end = va + size
+                else:
+                    end = function_end(va, size, next_starts.get(va), pdata_ends.get(va, 0))
                 code = read_va(va, end - va).rstrip(b"\xcc")
                 sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets))
                 sf.write("\n\n")

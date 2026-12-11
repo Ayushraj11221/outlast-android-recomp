@@ -301,9 +301,18 @@ inline void register_lifted_func(uint64_t va, LiftedFunc fn) noexcept {
     g_func_table.register_func(va, fn);
 }
 
+}  // namespace outlast
+
+extern "C" void outlast_report_dispatch_miss(uint64_t target_va) __attribute__((weak));
+
+namespace outlast {
+
 inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept {
     if (g_func_table.dispatch(target_va, ctx)) {
         return true;
+    }
+    if (outlast_report_dispatch_miss) {
+        outlast_report_dispatch_miss(target_va);
     }
     if (ctx != nullptr) {
         ctx->rsp += 8;

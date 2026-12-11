@@ -417,6 +417,17 @@ extern "C" void outlast_write_iat_trace_line(const char* line) noexcept {
     }
 }
 
+extern "C" void outlast_report_dispatch_miss(uint64_t target_va) {
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) {
+        return;
+    }
+    char line[96];
+    std::snprintf(line, sizeof(line), "[MISSED CALL] target=0x%llx",
+                  static_cast<unsigned long long>(target_va));
+    write_iat_trace_line(line);
+}
+
 extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
     g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
     outlast::LiftedFunc orig = nullptr;
