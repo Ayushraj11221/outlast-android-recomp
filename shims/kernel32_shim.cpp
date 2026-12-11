@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -279,6 +281,244 @@ uint64_t apply_thread_role_affinity(ThreadRole role) noexcept {
     return mask;
 }
 
+// ---- Real synchronisation objects (see STUBS.md; replaces the old instant-return fakes) ----
+thread_local uint32_t t_tid = 1001;  // main thread id; CreateThread sets its own
+
+struct SyncObj {
+    enum Kind { Event, Mutex, Semaphore, Thread } kind = Event;
+    bool manual = false;
+    bool signaled = false;
+    int32_t count = 0;
+    uint32_t owner = 0;
+    uint32_t recursion = 0;
+};
+
+std::mutex g_sync_mu;
+std::condition_variable g_sync_cv;
+std::unordered_map<uint64_t, SyncObj> g_sync;
+std::atomic<uint64_t> g_next_sync{0x6000};
+
+uint64_t sync_create(const SyncObj& o) {
+    std::lock_guard<std::mutex> lk(g_sync_mu);
+    const uint64_t id = g_next_sync.fetch_add(1, std::memory_order_relaxed);
+    g_sync.emplace(id, o);
+    return id;
+}
+
+bool sync_can_acquire(const SyncObj& o, uint32_t tid) {
+    switch (o.kind) {
+        case SyncObj::Event: return o.signaled;
+        case SyncObj::Mutex: return o.owner == 0 || o.owner == tid;
+        case SyncObj::Semaphore: return o.count > 0;
+        case SyncObj::Thread: return o.signaled;
+    }
+    return true;
+}
+
+void sync_do_acquire(SyncObj& o, uint32_t tid) {
+    switch (o.kind) {
+        case SyncObj::Event: if (!o.manual) o.signaled = false; break;
+        case SyncObj::Mutex: o.owner = tid; ++o.recursion; break;
+        case SyncObj::Semaphore: --o.count; break;
+        case SyncObj::Thread: break;
+    }
+}
+
+// Returns WAIT_OBJECT_0 + index, or 0x102 (WAIT_TIMEOUT). Unknown handles count as signalled.
+uint32_t sync_wait(const uint64_t* hs, uint32_t n, bool all, uint32_t ms) {
+    std::unique_lock<std::mutex> lk(g_sync_mu);
+    const uint32_t tid = t_tid;
+    const bool infinite = (ms == 0xFFFFFFFFU);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(infinite ? 0 : ms);
+    for (;;) {
+        int hit = -1;
+        if (all) {
+            bool ok = true;
+            for (uint32_t i = 0; i < n && ok; ++i) {
+                auto it = g_sync.find(hs[i]);
+                if (it != g_sync.end() && !sync_can_acquire(it->second, tid)) ok = false;
+            }
+            if (ok) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    auto it = g_sync.find(hs[i]);
+                    if (it != g_sync.end()) sync_do_acquire(it->second, tid);
+                }
+                hit = 0;
+            }
+        } else {
+            for (uint32_t i = 0; i < n && hit < 0; ++i) {
+                auto it = g_sync.find(hs[i]);
+                if (it == g_sync.end()) {
+                    hit = static_cast<int>(i);
+                } else if (sync_can_acquire(it->second, tid)) {
+                    sync_do_acquire(it->second, tid);
+                    hit = static_cast<int>(i);
+                }
+            }
+        }
+        if (hit >= 0) return static_cast<uint32_t>(hit);
+        if (ms == 0) return 0x102U;
+        if (infinite) {
+            g_sync_cv.wait(lk);
+        } else if (g_sync_cv.wait_until(lk, deadline) == std::cv_status::timeout) {
+            return 0x102U;
+        }
+    }
+}
+
+void sync_set_signaled(uint64_t h, bool v) {
+    std::lock_guard<std::mutex> lk(g_sync_mu);
+    auto it = g_sync.find(h);
+    if (it != g_sync.end()) it->second.signaled = v;
+    g_sync_cv.notify_all();
+}
+
+// CRITICAL_SECTION lives in guest memory: RecursionCount at +12, OwningThread at +16.
+std::mutex g_cs_mu;
+std::condition_variable g_cs_cv;
+
+uint32_t cs_rec_get(uint8_t* p) { uint32_t v; std::memcpy(&v, p + 12, 4); return v; }
+void cs_rec_set(uint8_t* p, uint32_t v) { std::memcpy(p + 12, &v, 4); }
+uint64_t cs_owner_get(uint8_t* p) { uint64_t v; std::memcpy(&v, p + 16, 8); return v; }
+void cs_owner_set(uint8_t* p, uint64_t v) { std::memcpy(p + 16, &v, 8); }
+
+void InitializeCriticalSection(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) return;
+    std::lock_guard<std::mutex> lk(g_cs_mu);
+    std::memset(mem_translate(ctx->rcx), 0, 40);
+}
+
+void InitializeCriticalSectionAndSpinCount(CPUContext* ctx) noexcept {
+    InitializeCriticalSection(ctx);
+    ctx->rax = 1;
+}
+
+void EnterCriticalSection(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) return;
+    uint8_t* p = mem_translate(ctx->rcx);
+    const uint64_t me = t_tid;
+    std::unique_lock<std::mutex> lk(g_cs_mu);
+    while (cs_owner_get(p) != 0 && cs_owner_get(p) != me) g_cs_cv.wait(lk);
+    cs_owner_set(p, me);
+    cs_rec_set(p, cs_rec_get(p) + 1);
+}
+
+void TryEnterCriticalSection(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) { ctx->rax = 0; return; }
+    uint8_t* p = mem_translate(ctx->rcx);
+    const uint64_t me = t_tid;
+    std::lock_guard<std::mutex> lk(g_cs_mu);
+    if (cs_owner_get(p) != 0 && cs_owner_get(p) != me) { ctx->rax = 0; return; }
+    cs_owner_set(p, me);
+    cs_rec_set(p, cs_rec_get(p) + 1);
+    ctx->rax = 1;
+}
+
+void LeaveCriticalSection(CPUContext* ctx) noexcept {
+    if (ctx->rcx == 0) return;
+    uint8_t* p = mem_translate(ctx->rcx);
+    std::lock_guard<std::mutex> lk(g_cs_mu);
+    const uint32_t rec = cs_rec_get(p);
+    if (rec > 1) {
+        cs_rec_set(p, rec - 1);
+        return;
+    }
+    cs_rec_set(p, 0);
+    cs_owner_set(p, 0);
+    g_cs_cv.notify_all();
+}
+
+void CreateEvent_(CPUContext* ctx) noexcept {  // (attrs, manualReset, initialState, name)
+    SyncObj o;
+    o.kind = SyncObj::Event;
+    o.manual = (ctx->rdx & 0xFF) != 0;
+    o.signaled = (ctx->r8 & 0xFF) != 0;
+    ctx->rax = sync_create(o);
+}
+
+void SetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, true); ctx->rax = 1; }
+void ResetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, false); ctx->rax = 1; }
+void PulseEvent(CPUContext* ctx) noexcept {
+    sync_set_signaled(ctx->rcx, true);
+    sync_set_signaled(ctx->rcx, false);
+    ctx->rax = 1;
+}
+
+void CreateMutex_(CPUContext* ctx) noexcept {  // (attrs, initialOwner, name)
+    SyncObj o;
+    o.kind = SyncObj::Mutex;
+    if ((ctx->rdx & 0xFF) != 0) {
+        o.owner = t_tid;
+        o.recursion = 1;
+    }
+    ctx->rax = sync_create(o);
+}
+
+void ReleaseMutex(CPUContext* ctx) noexcept {
+    std::lock_guard<std::mutex> lk(g_sync_mu);
+    auto it = g_sync.find(ctx->rcx);
+    if (it == g_sync.end() || it->second.owner != t_tid) { ctx->rax = 0; return; }
+    if (--it->second.recursion == 0) it->second.owner = 0;
+    g_sync_cv.notify_all();
+    ctx->rax = 1;
+}
+
+void CreateSemaphore_(CPUContext* ctx) noexcept {  // (attrs, initial, max, name)
+    SyncObj o;
+    o.kind = SyncObj::Semaphore;
+    o.count = static_cast<int32_t>(ctx->rdx);
+    ctx->rax = sync_create(o);
+}
+
+void ReleaseSemaphore(CPUContext* ctx) noexcept {  // (h, releaseCount, prevCountOut)
+    std::lock_guard<std::mutex> lk(g_sync_mu);
+    auto it = g_sync.find(ctx->rcx);
+    if (it == g_sync.end()) { ctx->rax = 0; return; }
+    if (ctx->r8 != 0) mem_write<uint32_t>(ctx->r8, static_cast<uint32_t>(it->second.count));
+    it->second.count += static_cast<int32_t>(ctx->rdx);
+    g_sync_cv.notify_all();
+    ctx->rax = 1;
+}
+
+void WaitForSingleObject(CPUContext* ctx) noexcept {
+    const uint64_t h = ctx->rcx;
+    ctx->rax = sync_wait(&h, 1, false, static_cast<uint32_t>(ctx->rdx));
+}
+
+void WaitForMultipleObjects(CPUContext* ctx) noexcept {  // (count, handles, waitAll, ms)
+    const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(ctx->rcx), 64);
+    uint64_t hs[64];
+    for (uint32_t i = 0; i < n; ++i) hs[i] = mem_read<uint64_t>(ctx->rdx + 8ULL * i);
+    ctx->rax = sync_wait(hs, n, (ctx->r8 & 0xFF) != 0, static_cast<uint32_t>(ctx->r9));
+}
+
+// Files that cannot be opened are logged so missing game data is easy to spot.
+void trace_open_fail(const char* what, const std::string& path, int err) {
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) return;
+    trace_shim_msg("FileNotFound", std::string(what) + " " + path + " errno=" + std::to_string(err));
+}
+
+void WriteFile(CPUContext* ctx) noexcept {
+    const uint64_t handle_id = ctx->rcx;
+    const uint64_t buf_va = ctx->rdx;
+    const uint32_t n = static_cast<uint32_t>(ctx->r8);
+    uint32_t actual = n;  // unknown handles (stdout, pipes) pretend everything was written
+    {
+        std::lock_guard<std::mutex> lock(g_handle_mutex);
+        auto it = g_handles.find(handle_id);
+        if (it != g_handles.end() && it->second.writable && it->second.fd >= 0) {
+            const ssize_t w = ::pwrite(it->second.fd, mem_translate(buf_va), n,
+                                       static_cast<off_t>(it->second.offset));
+            actual = (w < 0) ? 0U : static_cast<uint32_t>(w);
+            it->second.offset += actual;
+            it->second.size = std::max<size_t>(it->second.size, it->second.offset);
+        }
+    }
+    if (ctx->r9 != 0) mem_write<uint32_t>(ctx->r9, actual);
+    ctx->rax = 1;
+}
+
 // Mobile Performance Rule 4: Zero-Copy Streaming via read-only mmap() + MADV_SEQUENTIAL.
 void CreateFileW(CPUContext* ctx) noexcept {
     const uint64_t filename_va = ctx->rcx;
@@ -286,6 +526,7 @@ void CreateFileW(CPUContext* ctx) noexcept {
     const std::string path = utf16_to_posix_path(filename_va);
 
     if (path.empty()) {
+        trace_open_fail("CreateFileW(empty)", path, 0);
         g_last_error = 2;  // ERROR_FILE_NOT_FOUND
         ctx->rax = kInvalidHandleValue;
         return;
@@ -295,6 +536,7 @@ void CreateFileW(CPUContext* ctx) noexcept {
     const int flags = read_only ? O_RDONLY : (O_RDWR | O_CREAT);
     const int fd = ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
+        trace_open_fail("CreateFileW", path, errno);
         g_last_error = static_cast<uint32_t>(errno);
         ctx->rax = kInvalidHandleValue;
         return;
@@ -466,6 +708,13 @@ void GetTempPathW(CPUContext* ctx) noexcept {
 
 void CloseHandle(CPUContext* ctx) noexcept {
     const uint64_t handle_id = ctx->rcx;
+    {
+        std::lock_guard<std::mutex> sl(g_sync_mu);
+        if (g_sync.erase(handle_id) != 0) {
+            ctx->rax = 1;
+            return;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_handle_mutex);
     auto it = g_handles.find(handle_id);
     if (it == g_handles.end()) {
@@ -689,7 +938,7 @@ void SetLastError(CPUContext* ctx) noexcept {
 
 void EncodePointer(CPUContext* ctx) noexcept { ctx->rax = ctx->rcx; }
 void DecodePointer(CPUContext* ctx) noexcept { ctx->rax = ctx->rcx; }
-void GetCurrentThreadId(CPUContext* ctx) noexcept { ctx->rax = 1001ULL; }
+void GetCurrentThreadId(CPUContext* ctx) noexcept { ctx->rax = t_tid; }
 void GetCurrentProcessId(CPUContext* ctx) noexcept { ctx->rax = 1000ULL; }
 void GetProcessId(CPUContext* ctx) noexcept { ctx->rax = 1000ULL; }
 void IsDebuggerPresent(CPUContext* ctx) noexcept { ctx->rax = 0; }
@@ -1083,6 +1332,7 @@ void GetFileAttributesW(CPUContext* ctx) noexcept {
     const std::string path = utf16_to_posix_path(ctx->rcx);
     struct stat st{};
     if (path.empty() || ::stat(path.c_str(), &st) != 0) {
+        trace_open_fail("GetFileAttributesW", path, errno);
         g_last_error = 2;
         ctx->rax = 0xFFFFFFFFULL;  // INVALID_FILE_ATTRIBUTES
         return;
@@ -1210,8 +1460,12 @@ void CreateThread(CPUContext* ctx) noexcept {
     if (out_tid_va != 0) {
         mem_write<uint32_t>(out_tid_va, tid);
     }
+    SyncObj thread_obj;
+    thread_obj.kind = SyncObj::Thread;
+    const uint64_t thread_handle = sync_create(thread_obj);
     if (start_va != 0) {
-        std::thread([start_va, param_va, tid]() {
+        std::thread([start_va, param_va, tid, thread_handle]() {
+            t_tid = tid;
             constexpr size_t kStackSz = 2ULL * 1024ULL * 1024ULL;
             void* stk = ::mmap(nullptr, kStackSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             void* teb = ::mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1234,9 +1488,12 @@ void CreateThread(CPUContext* ctx) noexcept {
             }
             if (stk != MAP_FAILED) ::munmap(stk, kStackSz);
             if (teb != MAP_FAILED) ::munmap(teb, 8192);
+            sync_set_signaled(thread_handle, true);
         }).detach();
+    } else {
+        sync_set_signaled(thread_handle, true);
     }
-    ctx->rax = 0x2000ULL + tid;
+    ctx->rax = thread_handle;
 }
 
 void TerminateProcess(CPUContext* ctx) noexcept {
@@ -1633,25 +1890,30 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "IsProcessorFeaturePresent", &IsProcessorFeaturePresent);
     register_shim("KERNEL32.DLL", "SetUnhandledExceptionFilter", &SetUnhandledExceptionFilter);
     register_shim("KERNEL32.DLL", "SetErrorMode", &SetErrorMode);
-    register_shim("KERNEL32.DLL", "InitializeCriticalSection", &stub_zero);
-    register_shim("KERNEL32.DLL", "InitializeCriticalSectionAndSpinCount", &stub_one);
+    register_shim("KERNEL32.DLL", "InitializeCriticalSection", &InitializeCriticalSection);
+    register_shim("KERNEL32.DLL", "InitializeCriticalSectionAndSpinCount", &InitializeCriticalSectionAndSpinCount);
     register_shim("KERNEL32.DLL", "SetCriticalSectionSpinCount", &SetCriticalSectionSpinCount);
-    register_shim("KERNEL32.DLL", "TryEnterCriticalSection", &stub_one);
-    register_shim("KERNEL32.DLL", "EnterCriticalSection", &stub_zero);
-    register_shim("KERNEL32.DLL", "LeaveCriticalSection", &stub_zero);
+    register_shim("KERNEL32.DLL", "TryEnterCriticalSection", &TryEnterCriticalSection);
+    register_shim("KERNEL32.DLL", "EnterCriticalSection", &EnterCriticalSection);
+    register_shim("KERNEL32.DLL", "LeaveCriticalSection", &LeaveCriticalSection);
     register_shim("KERNEL32.DLL", "DeleteCriticalSection", &stub_zero);
-    register_shim("KERNEL32.DLL", "CreateEventA", &stub_handle);
-    register_shim("KERNEL32.DLL", "CreateEventW", &stub_handle);
-    register_shim("KERNEL32.DLL", "SetEvent", &stub_one);
-    register_shim("KERNEL32.DLL", "ResetEvent", &stub_one);
-    register_shim("KERNEL32.DLL", "PulseEvent", &stub_one);
-    register_shim("KERNEL32.DLL", "CreateMutexA", &stub_handle);
-    register_shim("KERNEL32.DLL", "CreateMutexW", &stub_handle);
-    register_shim("KERNEL32.DLL", "CreateSemaphoreA", &stub_handle);
-    register_shim("KERNEL32.DLL", "ReleaseSemaphore", &stub_one);
-    register_shim("KERNEL32.DLL", "ReleaseMutex", &stub_one);
-    register_shim("KERNEL32.DLL", "WaitForSingleObject", &stub_zero);
-    register_shim("KERNEL32.DLL", "WaitForMultipleObjectsEx", &stub_zero);
+    register_shim("KERNEL32.DLL", "CreateEventA", &CreateEvent_);
+    register_shim("KERNEL32.DLL", "CreateEventW", &CreateEvent_);
+    register_shim("KERNEL32.DLL", "CreateSemaphoreW", &CreateSemaphore_);
+    register_shim("KERNEL32.DLL", "WaitForMultipleObjects", &WaitForMultipleObjects);
+    register_shim("KERNEL32.DLL", "WaitForSingleObjectEx", &WaitForSingleObject);
+    register_shim("KERNEL32.DLL", "WriteFile", &WriteFile);
+    register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &stub_zero);
+    register_shim("KERNEL32.DLL", "SetEvent", &SetEvent);
+    register_shim("KERNEL32.DLL", "ResetEvent", &ResetEvent);
+    register_shim("KERNEL32.DLL", "PulseEvent", &PulseEvent);
+    register_shim("KERNEL32.DLL", "CreateMutexA", &CreateMutex_);
+    register_shim("KERNEL32.DLL", "CreateMutexW", &CreateMutex_);
+    register_shim("KERNEL32.DLL", "CreateSemaphoreA", &CreateSemaphore_);
+    register_shim("KERNEL32.DLL", "ReleaseSemaphore", &ReleaseSemaphore);
+    register_shim("KERNEL32.DLL", "ReleaseMutex", &ReleaseMutex);
+    register_shim("KERNEL32.DLL", "WaitForSingleObject", &WaitForSingleObject);
+    register_shim("KERNEL32.DLL", "WaitForMultipleObjectsEx", &WaitForMultipleObjects);
     register_shim("KERNEL32.DLL", "SetThreadPriority", &stub_one);
     register_shim("KERNEL32.DLL", "SetThreadIdealProcessor", &stub_zero);
     register_shim("KERNEL32.DLL", "OutputDebugStringA", &OutputDebugStringA);

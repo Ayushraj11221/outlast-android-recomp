@@ -25,3 +25,8 @@ Priority: P0 = will cause wrong behaviour or hangs soon, P1 = needed for playabl
 ## Open instruction gaps (lifter)
 Large groups of SSE (mulps, shufps, addps, ...) were reported as unlifted. Re-run the "Report unlifted instructions" step in Phase 5 and keep the counts here:
 - (fill in after each lifter change)
+
+## Update 2026-12-12
+- DONE (real now): Events, Mutexes, Semaphores, WaitForSingleObject/Multiple, CriticalSections, thread handles, per-thread GetCurrentThreadId, WriteFile.
+- NEW stubs: PHYSXEXTENSIONS64.DLL!NxCreateExtension (returns 0). `_CxxThrowException` now logs and aborts (real C++ unwinding still TODO, P0 for later).
+- New diagnostics: `[FileNotFound]` lines show which file or path failed to open (first 60).

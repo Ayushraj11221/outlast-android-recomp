@@ -36,6 +36,14 @@ inline float arg_xmm1_f32(const CPUContext* ctx) noexcept {
 }
 
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
+
+// Real C++ exception unwinding is not implemented yet. Log the throw and stop so the cause is visible.
+void CxxThrowException(CPUContext* ctx) noexcept {
+    trace_shim_msg("_CxxThrowException",
+                   "object=" + std::to_string(ctx->rcx) + " typeinfo=" + std::to_string(ctx->rdx) +
+                       " from=" + std::to_string(mem_read<uint64_t>(ctx->rsp)));
+    std::abort();
+}
 void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
 
 }  // namespace
@@ -1129,7 +1137,7 @@ void register_msvcr100_shims() {
         "qsort",
         "_wstrtime_s", "_wstrdate_s", "wcstod", "_wtof",
         "_wstat64i32", "_gmtime64_s",
-        "_wutime64", "_CxxThrowException", "ldexp", "__CxxFrameHandler3",
+        "_wutime64", "ldexp", "__CxxFrameHandler3",
         "_wtoi", "frexp",
         "iswpunct",
         "_set_invalid_parameter_handler", "fgets", "fflush",
@@ -1143,6 +1151,7 @@ void register_msvcr100_shims() {
     for (const char* sym : kStubZeroSyms) {
         register_shim("MSVCR100.DLL", sym, &stub_zero);
     }
+    register_shim("MSVCR100.DLL", "_CxxThrowException", &CxxThrowException);
 
     register_shim("MSVCP100.DLL", "?_Xout_of_range@std@@YAXPEBD@Z", &stub_zero);
     register_shim("MSVCP100.DLL", "?_Orphan_all@_Container_base0@std@@QEAAXXZ", &stub_zero);
