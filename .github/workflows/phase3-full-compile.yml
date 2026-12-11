@@ -13,11 +13,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
       - name: Fetch private binaries
         env:
           BIN_TOKEN: ${{ secrets.BIN_TOKEN }}
         run: |
           git clone --depth 1 "https://x-access-token:${BIN_TOKEN}@github.com/ayushraj11221/outlast-bins-private.git" _bins
+          (cd _bins && git lfs pull || true)
           rm -rf binaries && mv _bins/binaries ./binaries && rm -rf _bins
 
       - name: Set up Python
