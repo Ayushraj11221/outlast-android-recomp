@@ -20,8 +20,6 @@ jobs:
         run: |
           git clone --depth 1 "https://x-access-token:${BIN_TOKEN}@github.com/ayushraj11221/outlast-bins-private.git" _bins
           rm -rf binaries && mv _bins/binaries ./binaries && rm -rf _bins
-        with:
-          lfs: true
 
       - name: Set up Python
         uses: actions/setup-python@v5
