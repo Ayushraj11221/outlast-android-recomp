@@ -1202,6 +1202,29 @@ def write_func_table_init(path: str, parsed_funcs: List[Tuple[int, int]], includ
         inf.write("}\n}  // namespace outlast\n")
 
 
+def report_unlifted(out_dir: str) -> None:
+    """Count instructions the lifter could not translate (they become comments = silent wrong code)."""
+    import collections
+    import glob
+    import re as _re
+
+    pat = _re.compile(r"/\* unlifted @ 0x[0-9a-f]+: (\S+)")
+    counts: "collections.Counter[str]" = collections.Counter()
+    for path in glob.glob(os.path.join(out_dir, "*.cpp")):
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = pat.search(line)
+                if m:
+                    counts[m.group(1)] += 1
+    total = sum(counts.values())
+    lines = [f"UNLIFTED instructions total={total} distinct={len(counts)}"]
+    lines += [f"  {n:8d}  {mn}" for mn, n in counts.most_common(80)]
+    text = "\n".join(lines)
+    print(text)
+    with open(os.path.join(out_dir, "unlifted_report.txt"), "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+
+
 def run_lifter(
     pe_path: str,
     symbols_path: str,
@@ -1288,6 +1311,7 @@ def run_lifter(
         write_func_table_init(runtime_init_path, parsed_funcs, "cpu_context.h")
 
     print(f"Lifted {len(parsed_funcs)} functions into {shard_count} shards in {out_dir}")
+    report_unlifted(out_dir)
 
 
 def main() -> None:

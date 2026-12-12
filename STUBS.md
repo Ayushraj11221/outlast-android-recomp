@@ -91,3 +91,7 @@ Not tested locally (no capstone) - CI is the first run. If CI fails look at lift
 - Spin causes: (1) DirectInput8Create returned 0 with no object -> NULL IDirectInputDevice8 polled in a loop at 0x140c45178 (GetDeviceData, rdx=0x18=sizeof(DIDEVICEOBJECTDATA)). Now a fake DInput8 (all DI_OK, no events, zeroed state). TODO: feed touch/gamepad look+buttons into GetDeviceState/GetDeviceData. (2) GetMessageW returned instantly (12M calls/s). Now sleeps 4 ms, returns WM_NULL.
 - Still unshimmed: SteamAPI_* (game says "Steamworks is disabled" - ok), UI script flood "Too few parameters for Object.registerClass".
 - Still no SetStreamSource/DrawPrimitive/shaders translation (all S_OK stubs).
+
+## 2026-12-12 23:40 font throw + diagnostics
+- Spin fixed. Next C++ throw: "Failed to find object 'Font None.Times New Roman'" from font-by-name helper 0x140b8b4e0 (StaticLoadObject flags 0 still throws in this build; Windows catches). Overridden to return NULL (rax=0). Third instance of the same pattern (7 PlatformInterface getters, now Font) => REAL C++ EH is now the P0 (design idea: lifter emits per-call state from IPtoStateMap in FuncInfo, host try/catch in lifted fn, call catch funclets with establisher frame; funclets are chained pdata chunks).
+- Lifter now prints/writes "unlifted_report.txt" (count of unlifted mnemonics) -> read in CI log. Suspect: UI script flood "Too few parameters for Object.registerClass (0)" = float/SSE conversion or unlifted instr in GFx AS VM.

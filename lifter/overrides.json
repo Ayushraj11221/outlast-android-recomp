@@ -27,5 +27,9 @@
   "0x14029d430": {
     "rax": 0,
     "why": "InAppMessage PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x140b8b4e0": {
+    "rax": 0,
+    "why": "GetFont-by-name (StaticLoadObject Font 'None.Times New Roman' throws; Windows catches). STUBS #2"
   }
 }
