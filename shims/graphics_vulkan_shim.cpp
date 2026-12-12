@@ -201,6 +201,13 @@ void d3d9_get_device_caps(CPUContext* ctx) noexcept {
     ctx->rax = kS_OK;
 }
 
+// Last colour the guest passed to IDirect3DDevice9::Clear, as D3DCOLOR (0xAARRGGBB).
+// TODO: no backend hook exists yet for the clear colour. AdrenoVulkanBackend::present_frame()
+// hardcodes its night-vision green/black pulse ("Subtle night-vision green pulse" in
+// shims/dxvk_adreno_backend.cpp), so for now we only store the value and trace it. Add a
+// AdrenoVulkanBackend::set_clear_color(uint32_t) setter to show this colour instead.
+std::atomic<uint32_t> g_d3d9_clear_color{0xFF000000U};
+
 void d3d9_device_begin_scene(CPUContext* ctx) noexcept {
     auto* dev = reinterpret_cast<D3D9DeviceObject*>(mem_translate(ctx->rcx));
     if (dev != nullptr) {
@@ -209,10 +216,41 @@ void d3d9_device_begin_scene(CPUContext* ctx) noexcept {
     ctx->rax = kS_OK;
 }
 
+void d3d9_device_end_scene(CPUContext* ctx) noexcept {
+    ctx->rax = kS_OK;
+}
+
+// IDirect3DDevice9::Clear(this, Count, pRects, Flags, Color, Z, Stencil).
+// Win64: Color is the 5th argument, so it sits at [rsp + 0x28].
+void d3d9_device_clear(CPUContext* ctx) noexcept {
+    const uint32_t color = (ctx->rsp != 0) ? mem_read<uint32_t>(ctx->rsp + 0x28) : 0U;
+    g_d3d9_clear_color.store(color, std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 5) {
+        char line[112];
+        std::snprintf(line, sizeof(line), "color=0x%08x a=%u r=%u g=%u b=%u",
+                      static_cast<unsigned>(color),
+                      static_cast<unsigned>((color >> 24) & 0xFFU),
+                      static_cast<unsigned>((color >> 16) & 0xFFU),
+                      static_cast<unsigned>((color >> 8) & 0xFFU),
+                      static_cast<unsigned>(color & 0xFFU));
+        trace_shim_msg("D3D9.Clear", line);
+    }
+    ctx->rax = kS_OK;
+}
+
 void d3d9_device_present(CPUContext* ctx) noexcept {
     auto* dev = reinterpret_cast<D3D9DeviceObject*>(mem_translate(ctx->rcx));
     if (dev != nullptr) {
         (void)AdrenoVulkanBackend::instance().present_frame(dev->current_image_index);
+    }
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 5) {
+        char line[112];
+        std::snprintf(line, sizeof(line), "image=%u clear=0x%08x",
+                      static_cast<unsigned>((dev != nullptr) ? dev->current_image_index : 0U),
+                      static_cast<unsigned>(g_d3d9_clear_color.load(std::memory_order_relaxed)));
+        trace_shim_msg("D3D9.Present", line);
     }
     ctx->rax = kS_OK;
 }
@@ -225,6 +263,9 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
         v.methods[1] = com_method<&com_add_ref>();
         v.methods[2] = com_method<&com_release>();
         v.methods[17] = com_method<&d3d9_device_present>();
+        v.methods[41] = com_method<&d3d9_device_begin_scene>();
+        v.methods[42] = com_method<&d3d9_device_end_scene>();
+        v.methods[43] = com_method<&d3d9_device_clear>();
         return v;
     }();
     static D3D9DeviceObject g_d3d9_device{&kDeviceVtbl, 1, 0, {}, {}};
