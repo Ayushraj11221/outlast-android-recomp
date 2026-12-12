@@ -79,3 +79,9 @@ Not tested locally (no capstone) - CI is the first run. If CI fails look at lift
 - D3DCAPS9.DeclTypes (offset 236, NOT 240) was 0 -> engine said "Vertex element type N not supported" (table at 0x141ffd238 filled from caps) and crashed. Now 0x3FF, plus VS/PS20 caps, VertexProcessingCaps.
 - Added trivial shims: SuspendThread, ResumeThread, SetFileAttributesW, FindResourceW, GetFileTime. (Threads are never really suspended - revisit with real render thread.)
 - OPEN: game calls through a NULL D3D device/object (MISSED CALL rcx=0 at 0x140bf7dc2.., 0x140bfc5a8): need [D3D9.*] trace lines to see whether CreateDevice is ever called.
+
+## 2026-12-12 21:00 log analysis
+- Engine now reaches "Initializing Engine Completed" / "Finished loading level" / "Steamworks is disabled", creates D3D9 device twice (second after "Resizing to 1280x720").
+- Crash now: sub_140bfc640 (vertex declaration creation) because every IDirect3DDevice9::Create* returns S_OK without writing the out-pointer -> engine holds NULL objects. FIX IN PROGRESS: real COM resource objects (D3D9 resource objects task for DeepSeek).
+- GFx/Scaleform flood: "Error: Too few parameters for Object.registerClass (0)" - ActionScript native call sees 0 args. Probably a lifter/ABI issue in GFx native fn arg count. TODO investigate.
+- Device pointer field at [obj+0xc] (packed struct, ppDevice=...834) is read back as 0 at 0x140bfe668 (GetBackBuffer-like call). Check after objects exist.
