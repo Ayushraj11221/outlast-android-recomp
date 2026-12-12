@@ -13,6 +13,7 @@
 #include <ctime>
 #include <cwchar>
 #include <mutex>
+#include <string>
 #include <vector>
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -36,6 +37,147 @@ inline float arg_xmm1_f32(const CPUContext* ctx) noexcept {
 }
 
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
+
+// ---- Real number parsing / small CRT helpers (these used to be "return 0" stubs, which broke every ini value) ----
+// Wide text is converted to ASCII one-to-one so end-pointer offsets stay valid.
+std::string wide_to_ascii(uint64_t va) {
+    std::string out;
+    if (va == 0) return out;
+    for (size_t i = 0; i < 1024; ++i) {
+        const uint16_t ch = mem_read<uint16_t>(va + i * 2);
+        if (ch == 0) break;
+        out.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+    }
+    return out;
+}
+
+inline void set_end_ptr_wide(uint64_t end_va, uint64_t start_va, const std::string& s, const char* end) {
+    if (end_va != 0) mem_write<uint64_t>(end_va, start_va + 2ULL * static_cast<uint64_t>(end - s.c_str()));
+}
+inline void set_end_ptr_narrow(uint64_t end_va, uint64_t start_va, const char* start, const char* end) {
+    if (end_va != 0) mem_write<uint64_t>(end_va, start_va + static_cast<uint64_t>(end - start));
+}
+
+void crt_wtoi(CPUContext* ctx) noexcept {
+    const std::string s = wide_to_ascii(ctx->rcx);
+    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(std::strtol(s.c_str(), nullptr, 10))));
+}
+void crt_wtoi64(CPUContext* ctx) noexcept {
+    const std::string s = wide_to_ascii(ctx->rcx);
+    ctx->rax = static_cast<uint64_t>(std::strtoll(s.c_str(), nullptr, 10));
+}
+void crt_wtof(CPUContext* ctx) noexcept {
+    const std::string s = wide_to_ascii(ctx->rcx);
+    ctx->xmm[0].f64[0] = std::strtod(s.c_str(), nullptr);
+}
+void crt_wcstod(CPUContext* ctx) noexcept {
+    const std::string s = wide_to_ascii(ctx->rcx);
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    set_end_ptr_wide(ctx->rdx, ctx->rcx, s, end);
+    ctx->xmm[0].f64[0] = v;
+}
+void crt_wcstoul(CPUContext* ctx) noexcept {  // Windows long is 32-bit
+    const std::string s = wide_to_ascii(ctx->rcx);
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, static_cast<int>(ctx->r8));
+    set_end_ptr_wide(ctx->rdx, ctx->rcx, s, end);
+    ctx->rax = std::min<unsigned long long>(v, 0xFFFFFFFFULL);
+}
+void crt_wcstoui64(CPUContext* ctx) noexcept {
+    const std::string s = wide_to_ascii(ctx->rcx);
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s.c_str(), &end, static_cast<int>(ctx->r8));
+    set_end_ptr_wide(ctx->rdx, ctx->rcx, s, end);
+    ctx->rax = v;
+}
+void crt_strtol(CPUContext* ctx) noexcept {
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    char* end = nullptr;
+    const long long v = std::strtoll(s, &end, static_cast<int>(ctx->r8));
+    set_end_ptr_narrow(ctx->rdx, ctx->rcx, s, end);
+    const long long c = std::min<long long>(std::max<long long>(v, INT32_MIN), INT32_MAX);
+    ctx->rax = static_cast<uint64_t>(static_cast<int64_t>(c));
+}
+void crt_strtoul(CPUContext* ctx) noexcept {
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, static_cast<int>(ctx->r8));
+    set_end_ptr_narrow(ctx->rdx, ctx->rcx, s, end);
+    ctx->rax = std::min<unsigned long long>(v, 0xFFFFFFFFULL);
+}
+void crt_strtoui64(CPUContext* ctx) noexcept {
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, static_cast<int>(ctx->r8));
+    set_end_ptr_narrow(ctx->rdx, ctx->rcx, s, end);
+    ctx->rax = v;
+}
+void crt_strtod(CPUContext* ctx) noexcept {
+    const char* s = reinterpret_cast<const char*>(mem_translate(ctx->rcx));
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    set_end_ptr_narrow(ctx->rdx, ctx->rcx, s, end);
+    ctx->xmm[0].f64[0] = v;
+}
+void crt_strspn(CPUContext* ctx) noexcept {
+    ctx->rax = std::strspn(reinterpret_cast<const char*>(mem_translate(ctx->rcx)),
+                           reinterpret_cast<const char*>(mem_translate(ctx->rdx)));
+}
+void crt_strcspn(CPUContext* ctx) noexcept {
+    ctx->rax = std::strcspn(reinterpret_cast<const char*>(mem_translate(ctx->rcx)),
+                            reinterpret_cast<const char*>(mem_translate(ctx->rdx)));
+}
+void crt_modf(CPUContext* ctx) noexcept {  // double modf(double, double*)
+    double ip = 0.0;
+    const double frac = std::modf(ctx->xmm[0].f64[0], &ip);
+    if (ctx->rcx != 0) mem_write<double>(ctx->rcx, ip);
+    ctx->xmm[0].f64[0] = frac;
+}
+void crt_frexp(CPUContext* ctx) noexcept {  // double frexp(double, int*)
+    int e = 0;
+    const double m = std::frexp(ctx->xmm[0].f64[0], &e);
+    if (ctx->rcx != 0) mem_write<int32_t>(ctx->rcx, e);
+    ctx->xmm[0].f64[0] = m;
+}
+void crt_ldexp(CPUContext* ctx) noexcept {  // double ldexp(double, int)
+    ctx->xmm[0].f64[0] = std::ldexp(ctx->xmm[0].f64[0], static_cast<int>(static_cast<int32_t>(ctx->rcx)));
+}
+void crt_isnan(CPUContext* ctx) noexcept { ctx->rax = std::isnan(ctx->xmm[0].f64[0]) ? 1 : 0; }
+void crt_finite(CPUContext* ctx) noexcept { ctx->rax = std::isfinite(ctx->xmm[0].f64[0]) ? 1 : 0; }
+
+// qsort with a guest comparator: run the guest function for every comparison.
+struct QsortState {
+    uint64_t cmp_va = 0;
+    CPUContext base_ctx{};
+    uint8_t* host_base = nullptr;
+    uint64_t guest_base = 0;
+};
+thread_local QsortState t_qsort;
+
+int qsort_trampoline(const void* a, const void* b) {
+    const QsortState& st = t_qsort;
+    CPUContext c = st.base_ctx;
+    c.rsp = ((st.base_ctx.rsp - 1024) & ~0xFULL) - 8;
+    mem_write<uint64_t>(c.rsp, 0ULL);  // fake return address
+    c.rcx = st.guest_base + static_cast<uint64_t>(static_cast<const uint8_t*>(a) - st.host_base);
+    c.rdx = st.guest_base + static_cast<uint64_t>(static_cast<const uint8_t*>(b) - st.host_base);
+    (void)g_func_table.dispatch(st.cmp_va, &c);
+    return static_cast<int32_t>(c.rax);
+}
+
+void crt_qsort(CPUContext* ctx) noexcept {  // (base, num, width, compare)
+    const uint64_t num = ctx->rdx;
+    const uint64_t width = ctx->r8;
+    if (ctx->rcx == 0 || num < 2 || width == 0) return;
+    QsortState saved = t_qsort;  // allow nesting
+    t_qsort.cmp_va = ctx->r9;
+    t_qsort.base_ctx = *ctx;
+    t_qsort.guest_base = ctx->rcx;
+    t_qsort.host_base = static_cast<uint8_t*>(mem_translate(ctx->rcx));
+    std::qsort(t_qsort.host_base, static_cast<size_t>(num), static_cast<size_t>(width), &qsort_trampoline);
+    t_qsort = saved;
+}
 
 // Real C++ exception unwinding is not implemented yet. Log the throw and stop so the cause is visible.
 void CxxThrowException(CPUContext* ctx) noexcept {
@@ -1126,32 +1268,48 @@ void register_msvcr100_shims() {
     static constexpr const char* kStubZeroSyms[] = {
         "??0exception@std@@QEAA@AEBQEBD@Z", "?what@exception@std@@UEBAPEBDXZ",
         "??1exception@std@@UEAA@XZ", "??0exception@std@@QEAA@AEBV01@@Z",
-        "_beginthreadex", "_endthreadex", "_strtoui64", "_itoa_s", "strtod",
+        "_beginthreadex", "_endthreadex", "_itoa_s",
         "localeconv", "_wcsicoll", "wcscoll", "rewind", "fwrite", "fseek",
-        "_wstat64", "strtoul", "_ftime64", "strtol", "strspn", "strcspn",
-        "modf", "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
-        "_isnan", "_fpclass", "fread", "ftell", "_fseeki64",
+        "_wstat64", "_ftime64",
+        "strtok_s", "getenv_s", "sscanf_s", "sscanf", "getenv",
+        "_fpclass", "fread", "ftell", "_fseeki64",
         "_wfopen_s", "fclose", "_set_abort_behavior",
         "__C_specific_handler", "wprintf",
-        "_wtoi64", "wcstoul", "swscanf_s",
-        "qsort",
-        "_wstrtime_s", "_wstrdate_s", "wcstod", "_wtof",
+        "swscanf_s",
+        "_wstrtime_s", "_wstrdate_s",
         "_wstat64i32", "_gmtime64_s",
-        "_wutime64", "ldexp", "__CxxFrameHandler3",
-        "_wtoi", "frexp",
+        "_wutime64", "__CxxFrameHandler3",
         "iswpunct",
         "_set_invalid_parameter_handler", "fgets", "fflush",
         "_set_purecall_handler", "printf", "_XcptFilter",
         "_configthreadlocale", "__setusermatherr", "_commode", "_fmode",
         "__set_app_type", "__crt_debugger_hook",
         "?_type_info_dtor_internal_method@type_info@@QEAAXXZ",
-        "longjmp", "_setjmp", "_finite", "_wmkdir", "_wcstoui64",
+        "longjmp", "_setjmp", "_wmkdir",
         "swscanf", "fprintf"
     };
     for (const char* sym : kStubZeroSyms) {
         register_shim("MSVCR100.DLL", sym, &stub_zero);
     }
     register_shim("MSVCR100.DLL", "_CxxThrowException", &CxxThrowException);
+    register_shim("MSVCR100.DLL", "_wtoi", &crt_wtoi);
+    register_shim("MSVCR100.DLL", "_wtoi64", &crt_wtoi64);
+    register_shim("MSVCR100.DLL", "_wtof", &crt_wtof);
+    register_shim("MSVCR100.DLL", "wcstod", &crt_wcstod);
+    register_shim("MSVCR100.DLL", "wcstoul", &crt_wcstoul);
+    register_shim("MSVCR100.DLL", "_wcstoui64", &crt_wcstoui64);
+    register_shim("MSVCR100.DLL", "strtol", &crt_strtol);
+    register_shim("MSVCR100.DLL", "strtoul", &crt_strtoul);
+    register_shim("MSVCR100.DLL", "_strtoui64", &crt_strtoui64);
+    register_shim("MSVCR100.DLL", "strtod", &crt_strtod);
+    register_shim("MSVCR100.DLL", "strspn", &crt_strspn);
+    register_shim("MSVCR100.DLL", "strcspn", &crt_strcspn);
+    register_shim("MSVCR100.DLL", "modf", &crt_modf);
+    register_shim("MSVCR100.DLL", "frexp", &crt_frexp);
+    register_shim("MSVCR100.DLL", "ldexp", &crt_ldexp);
+    register_shim("MSVCR100.DLL", "_isnan", &crt_isnan);
+    register_shim("MSVCR100.DLL", "_finite", &crt_finite);
+    register_shim("MSVCR100.DLL", "qsort", &crt_qsort);
 
     register_shim("MSVCP100.DLL", "?_Xout_of_range@std@@YAXPEBD@Z", &stub_zero);
     register_shim("MSVCP100.DLL", "?_Orphan_all@_Container_base0@std@@QEAAXXZ", &stub_zero);

@@ -53,3 +53,8 @@ Status as of 2026-12-12: game boots, loads configs and packages, survives for mi
 | 13 | SSE instructions not lifted (30k+ mulps/shufps/addps etc.) | P1 | needed for correct maths in rendering/physics |
 | 14 | Performance for 60 fps on Snapdragon 7s Gen 3 | later | thread affinity, flag-liveness elimination, cheaper mem_translate, 720p + upscale |
 | 15 | Hygiene: main repo should go private (artifacts hold lifted game code), debug.keystore committed | later | |
+
+## 2026-12-12 (later): CRT "return 0" stubs found to be the likely cause of broken ini parsing / `Class None`
+- Were silently returning 0: _wtoi, _wtoi64, _wtof, wcstod, wcstoul, _wcstoui64, strtol, strtoul, _strtoui64, strtod, strspn, strcspn, modf, frexp, ldexp, _isnan, _finite, qsort. Now implemented for real (qsort calls the guest comparator).
+- STILL "return 0" (implement when they show up in logs): swscanf, swscanf_s, sscanf, sscanf_s, strtok_s, _itoa_s, fread/fwrite/fopen family (fclose, fgets, fseek, ftell, rewind, fflush), _fpclass, iswpunct, localeconv, wcscoll, _wcsicoll, _gmtime64_s, _wstat64, _ftime64, getenv, _beginthreadex/_endthreadex, __CxxFrameHandler3, __C_specific_handler, _setjmp/longjmp.
+- Lesson: grep the log for `[DOES - SHIMMED]` of functions that are really stubs. A stub that returns 0 is much more dangerous than an unshimmed (MISSING) one because nothing says it failed.
