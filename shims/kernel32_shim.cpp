@@ -510,6 +510,11 @@ void trace_open_fail(const char* what, const std::string& path, int err) {
     trace_shim_msg("FileNotFound", std::string(what) + " " + path + " errno=" + std::to_string(err));
 }
 
+void OpenEventW(CPUContext* ctx) noexcept {  // no named events exist: "not found"
+    g_last_error = 2;
+    ctx->rax = 0;
+}
+
 void WriteFile(CPUContext* ctx) noexcept {
     const uint64_t handle_id = ctx->rcx;
     const uint64_t buf_va = ctx->rdx;
@@ -643,6 +648,10 @@ void ReadFile(CPUContext* ctx) noexcept {
 
     if (bytes_read_va != 0) {
         mem_write<uint32_t>(bytes_read_va, actual);
+    }
+    // Progress marker for big files: one line each time a read crosses a new 4 MiB boundary.
+    if (h.size > (8U << 20) && (h.offset >> 22) != ((h.offset - actual) >> 22)) {
+        trace_shim_msg("ReadProgress", std::to_string(h.offset >> 20) + "MiB/" + std::to_string(h.size >> 20) + "MiB " + h.path);
     }
     static std::atomic<int> traced{0};
     if (h.reads < 3 && traced.fetch_add(1, std::memory_order_relaxed) < 250) {
@@ -1944,6 +1953,7 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "WaitForMultipleObjects", &WaitForMultipleObjects);
     register_shim("KERNEL32.DLL", "WaitForSingleObjectEx", &WaitForSingleObject);
     register_shim("KERNEL32.DLL", "WriteFile", &WriteFile);
+    register_shim("KERNEL32.DLL", "OpenEventW", &OpenEventW);
     register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &stub_zero);
     register_shim("KERNEL32.DLL", "SetEvent", &SetEvent);
     register_shim("KERNEL32.DLL", "ResetEvent", &ResetEvent);

@@ -247,6 +247,8 @@ char g_iat_names[kMaxIatStubs][96]{};
 outlast::LiftedFunc g_iat_orig_fn[kMaxIatStubs]{};
 std::atomic<uint8_t> g_iat_logged[kMaxIatStubs]{};
 std::atomic<uint64_t> g_total_iat_calls{0};
+std::atomic<uint32_t> g_iat_counts[kMaxIatStubs]{};  // per-API call counts for the heartbeat "what is it doing" report
+uint32_t g_iat_counts_prev[kMaxIatStubs]{};
 std::atomic<uint32_t> g_unique_iat_seq{0};
 std::atomic<uint32_t> g_last_iat_idx{0xFFFFFFFFu};
 std::atomic<uint32_t> g_iat_ring[kIatRingSize]{};
@@ -433,6 +435,7 @@ extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noe
     outlast::LiftedFunc orig = nullptr;
     if (stub_idx < kMaxIatStubs) {
         g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        g_iat_counts[stub_idx].fetch_add(1, std::memory_order_relaxed);
         const uint64_t rseq = g_iat_ring_seq.fetch_add(1, std::memory_order_relaxed);
         g_iat_ring[rseq & (kIatRingSize - 1)].store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
         orig = g_iat_orig_fn[stub_idx];
@@ -1148,6 +1151,29 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                       static_cast<unsigned long long>(calls),
                       last_api);
         write_iat_trace_line(hb_buf);
+
+        // Top 5 APIs called since the last heartbeat: shows what the game is busy doing.
+        uint32_t top_idx[5] = {0, 0, 0, 0, 0};
+        uint32_t top_val[5] = {0, 0, 0, 0, 0};
+        for (size_t i = 0; i < kMaxIatStubs; ++i) {
+            const uint32_t cur = g_iat_counts[i].load(std::memory_order_relaxed);
+            const uint32_t delta = cur - g_iat_counts_prev[i];
+            g_iat_counts_prev[i] = cur;
+            for (int k = 0; k < 5; ++k) {
+                if (delta > top_val[k]) {
+                    for (int m = 4; m > k; --m) { top_val[m] = top_val[m - 1]; top_idx[m] = top_idx[m - 1]; }
+                    top_val[k] = delta;
+                    top_idx[k] = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+        }
+        char top_buf[500];
+        int n = std::snprintf(top_buf, sizeof(top_buf), "[BUSY] top APIs since last heartbeat:");
+        for (int k = 0; k < 5 && top_val[k] > 0 && n > 0 && n < 400; ++k) {
+            n += std::snprintf(top_buf + n, sizeof(top_buf) - static_cast<size_t>(n), " %s=%u", g_iat_names[top_idx[k]], top_val[k]);
+        }
+        write_iat_trace_line(top_buf);
     }
 }
 
