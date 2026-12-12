@@ -495,9 +495,17 @@ void WaitForMultipleObjects(CPUContext* ctx) noexcept {  // (count, handles, wai
 }
 
 // Files that cannot be opened are logged so missing game data is easy to spot.
+// Logs each distinct path once (up to 500), so repeated config lookups don't hide new files.
+bool trace_first_time(const std::string& key) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, bool> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.size() >= 500) return false;
+    return seen.emplace(key, true).second;
+}
+
 void trace_open_fail(const char* what, const std::string& path, int err) {
-    static std::atomic<int> reported{0};
-    if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) return;
+    if (!trace_first_time(std::string("F") + path)) return;
     trace_shim_msg("FileNotFound", std::string(what) + " " + path + " errno=" + std::to_string(err));
 }
 
@@ -552,16 +560,21 @@ void CreateFileW(CPUContext* ctx) noexcept {
         return;
     }
 
+    if (S_ISDIR(st.st_mode)) {
+        // Windows refuses CreateFile on a directory (without FILE_FLAG_BACKUP_SEMANTICS).
+        ::close(fd);
+        trace_open_fail("CreateFileW(directory)", path, EISDIR);
+        g_last_error = 5;  // ERROR_ACCESS_DENIED
+        ctx->rax = kInvalidHandleValue;
+        return;
+    }
+
     MappedFileHandle handle;
     handle.fd = fd;
     handle.size = static_cast<size_t>(st.st_size);
     handle.writable = !read_only;
     handle.path = path;
-    {
-        static std::atomic<int> opened{0};
-        if (opened.fetch_add(1, std::memory_order_relaxed) < 150)
-            trace_shim_msg("Open", path + " size=" + std::to_string(handle.size));
-    }
+    if (trace_first_time("O" + path)) trace_shim_msg("Open", path + " size=" + std::to_string(handle.size));
 
     if (read_only && handle.size > 0) {
         void* view = ::mmap(nullptr, handle.size, PROT_READ, MAP_PRIVATE, fd, 0);
