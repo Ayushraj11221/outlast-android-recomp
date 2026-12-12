@@ -65,3 +65,6 @@ Status as of 2026-12-12: game boots, loads configs and packages, survives for mi
 - NxCreateExtension now returns the fake PhysX object (was 0 so the game called through a null pointer at 0x1407f3777).
 - DeepSeek (Codebuff) commit f0088a6 reviewed: MISSED CALL lines now show rcx/rdx and repeat counts; PhysX vtable 512 slots; CreateDevice logs the device pointer. Good.
 - D3D9 mapping from DeepSeek analysis: misses at 0x140bf7dc2/de2 = Device9::SetTexture (vtable +0x208, slot 65), 0x140bf7e0e SetRenderTarget (+0x128), 0x140bf7e28 SetDepthStencilSurface (+0x138), 0x140bfc474 CreateVertexBuffer (+0xd0). Target 0 means the game's device pointer is not our object (or our vtable slot is empty). Check `[D3D9.CreateDevice]` line + rcx on the next log.
+
+## 2026-12-12 overrides (all return NULL until real C++ EH exists, #2)
+PlatformInterface getters: 0x14029c590 CloudStorage, 0x14029c800 LocalStorage, 0x14029ca70 MicroTransaction, 0x14029cce0 Analytics, 0x14029cf50 Twitter, 0x14029d1c0 AppNotifications, 0x14029d430 InAppMessage.

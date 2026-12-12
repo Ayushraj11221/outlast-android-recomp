@@ -1,4 +1,31 @@
 {
   "_readme": "Game functions to skip: key = guest address, value = {rax: return value, why: reason}. Every entry is a temporary stub, also list it in STUBS.md.",
-  "0x14029cce0": {"rax": 0, "why": "UPlatformInterfaceBase analytics singleton getter: config class name is empty and the engine's load throws a C++ exception we cannot catch yet (needs real EH, STUBS.md #2). Returns NULL = no analytics."}
+  "0x14029cce0": {
+    "rax": 0,
+    "why": "UPlatformInterfaceBase analytics singleton getter: config class name is empty and the engine's load throws a C++ exception we cannot catch yet (needs real EH, STUBS.md #2). Returns NULL = no analytics."
+  },
+  "0x14029c590": {
+    "rax": 0,
+    "why": "CloudStorage PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x14029c800": {
+    "rax": 0,
+    "why": "LocalStorage PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x14029ca70": {
+    "rax": 0,
+    "why": "MicroTransaction PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x14029cf50": {
+    "rax": 0,
+    "why": "TwitterIntegration PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x14029d1c0": {
+    "rax": 0,
+    "why": "AppNotifications PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  },
+  "0x14029d430": {
+    "rax": 0,
+    "why": "InAppMessage PlatformInterface singleton getter; StaticLoadClass throws (STUBS #2)"
+  }
 }
