@@ -46,27 +46,61 @@ class TouchControlsView(context: Context) : View(context) {
     var onPress: (() -> Unit)? = null
 
     private val prefs = context.getSharedPreferences("touch_prefs", Context.MODE_PRIVATE)
-    private val density = context.resources.displayMetrics.density
+    private val metrics = context.resources.displayMetrics
+    private val density = metrics.density
+    private val screenW = metrics.widthPixels.coerceAtLeast(1)
+    private val screenH = metrics.heightPixels.coerceAtLeast(1)
+
+    // Default positions are measured in dp from the screen edges, then stored as
+    // fractions so the saved-layout code and edit mode work as before.
+    private fun fxFromLeft(dp: Float) = dp * density / screenW
+    private fun fxFromRight(dp: Float) = 1f - dp * density / screenW
+    private fun fyFromTop(dp: Float) = dp * density / screenH
+    private fun fyFromBottom(dp: Float) = 1f - dp * density / screenH
+
+    // Saved positions use a versioned key so old layouts do not override the new defaults.
+    private val layoutPrefix = "v2"
 
     // Xbox layout: left stick, A/B/X/Y diamond bottom right, LB/RB top corners,
     // LT/RT below them, small Back/Start at the top middle. The right side away
     // from the buttons is the look area and drives the right stick.
-    val controls: List<Control> = listOf(
-        Control("move", "MOVE", "", Kind.STICK, 0, 0, 0.16f, 0.72f, 140f),
+    val controls: List<Control> = run {
+        val face = 50f            // A/B/X/Y diameter, dp
+        val halfStep = 56f        // diamond half spacing, dp: adjacent circles stay 29 dp apart
+        val shoulder = 48f        // LB/RB/LT/RT diameter, dp
+        val shoulderStep = 72f    // centre gap LB->LT, dp: 24 dp between the circles
+        val edge = 24f            // margin from the screen edge to a circle, dp
+        val aX = fxFromRight(edge + face / 2f + halfStep)
+        val aY = fyFromBottom(edge + face / 2f)
+        val dx = halfStep * density / screenW
+        val dy = halfStep * density / screenH
+        listOf(
+            Control("move", "MOVE", "", Kind.STICK, 0, 0, 0.16f, 0.72f, 140f),
 
-        Control("a", "A", "USE", Kind.BUTTON, 0x1000, 0, 0.865f, 0.895f, 62f),
-        Control("b", "B", "CRCH", Kind.BUTTON, 0x2000, 0, 0.940f, 0.795f, 62f),
-        Control("x", "X", "NV", Kind.BUTTON, 0x4000, 0, 0.790f, 0.795f, 62f),
-        Control("y", "Y", "RUN", Kind.BUTTON, 0x8000, 0, 0.865f, 0.695f, 62f),
+            Control("a", "A", "USE", Kind.BUTTON, 0x1000, 0, aX, aY, face),
+            Control("b", "B", "CRCH", Kind.BUTTON, 0x2000, 0, aX + dx, aY - dy, face),
+            Control("x", "X", "NV", Kind.BUTTON, 0x4000, 0, aX - dx, aY - dy, face),
+            Control("y", "Y", "RUN", Kind.BUTTON, 0x8000, 0, aX, aY - 2f * dy, face),
 
-        Control("lb", "LB", "LEAN", Kind.BUTTON, 0x0100, 0, 0.08f, 0.10f, 54f),
-        Control("rb", "RB", "LEAN", Kind.BUTTON, 0x0200, 0, 0.92f, 0.10f, 54f),
-        Control("lt", "LT", "", Kind.TRIGGER, 0, 1, 0.08f, 0.235f, 54f),
-        Control("rt", "RT", "", Kind.TRIGGER, 0, 2, 0.92f, 0.235f, 54f),
+            Control("lb", "LB", "LEAN", Kind.BUTTON, 0x0100, 0,
+                fxFromLeft(edge + shoulder / 2f), fyFromTop(edge + shoulder / 2f), shoulder),
+            Control("lt", "LT", "", Kind.TRIGGER, 0, 1,
+                fxFromLeft(edge + shoulder / 2f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), shoulder),
+            Control("rb", "RB", "LEAN", Kind.BUTTON, 0x0200, 0,
+                fxFromRight(edge + shoulder / 2f), fyFromTop(edge + shoulder / 2f), shoulder),
+            Control("rt", "RT", "", Kind.TRIGGER, 0, 2,
+                fxFromRight(edge + shoulder / 2f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), shoulder),
 
-        Control("back", "BACK", "", Kind.BUTTON, 0x0020, 0, 0.455f, 0.06f, 34f),
-        Control("start", "START", "", Kind.BUTTON, 0x0010, 0, 0.545f, 0.06f, 34f)
-    )
+            // Back/Start sit at y = 0.2, 32 dp either side of the centre (32 dp clear gap),
+            // below the EDIT button and clear of the debug text at the top left.
+            Control("back", "BACK", "", Kind.BUTTON, 0x0020, 0,
+                0.5f - 32f * density / screenW, 0.2f, 32f),
+            Control("start", "START", "", Kind.BUTTON, 0x0010, 0,
+                0.5f + 32f * density / screenW, 0.2f, 32f)
+        )
+    }
 
     var opacity = 0.5f
         set(v) { field = v.coerceIn(0.1f, 1f); invalidate() }
@@ -117,9 +151,9 @@ class TouchControlsView(context: Context) : View(context) {
         globalScale = prefs.getFloat("global_scale", 1f)
         lookSensitivity = prefs.getFloat("look_sens", 1f)
         for (c in controls) {
-            c.x = prefs.getFloat("${c.id}.x", c.defX)
-            c.y = prefs.getFloat("${c.id}.y", c.defY)
-            c.scale = prefs.getFloat("${c.id}.s", 1f)
+            c.x = prefs.getFloat("$layoutPrefix.${c.id}.x", c.defX)
+            c.y = prefs.getFloat("$layoutPrefix.${c.id}.y", c.defY)
+            c.scale = prefs.getFloat("$layoutPrefix.${c.id}.s", 1f)
         }
     }
 
@@ -129,9 +163,9 @@ class TouchControlsView(context: Context) : View(context) {
         e.putFloat("global_scale", globalScale)
         e.putFloat("look_sens", lookSensitivity)
         for (c in controls) {
-            e.putFloat("${c.id}.x", c.x)
-            e.putFloat("${c.id}.y", c.y)
-            e.putFloat("${c.id}.s", c.scale)
+            e.putFloat("$layoutPrefix.${c.id}.x", c.x)
+            e.putFloat("$layoutPrefix.${c.id}.y", c.y)
+            e.putFloat("$layoutPrefix.${c.id}.s", c.scale)
         }
         e.apply()
     }
@@ -192,7 +226,8 @@ class TouchControlsView(context: Context) : View(context) {
                 text.textSize = min(18f * density, r * 0.80f)
                 canvas.drawText(c.label, x, y + text.textSize * 0.35f, text)
 
-                if (c.caption.isNotEmpty()) {
+                // Captions only show in edit mode, so gameplay stays clean.
+                if (editMode && c.caption.isNotEmpty()) {
                     text.textSize = min(11f * density, r * 0.45f)
                     val baseline = y + text.textSize * 0.35f
                     if (x > width * 0.75f) {
@@ -212,7 +247,7 @@ class TouchControlsView(context: Context) : View(context) {
         if (editMode) {
             text.color = Color.argb(255, 255, 214, 0)
             text.textSize = 13f * density
-            canvas.drawText("Edit mode: drag a control to move it, tap to select, then use the size buttons", width / 2f, height * 0.2f, text)
+            canvas.drawText("Edit mode: drag a control to move it, tap to select, then use the size buttons", width / 2f, height * 0.34f, text)
         }
     }
 

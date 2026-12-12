@@ -3,6 +3,7 @@ package com.outlast.recomp
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -71,6 +72,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var touchControls: TouchControlsView
     private lateinit var editBar: LinearLayout
+    private lateinit var editToggle: TextView
     private lateinit var statusText: TextView
     private lateinit var hapticsBridge: HapticsBridge
 
@@ -132,18 +134,32 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             ).apply { setMargins(24, 24, 0, 0) }
         )
 
-        val toggleBtn = Button(this).apply {
-            text = "Controls"
-            textSize = 11f
-            alpha = 0.65f
+        // Small EDIT pill at the top middle. It replaces the old CONTROLS button, which
+        // covered RB. Its alpha follows the touch-control opacity, but never below 0.25
+        // so the user can always find it.
+        val dpPx = resources.displayMetrics.density
+        editToggle = TextView(this).apply {
+            text = "EDIT"
+            textSize = 9f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 13f * dpPx
+                setColor(Color.argb(60, 255, 255, 255))
+                setStroke((1f * dpPx).toInt().coerceAtLeast(1), Color.argb(170, 255, 255, 255))
+            }
+            alpha = maxOf(0.25f, touchControls.opacity)
             setOnClickListener { showControlsDialog() }
         }
-        val toggleLp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply { setMargins(0, 24, 24, 0) }
-        root.addView(toggleBtn, toggleLp)
+        root.addView(
+            editToggle,
+            FrameLayout.LayoutParams(
+                (56f * dpPx).toInt(),
+                (26f * dpPx).toInt(),
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { setMargins(0, (4f * dpPx).toInt(), 0, 0) }
+        )
 
         editBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -310,6 +326,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         addSlider("Opacity", 10, 100, (touchControls.opacity * 100).toInt()) {
             touchControls.opacity = it / 100f
+            editToggle.alpha = maxOf(0.25f, touchControls.opacity)
         }
         addSlider("Control size", 50, 160, (touchControls.globalScale * 100).toInt()) {
             touchControls.globalScale = it / 100f
