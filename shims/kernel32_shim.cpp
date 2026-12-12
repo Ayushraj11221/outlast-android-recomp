@@ -176,6 +176,8 @@ struct MappedFileHandle {
     size_t size = 0;
     size_t offset = 0;
     bool writable = false;
+    std::string path;
+    int reads = 0;
 };
 
 std::mutex g_handle_mutex;
@@ -554,6 +556,12 @@ void CreateFileW(CPUContext* ctx) noexcept {
     handle.fd = fd;
     handle.size = static_cast<size_t>(st.st_size);
     handle.writable = !read_only;
+    handle.path = path;
+    {
+        static std::atomic<int> opened{0};
+        if (opened.fetch_add(1, std::memory_order_relaxed) < 150)
+            trace_shim_msg("Open", path + " size=" + std::to_string(handle.size));
+    }
 
     if (read_only && handle.size > 0) {
         void* view = ::mmap(nullptr, handle.size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -604,14 +612,15 @@ void ReadFile(CPUContext* ctx) noexcept {
     if (bytes_read_va != 0) {
         mem_write<uint32_t>(bytes_read_va, actual);
     }
-    static int traced = 0;
-    if (traced < 40) {
-        ++traced;
-        char line[160];
-        std::snprintf(line, sizeof(line), "asked=%u got=%u size=%zu offset=%zu from=0x%llx",
-                      bytes_to_read, actual, h.size, h.offset,
-                      static_cast<unsigned long long>(mem_read<uint64_t>(ctx->rsp)));
-        trace_shim_msg("ReadFile", line);
+    static std::atomic<int> traced{0};
+    if (h.reads < 3 && traced.fetch_add(1, std::memory_order_relaxed) < 250) {
+        ++h.reads;
+        char line[200];
+        uint32_t first4 = 0;
+        if (actual >= 4) std::memcpy(&first4, mem_translate(buffer_va), 4);
+        std::snprintf(line, sizeof(line), " asked=%u got=%u size=%zu endoff=%zu first4=%08x file=",
+                      bytes_to_read, actual, h.size, h.offset, first4);
+        trace_shim_msg("ReadFile", std::string(line) + h.path);
     }
     g_last_error = 0;
     ctx->rax = 1;
