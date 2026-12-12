@@ -95,3 +95,8 @@ Not tested locally (no capstone) - CI is the first run. If CI fails look at lift
 ## 2026-12-12 23:40 font throw + diagnostics
 - Spin fixed. Next C++ throw: "Failed to find object 'Font None.Times New Roman'" from font-by-name helper 0x140b8b4e0 (StaticLoadObject flags 0 still throws in this build; Windows catches). Overridden to return NULL (rax=0). Third instance of the same pattern (7 PlatformInterface getters, now Font) => REAL C++ EH is now the P0 (design idea: lifter emits per-call state from IPtoStateMap in FuncInfo, host try/catch in lifted fn, call catch funclets with establisher frame; funclets are chained pdata chunks).
 - Lifter now prints/writes "unlifted_report.txt" (count of unlifted mnemonics) -> read in CI log. Suspect: UI script flood "Too few parameters for Object.registerClass (0)" = float/SSE conversion or unlifted instr in GFx AS VM.
+
+## 2026-12-13 EH phase 1 done (shims/eh_unwind.{h,cpp}, tools/eh_test)
+Library: find_runtime_function, virtual_unwind (x64 unwind codes v1/v2, chained), find_cxx_catch (FuncInfo/IPtoState/TryBlock/HandlerType matching, destructor unwind actions). Tested vs OLGame.exe: 3 pass. NOT hooked into _CxxThrowException yet.
+Note: font helper 0x140b8b4e0 has 0 try blocks (only unwind actions) => its catch is higher up the stack.
+PHASE 2 TODO (lifter): emit catch funclets as callable fns; per-function resume labels; host try/catch in lifted fns; call unwind_actions funclets (rdx=establisher) and the catch funclet (returns resume address in rax); restore regs_at_frame/rsp.

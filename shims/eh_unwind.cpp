@@ -511,7 +511,7 @@ CatchResult find_cxx_catch(const Memory& mem, const Regs& at_throw,
           res.try_high = tb.try_high;
           res.catch_high = tb.catch_high;
           res.frames_unwound = frames;
-          res.regs_at_frame = next;
+          res.regs_at_frame = cur;  // registers as they are inside the catching frame (not its caller's)
           add_actions(mem, fi, state, establisher, tb.try_low - 1,
                       res.unwind_actions);
           return res;
