@@ -30,3 +30,4 @@ Large groups of SSE (mulps, shufps, addps, ...) were reported as unlifted. Re-ru
 - DONE (real now): Events, Mutexes, Semaphores, WaitForSingleObject/Multiple, CriticalSections, thread handles, per-thread GetCurrentThreadId, WriteFile.
 - NEW stubs: PHYSXEXTENSIONS64.DLL!NxCreateExtension (returns 0). `_CxxThrowException` now logs and aborts (real C++ unwinding still TODO, P0 for later).
 - New diagnostics: `[FileNotFound]` lines show which file or path failed to open (first 60).
+- D3D9 (placeholder): IDirect3D9 now answers adapter/format/caps queries (everything "supported", MSAA off); all unimplemented D3D9 and device methods return S_OK. Real rendering still TODO (DXVK/Turnip). CheckDeviceFormat requests are traced as `[D3D9.CheckDeviceFormat]`.

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 extern "C" void outlast_report_boot_milestone(const char* milestone) __attribute__((weak));
@@ -28,7 +29,7 @@ void stub_s_ok(CPUContext* ctx) noexcept { ctx->rax = kS_OK; }
 
 // Minimal Win64 COM vtable layouts so lifted UE3 DirectX calls have valid vtable targets.
 struct ComVtableHeader {
-    uint64_t methods[64]{};
+    uint64_t methods[128]{};
 };
 
 struct D3D9Object {
@@ -93,6 +94,72 @@ void com_release(CPUContext* ctx) noexcept {
 
 void d3d9_get_adapter_count(CPUContext* ctx) noexcept { ctx->rax = 1; }
 
+constexpr uint64_t kD3DERR_NOTAVAILABLE = 0x8876086AULL;
+constexpr uint64_t kD3DERR_INVALIDCALL = 0x8876086CULL;
+
+// IDirect3D9::CheckDeviceFormat(adapter, devType, adapterFmt, usage, resType, checkFmt).
+// Everything is reported as supported for now (DXVK on Turnip supports all the formats UE3 asks for,
+// including A16B16G16R16F blending). Requested formats are traced so we can see what the game probes.
+void d3d9_check_device_format(CPUContext* ctx) noexcept {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 60) {
+        char line[120];
+        std::snprintf(line, sizeof(line), "usage=0x%x restype=%u format=%u",
+                      static_cast<unsigned>(mem_read<uint32_t>(ctx->rsp + 0x28)),
+                      static_cast<unsigned>(mem_read<uint32_t>(ctx->rsp + 0x30)),
+                      static_cast<unsigned>(mem_read<uint32_t>(ctx->rsp + 0x38)));
+        trace_shim_msg("D3D9.CheckDeviceFormat", line);
+    }
+    ctx->rax = kS_OK;
+}
+
+void d3d9_check_multisample(CPUContext* ctx) noexcept {  // MSAA stays off
+    const uint32_t ms_type = mem_read<uint32_t>(ctx->rsp + 0x30);
+    const uint64_t quality_va = mem_read<uint64_t>(ctx->rsp + 0x38);
+    if (ms_type > 1) {
+        ctx->rax = kD3DERR_NOTAVAILABLE;
+        return;
+    }
+    if (quality_va != 0) mem_write<uint32_t>(quality_va, 1);
+    ctx->rax = kS_OK;
+}
+
+void d3d9_get_adapter_mode_count(CPUContext* ctx) noexcept { ctx->rax = 1; }
+
+void d3d9_enum_adapter_modes(CPUContext* ctx) noexcept {  // (adapter, format, modeIndex, pMode)
+    if (static_cast<uint32_t>(ctx->r9) != 0) {
+        ctx->rax = kD3DERR_INVALIDCALL;
+        return;
+    }
+    const uint64_t out = mem_read<uint64_t>(ctx->rsp + 0x28);
+    if (out != 0) {
+        mem_write<uint32_t>(out + 0, 1920);
+        mem_write<uint32_t>(out + 4, 1080);
+        mem_write<uint32_t>(out + 8, 120);
+        mem_write<uint32_t>(out + 12, 22);
+    }
+    ctx->rax = kS_OK;
+}
+
+void d3d9_get_adapter_identifier(CPUContext* ctx) noexcept {  // (adapter, flags, pIdentifier)
+    if (ctx->r9 != 0) {
+        uint8_t* id = mem_translate(ctx->r9);
+        std::memset(id, 0, 1104);
+        std::strcpy(reinterpret_cast<char*>(id), "vulkan");                       // Driver
+        std::strcpy(reinterpret_cast<char*>(id + 512), "Adreno (TM) 810");        // Description
+        std::strcpy(reinterpret_cast<char*>(id + 1024), "\\\\.\\DISPLAY1");  // DeviceName
+        const uint32_t vendor = 0x5143, device = 0x0810, subsys = 0, rev = 1, whql = 1;
+        std::memcpy(id + 1064, &vendor, 4);
+        std::memcpy(id + 1068, &device, 4);
+        std::memcpy(id + 1072, &subsys, 4);
+        std::memcpy(id + 1076, &rev, 4);
+        std::memcpy(id + 1096, &whql, 4);
+    }
+    ctx->rax = kS_OK;
+}
+
+void d3d9_get_adapter_monitor(CPUContext* ctx) noexcept { ctx->rax = 1; }
+
 void d3d9_get_adapter_display_mode(CPUContext* ctx) noexcept {
     if (ctx->r8 != 0) {
         // D3DDISPLAYMODE: Width, Height, RefreshRate, Format (D3DFMT_X8R8G8B8 = 22)
@@ -107,6 +174,20 @@ void d3d9_get_adapter_display_mode(CPUContext* ctx) noexcept {
 void d3d9_get_device_caps(CPUContext* ctx) noexcept {
     if (ctx->r9 != 0) {
         std::memset(mem_translate(ctx->r9), 0, 304);
+        // Capability bitmasks: advertise "everything supported" (a real Adreno/DXVK stack does).
+        mem_write<uint32_t>(ctx->r9 + 0, 1);  // DeviceType = D3DDEVTYPE_HAL
+        for (uint64_t off = 8; off <= 84; off += 4) mem_write<uint32_t>(ctx->r9 + off, 0xFFFFFFFFU);
+        mem_write<uint32_t>(ctx->r9 + 104, 4096);          // MaxTextureAspectRatio
+        mem_write<uint32_t>(ctx->r9 + 108, 16);            // MaxAnisotropy
+        mem_write<uint32_t>(ctx->r9 + 112, 0x501502F9U);   // MaxVertexW (1e10f)
+        mem_write<uint32_t>(ctx->r9 + 136, 0xFFU);         // StencilCaps
+        mem_write<uint32_t>(ctx->r9 + 140, 0xFFFFFFFFU);   // FVFCaps
+        mem_write<uint32_t>(ctx->r9 + 144, 0xFFFFFFFFU);   // TextureOpCaps
+        mem_write<uint32_t>(ctx->r9 + 148, 8);             // MaxTextureBlendStages
+        mem_write<uint32_t>(ctx->r9 + 176, 0x43800000U);   // MaxPointSize (256.0f)
+        mem_write<uint32_t>(ctx->r9 + 180, 0x00FFFFFFU);   // MaxPrimitiveCount
+        mem_write<uint32_t>(ctx->r9 + 184, 0x00FFFFFFU);   // MaxVertexIndex
+        mem_write<uint32_t>(ctx->r9 + 192, 508);           // MaxStreamStride
         // D3DCAPS9 fields the engine needs to accept the adapter.
         mem_write<uint32_t>(ctx->r9 + 88, 4096);          // MaxTextureWidth
         mem_write<uint32_t>(ctx->r9 + 92, 4096);          // MaxTextureHeight
@@ -139,6 +220,7 @@ void d3d9_device_present(CPUContext* ctx) noexcept {
 void d3d9_create_device(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDeviceVtbl = []() {
         ComVtableHeader v{};
+        for (auto& m : v.methods) m = com_method<&stub_s_ok>();  // unimplemented methods succeed
         v.methods[0] = com_method<&com_query_interface>();
         v.methods[1] = com_method<&com_add_ref>();
         v.methods[2] = com_method<&com_release>();
@@ -174,11 +256,18 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
 void d3d9_Direct3DCreate9(CPUContext* ctx) noexcept {
     static const ComVtableHeader kD3D9Vtbl = []() {
         ComVtableHeader v{};
+        for (auto& m : v.methods) m = com_method<&stub_s_ok>();  // unimplemented methods succeed
         v.methods[0] = com_method<&com_query_interface>();
         v.methods[1] = com_method<&com_add_ref>();
         v.methods[2] = com_method<&com_release>();
         v.methods[4] = com_method<&d3d9_get_adapter_count>();
+        v.methods[5] = com_method<&d3d9_get_adapter_identifier>();
+        v.methods[6] = com_method<&d3d9_get_adapter_mode_count>();
+        v.methods[7] = com_method<&d3d9_enum_adapter_modes>();
         v.methods[8] = com_method<&d3d9_get_adapter_display_mode>();
+        v.methods[10] = com_method<&d3d9_check_device_format>();
+        v.methods[11] = com_method<&d3d9_check_multisample>();
+        v.methods[15] = com_method<&d3d9_get_adapter_monitor>();
         v.methods[14] = com_method<&d3d9_get_device_caps>();
         v.methods[16] = com_method<&d3d9_create_device>();
         return v;
