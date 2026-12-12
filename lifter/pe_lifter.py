@@ -1040,7 +1040,7 @@ def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> Lis
         mem = i.operands[1].mem
         if mem.scale != 4 or mem.base == 0 or mem.disp < 0x1000:
             continue
-        raw = read_va(image_base + mem.disp, 4 * 512)
+        raw = read_va(image_base + mem.disp, 4 * 4096)
         for off in range(0, len(raw) - 3, 4):
             target = image_base + struct.unpack_from("<I", raw, off)[0]
             if not start <= target < end:

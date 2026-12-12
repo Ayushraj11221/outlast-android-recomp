@@ -510,6 +510,29 @@ void trace_open_fail(const char* what, const std::string& path, int err) {
     trace_shim_msg("FileNotFound", std::string(what) + " " + path + " errno=" + std::to_string(err));
 }
 
+void CopyFileW(CPUContext* ctx) noexcept {  // (src, dst, failIfExists)
+    const std::string src = utf16_to_posix_path(ctx->rcx);
+    const std::string dst = utf16_to_posix_path(ctx->rdx);
+    const bool fail_if_exists = (ctx->r8 & 0xFF) != 0;
+    ctx->rax = 0;
+    if (src.empty() || dst.empty()) { g_last_error = 2; return; }
+    if (fail_if_exists && ::access(dst.c_str(), F_OK) == 0) { g_last_error = 80; return; }  // ERROR_FILE_EXISTS
+    const int in = ::open(src.c_str(), O_RDONLY);
+    if (in < 0) { g_last_error = 2; return; }
+    const int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (out < 0) { ::close(in); g_last_error = 5; return; }
+    char buf[65536];
+    ssize_t n;
+    bool ok = true;
+    while ((n = ::read(in, buf, sizeof(buf))) > 0) {
+        if (::write(out, buf, static_cast<size_t>(n)) != n) { ok = false; break; }
+    }
+    ::close(in);
+    ::close(out);
+    g_last_error = ok ? 0 : 29;
+    ctx->rax = ok ? 1 : 0;
+}
+
 void OpenEventW(CPUContext* ctx) noexcept {  // no named events exist: "not found"
     g_last_error = 2;
     ctx->rax = 0;
@@ -1954,6 +1977,7 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "WaitForSingleObjectEx", &WaitForSingleObject);
     register_shim("KERNEL32.DLL", "WriteFile", &WriteFile);
     register_shim("KERNEL32.DLL", "OpenEventW", &OpenEventW);
+    register_shim("KERNEL32.DLL", "CopyFileW", &CopyFileW);
     register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &stub_zero);
     register_shim("KERNEL32.DLL", "SetEvent", &SetEvent);
     register_shim("KERNEL32.DLL", "ResetEvent", &ResetEvent);
