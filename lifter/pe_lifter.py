@@ -1031,6 +1031,42 @@ def read_pdata(pe: "pefile.PE", read_va) -> Dict[int, int]:
     return ends
 
 
+def read_chained_chunks(read_va, base: int, dir_rva: int, dir_size: int) -> Dict[int, List[Tuple[int, int]]]:
+    """Map parent function start VA -> [(chunk start, chunk end)] for chained unwind entries.
+
+    The compiler splits big functions into pieces (cold code, shared epilogues) that the
+    exception directory links together with UNW_FLAG_CHAININFO. Jumps from the parent into a
+    piece must stay inside one lifted function, so the pieces are lifted together with it.
+    """
+    raw = read_va(base + dir_rva, dir_size)
+    entries: Dict[int, Tuple[int, int]] = {}
+    for off in range(0, len(raw) - 11, 12):
+        begin, end, unwind = struct.unpack_from("<III", raw, off)
+        if begin and end > begin:
+            entries[begin] = (end, unwind)
+    parent_of: Dict[int, int] = {}
+    for begin, (_end, unwind) in entries.items():
+        if not unwind & 1:
+            info = read_va(base + unwind, 4)
+            if len(info) < 4 or not (info[0] >> 3) & 4:
+                continue
+            codes = info[2]
+            pr = read_va(base + unwind + 4 + ((codes + 1) & ~1) * 2, 12)
+            if len(pr) == 12:
+                parent_of[begin] = struct.unpack_from("<I", pr, 0)[0]
+    chunks: Dict[int, List[Tuple[int, int]]] = {}
+    for begin in parent_of:
+        root, hops = begin, 0
+        while root in parent_of and hops < 16:
+            root = parent_of[root]
+            hops += 1
+        if root != begin and root in entries:
+            chunks.setdefault(base + root, []).append((base + begin, base + entries[begin][0]))
+    for lst in chunks.values():
+        lst.sort()
+    return chunks
+
+
 def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> List[int]:
     """Targets of MSVC jump tables: dword RVAs read as [base + index*4 + table]."""
     targets: Set[int] = set()
@@ -1071,6 +1107,7 @@ def lift_function(
     read_va,
     image_base: int,
     jump_targets: Dict[int, List[int]],
+    chunks: Optional[List[Tuple[int, int]]] = None,
 ) -> str:
     if func_va in OVERRIDES:
         return (f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{\n"
@@ -1078,6 +1115,13 @@ def lift_function(
                 f"    ctx->rax = {OVERRIDES[func_va]}ULL;\n    ctx->rsp += 8;\n}}")
     insns = list(md.disasm(code, func_va))
     func_end = func_va + len(code)
+    func_lo = func_va
+    for c_start, c_end in chunks or []:
+        c_code = read_va(c_start, c_end - c_start).rstrip(b"\xcc")
+        seen = {i.address for i in insns}
+        insns.extend(i for i in md.disasm(c_code, c_start) if i.address not in seen)
+        func_end = max(func_end, c_start + len(c_code))
+        func_lo = min(func_lo, c_start)
     insn_addrs = {i.address for i in insns}
 
     loop_jcc = {"jrcxz", "jecxz", "jcxz", "loop", "loope", "loopz", "loopne", "loopnz"}
@@ -1094,7 +1138,7 @@ def lift_function(
     indirect = [i for i in insns
                 if i.mnemonic == "jmp" and len(i.operands) == 1 and i.operands[0].type != X86_OP_IMM]
     if indirect:
-        scanned = switch_targets(insns, read_va, image_base, func_va, func_end)
+        scanned = switch_targets(insns, read_va, image_base, func_lo, func_end)
         for i in indirect:
             found = set(scanned) | set(jump_targets.get(i.address, []))
             inside = sorted(t for t in found if t in insn_addrs)
@@ -1115,7 +1159,7 @@ def lift_function(
                 lines.append("      default: outlast::dispatch_indirect_call(_t, ctx); return;")
                 lines.append("      } }")
                 continue
-        lines.extend(lift_instruction(i, func_va, func_end, known_funcs, local_labels))
+        lines.extend(lift_instruction(i, func_lo, func_end, known_funcs, local_labels))
     lines.append("}")
     return "\n".join(lines)
 
@@ -1198,10 +1242,16 @@ def run_lifter(
     if max_functions is not None:
         parsed_funcs = parsed_funcs[:max_functions]
 
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+    exc_dir = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+    chunk_map = read_chained_chunks(read_va, image_base, exc_dir.VirtualAddress, exc_dir.Size)
+    chunk_starts = {c for lst in chunk_map.values() for c, _ in lst}
+    parsed_funcs = [(va, sz) for va, sz in parsed_funcs if va not in chunk_starts]
+    print(f"Merged {len(chunk_starts)} chained unwind chunks into {len(chunk_map)} parent functions")
+
     known_funcs: Set[int] = {va for va, _ in parsed_funcs}
     os.makedirs(out_dir, exist_ok=True)
 
-    image_base = pe.OPTIONAL_HEADER.ImageBase
     pdata_ends = read_pdata(pe, read_va)
     jump_targets = {
         int(t["address"], 16): [int(x, 16) for x in t.get("targets", [])]
@@ -1228,7 +1278,7 @@ def run_lifter(
                 else:
                     end = function_end(va, size, next_starts.get(va), pdata_ends.get(va, 0))
                 code = read_va(va, end - va).rstrip(b"\xcc")
-                sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets))
+                sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets, chunk_map.get(va)))
                 sf.write("\n\n")
         shard_count += 1
 

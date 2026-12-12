@@ -68,3 +68,9 @@ Status as of 2026-12-12: game boots, loads configs and packages, survives for mi
 
 ## 2026-12-12 overrides (all return NULL until real C++ EH exists, #2)
 PlatformInterface getters: 0x14029c590 CloudStorage, 0x14029c800 LocalStorage, 0x14029ca70 MicroTransaction, 0x14029cce0 Analytics, 0x14029cf50 Twitter, 0x14029d1c0 AppNotifications, 0x14029d430 InAppMessage.
+
+## 2026-12-12 18:20 lifter: chained unwind chunks (major bug)
+.pdata has 24,104 chunk entries (UNW_FLAG_CHAININFO) belonging to 7,868 parent functions (compiler splits cold code/epilogues).
+We lifted every chunk as its own function, so jumps parent -> chunk became bogus calls (MISSED CALL target mid-function, e.g. 0x140f349e1)
+and garbage state followed (Wwise crash in sub_140f34a80). Fix: read_chained_chunks() merges chunks into the parent's C++ function (labels/gotos).
+Not tested locally (no capstone) - CI is the first run. If CI fails look at lifter/pe_lifter.py lift_function (chunks param).
