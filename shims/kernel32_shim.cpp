@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -544,7 +545,25 @@ void CreateFileW(CPUContext* ctx) noexcept {
 
     const bool read_only = (desired_access & kGenericRead) != 0 && (desired_access & 0x40000000U) == 0;
     const int flags = read_only ? O_RDONLY : (O_RDWR | O_CREAT);
-    const int fd = ::open(path.c_str(), flags, 0644);
+    int fd = ::open(path.c_str(), flags, 0644);
+    if (fd < 0 && !read_only && errno == ENOENT) {
+        // Writing a log/save file whose folder doesn't exist yet: create the folders, then retry.
+        std::string dir = path.substr(0, path.rfind('/'));
+        std::vector<std::string> parts;
+        std::string cur;
+        for (char c : dir + "/") {
+            if (c != '/') { cur.push_back(c); continue; }
+            if (cur == "..") { if (!parts.empty()) parts.pop_back(); }
+            else if (!cur.empty() && cur != ".") parts.push_back(cur);
+            cur.clear();
+        }
+        std::string acc;
+        for (const auto& part : parts) {
+            acc += "/" + part;
+            ::mkdir(acc.c_str(), 0755);
+        }
+        fd = ::open(path.c_str(), flags, 0644);
+    }
     if (fd < 0) {
         trace_open_fail("CreateFileW", path, errno);
         g_last_error = static_cast<uint32_t>(errno);
