@@ -18,13 +18,15 @@ import kotlin.math.min
  */
 class TouchControlsView(context: Context) : View(context) {
 
-    enum class Kind { STICK, BUTTON }
+    enum class Kind { STICK, BUTTON, TRIGGER }
 
     class Control(
         val id: String,
         val label: String,
+        val caption: String,   // game action shown next to the label, e.g. USE
         val kind: Kind,
-        val mask: Int,
+        val mask: Int,         // XInput button bit, 0 for sticks and triggers
+        val trigger: Int,      // 0 = none, 1 = LT, 2 = RT
         val defX: Float,
         val defY: Float,
         val defDp: Float
@@ -38,23 +40,32 @@ class TouchControlsView(context: Context) : View(context) {
         var stickY = 0f
     }
 
-    /** Called with (buttons, lx, ly, rx, ry) whenever anything changes. */
-    var onState: ((Int, Float, Float, Float, Float) -> Unit)? = null
+    /** Called with (buttons, lx, ly, rx, ry, lt, rt) whenever anything changes. */
+    var onState: ((Int, Float, Float, Float, Float, Int, Int) -> Unit)? = null
     /** Called once per button press so the activity can play haptics. */
     var onPress: (() -> Unit)? = null
 
     private val prefs = context.getSharedPreferences("touch_prefs", Context.MODE_PRIVATE)
     private val density = context.resources.displayMetrics.density
 
+    // Xbox layout: left stick, A/B/X/Y diamond bottom right, LB/RB top corners,
+    // LT/RT below them, small Back/Start at the top middle. The right side away
+    // from the buttons is the look area and drives the right stick.
     val controls: List<Control> = listOf(
-        Control("move", "MOVE", Kind.STICK, 0, 0.15f, 0.70f, 120f),
-        Control("use", "USE", Kind.BUTTON, 0x1000, 0.90f, 0.62f, 64f),      // A
-        Control("nv", "NV", Kind.BUTTON, 0x4000, 0.80f, 0.78f, 64f),        // X night vision
-        Control("run", "RUN", Kind.BUTTON, 0x0040, 0.92f, 0.82f, 64f),      // left thumb
-        Control("crouch", "CRCH", Kind.BUTTON, 0x2000, 0.70f, 0.86f, 56f),  // B
-        Control("leanl", "LEAN L", Kind.BUTTON, 0x0100, 0.06f, 0.36f, 52f), // LB
-        Control("leanr", "LEAN R", Kind.BUTTON, 0x0200, 0.94f, 0.36f, 52f), // RB
-        Control("pause", "II", Kind.BUTTON, 0x0010, 0.50f, 0.09f, 44f)      // Start
+        Control("move", "MOVE", "", Kind.STICK, 0, 0, 0.16f, 0.72f, 140f),
+
+        Control("a", "A", "USE", Kind.BUTTON, 0x1000, 0, 0.865f, 0.895f, 62f),
+        Control("b", "B", "CRCH", Kind.BUTTON, 0x2000, 0, 0.940f, 0.795f, 62f),
+        Control("x", "X", "NV", Kind.BUTTON, 0x4000, 0, 0.790f, 0.795f, 62f),
+        Control("y", "Y", "RUN", Kind.BUTTON, 0x8000, 0, 0.865f, 0.695f, 62f),
+
+        Control("lb", "LB", "LEAN", Kind.BUTTON, 0x0100, 0, 0.08f, 0.10f, 54f),
+        Control("rb", "RB", "LEAN", Kind.BUTTON, 0x0200, 0, 0.92f, 0.10f, 54f),
+        Control("lt", "LT", "", Kind.TRIGGER, 0, 1, 0.08f, 0.235f, 54f),
+        Control("rt", "RT", "", Kind.TRIGGER, 0, 2, 0.92f, 0.235f, 54f),
+
+        Control("back", "BACK", "", Kind.BUTTON, 0x0020, 0, 0.455f, 0.06f, 34f),
+        Control("start", "START", "", Kind.BUTTON, 0x0010, 0, 0.545f, 0.06f, 34f)
     )
 
     var opacity = 0.5f
@@ -176,9 +187,26 @@ class TouchControlsView(context: Context) : View(context) {
                 fill.color = Color.argb(((if (c.pressed) 0.75f else 0.40f) * a * 255).toInt(), 255, 255, 255)
                 canvas.drawCircle(x + c.stickX * (r - kr), y - c.stickY * (r - kr), kr, fill)
             } else {
+                text.textAlign = Paint.Align.CENTER
                 text.color = Color.argb(max(60, (a * 255).toInt()), 255, 255, 255)
-                text.textSize = min(15f * density, r * 0.62f)
+                text.textSize = min(18f * density, r * 0.80f)
                 canvas.drawText(c.label, x, y + text.textSize * 0.35f, text)
+
+                if (c.caption.isNotEmpty()) {
+                    text.textSize = min(11f * density, r * 0.45f)
+                    val baseline = y + text.textSize * 0.35f
+                    if (x > width * 0.75f) {
+                        // Keep the caption on screen: put it left of the button.
+                        text.textAlign = Paint.Align.RIGHT
+                        canvas.drawText(c.caption, x - r - 6f * density, baseline, text)
+                    } else if (x < width * 0.25f) {
+                        text.textAlign = Paint.Align.LEFT
+                        canvas.drawText(c.caption, x + r + 6f * density, baseline, text)
+                    } else {
+                        canvas.drawText(c.caption, x, y + r + 14f * density, text)
+                    }
+                    text.textAlign = Paint.Align.CENTER
+                }
             }
         }
         if (editMode) {
@@ -292,14 +320,23 @@ class TouchControlsView(context: Context) : View(context) {
         var buttons = 0
         var lx = 0f
         var ly = 0f
+        var lt = 0
+        var rt = 0
         for (c in controls) {
-            if (c.kind == Kind.BUTTON && c.pressed) buttons = buttons or c.mask
+            if (!c.pressed) continue
+            when (c.kind) {
+                Kind.BUTTON -> buttons = buttons or c.mask
+                Kind.TRIGGER -> if (c.trigger == 1) lt = 255 else if (c.trigger == 2) rt = 255
+                Kind.STICK -> Unit
+            }
+        }
+        for (c in controls) {
             if (c.kind == Kind.STICK) {
                 lx = c.stickX
                 ly = c.stickY
             }
         }
-        onState?.invoke(buttons, lx, ly, lookX, lookY)
+        onState?.invoke(buttons, lx, ly, lookX, lookY, lt, rt)
     }
 
     private fun editTouch(ev: MotionEvent): Boolean {
