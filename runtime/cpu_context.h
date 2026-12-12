@@ -303,7 +303,7 @@ inline void register_lifted_func(uint64_t va, LiftedFunc fn) noexcept {
 
 }  // namespace outlast
 
-extern "C" void outlast_report_dispatch_miss(uint64_t target_va) __attribute__((weak));
+extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va) __attribute__((weak));
 
 namespace outlast {
 
@@ -312,7 +312,7 @@ inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept
         return true;
     }
     if (outlast_report_dispatch_miss) {
-        outlast_report_dispatch_miss(target_va);
+        outlast_report_dispatch_miss(target_va, (ctx != nullptr && ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0ULL);
     }
     if (ctx != nullptr) {
         ctx->rsp += 8;

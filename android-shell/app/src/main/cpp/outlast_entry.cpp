@@ -419,14 +419,14 @@ extern "C" void outlast_write_iat_trace_line(const char* line) noexcept {
     }
 }
 
-extern "C" void outlast_report_dispatch_miss(uint64_t target_va) {
+extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va) {
     static std::atomic<int> reported{0};
     if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) {
         return;
     }
     char line[96];
-    std::snprintf(line, sizeof(line), "[MISSED CALL] target=0x%llx",
-                  static_cast<unsigned long long>(target_va));
+    std::snprintf(line, sizeof(line), "[MISSED CALL] target=0x%llx from=0x%llx",
+                  static_cast<unsigned long long>(target_va), static_cast<unsigned long long>(ret_va));
     write_iat_trace_line(line);
 }
 

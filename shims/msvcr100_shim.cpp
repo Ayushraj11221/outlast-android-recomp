@@ -184,6 +184,22 @@ void CxxThrowException(CPUContext* ctx) noexcept {
     trace_shim_msg("_CxxThrowException",
                    "object=" + std::to_string(ctx->rcx) + " typeinfo=" + std::to_string(ctx->rdx) +
                        " from=" + std::to_string(mem_read<uint64_t>(ctx->rsp)));
+    // Guest call chain: stack words that look like return addresses (preceded by a call instruction).
+    std::string chain;
+    int found = 0;
+    for (uint64_t i = 0; i < 1024 && found < 40; ++i) {
+        const uint64_t v = mem_read<uint64_t>(ctx->rsp + 8 * i);
+        if (v < 0x140001000ULL || v >= 0x142000000ULL) continue;
+        const uint8_t* p = mem_translate(v);
+        if (p == nullptr) continue;
+        if (p[-5] == 0xE8 || (p[-6] == 0xFF && p[-5] == 0x15) || (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10)) {
+            char hex[24];
+            std::snprintf(hex, sizeof(hex), " 0x%llx", static_cast<unsigned long long>(v));
+            chain += hex;
+            ++found;
+        }
+    }
+    trace_shim_msg("ThrowStack", chain);
     std::abort();
 }
 void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
