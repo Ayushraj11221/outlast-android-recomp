@@ -450,6 +450,170 @@ def lift_sse(insn, mnem: str, ops) -> Optional[List[str]]:
             out.append("    }")
             return out
 
+    r = lift_packed_sse(insn, mnem, ops)
+    if r is not None:
+        return r
+
+    return None
+
+
+def _xmm_src(insn, op) -> Optional[List[str]]:
+    """Lines defining `const outlast::XMMReg _s` from an xmm register or memory operand."""
+    if op.type == X86_OP_REG:
+        s = xmm_index(insn.reg_name(op.reg))
+        if s is None:
+            return None
+        return [f"        const outlast::XMMReg _s = ctx->xmm[{s}];"]
+    if op.type == X86_OP_MEM:
+        ea = format_mem_ea(insn, op)
+        n = op.size if op.size in (1, 2, 4, 8, 16) else 16
+        return ["        outlast::XMMReg _s{};",
+                f"        std::memcpy(&_s, outlast::mem_translate({ea}), {n});"]
+    return None
+
+
+_CMP_PRED = {"eq": "a == b", "lt": "a < b", "le": "a <= b", "unord": "(a != a) || (b != b)",
+             "neq": "!(a == b)", "nlt": "!(a < b)", "nle": "!(a <= b)", "ord": "(a == a) && (b == b)"}
+_I32 = ("(f != f || f >= 2147483648.0f || f < -2147483648.0f) ? INT32_MIN : static_cast<int32_t>(f)")
+
+
+def lift_packed_sse(insn, mnem: str, ops) -> Optional[List[str]]:
+    """Packed single-precision SSE and a few misc instructions (generic, source copied first)."""
+    out: List[str] = []
+
+    if mnem in ("prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "cli", "sti", "hlt", "pause", "lfence", "sfence", "mfence"):
+        return out
+    if mnem == "leave":
+        out.append("    ctx->rsp = ctx->rbp; ctx->rbp = outlast::mem_read<uint64_t>(ctx->rsp); ctx->rsp += 8;")
+        return out
+    if mnem == "cld":
+        return ["    ctx->df = 0;"]
+    if mnem == "std":
+        return ["    ctx->df = 1;"]
+    if mnem == "clc":
+        return ["    ctx->cf = 0;"]
+    if mnem == "stc":
+        return ["    ctx->cf = 1;"]
+    if mnem == "cmc":
+        return ["    ctx->cf ^= 1;"]
+    if mnem == "lahf":
+        return ["    { const uint64_t _f = (ctx->sf << 7) | (ctx->zf << 6) | (ctx->pf << 2) | 2ULL | ctx->cf;",
+                "      ctx->rax = (ctx->rax & ~0xFF00ULL) | (_f << 8); }"]
+    if mnem == "sahf":
+        return ["    { const uint64_t _f = (ctx->rax >> 8) & 0xFF; ctx->sf = (_f >> 7) & 1; ctx->zf = (_f >> 6) & 1;",
+                "      ctx->pf = (_f >> 2) & 1; ctx->cf = _f & 1; }"]
+    if mnem == "stmxcsr" and len(ops) == 1 and ops[0].type == X86_OP_MEM:
+        return [f"    outlast::mem_write<uint32_t>({format_mem_ea(insn, ops[0])}, ctx->mxcsr);"]
+    if mnem == "ldmxcsr" and len(ops) == 1 and ops[0].type == X86_OP_MEM:
+        return [f"    ctx->mxcsr = outlast::mem_read<uint32_t>({format_mem_ea(insn, ops[0])});"]
+
+    if len(ops) < 2 or ops[0].type != X86_OP_REG:
+        return None
+    d = xmm_index(insn.reg_name(ops[0].reg))
+
+    # movmskps r32, xmm
+    if mnem == "movmskps" and d is None and ops[1].type == X86_OP_REG:
+        s = xmm_index(insn.reg_name(ops[1].reg))
+        if s is not None:
+            expr = " | ".join(f"((ctx->xmm[{s}].u32[{i}] >> 31) << {i})" for i in range(4))
+            dst = write_op(insn, ops[0], f"static_cast<uint64_t>({expr})")
+            if dst:
+                return [f"    {dst}"]
+        return None
+    if d is None:
+        return None
+
+    def block(body: List[str], src=None) -> List[str]:
+        res = ["    {"]
+        if src is not None:
+            res.extend(src)
+        res.extend(body)
+        res.append("    }")
+        return res
+
+    src = _xmm_src(insn, ops[1]) if ops[1].type in (X86_OP_REG, X86_OP_MEM) else None
+    D = f"ctx->xmm[{d}]"
+
+    ps_arith = {"addps": "a + b", "subps": "a - b", "mulps": "a * b", "divps": "a / b",
+                "minps": "(a < b) ? a : b", "maxps": "(a > b) ? a : b"}
+    if mnem in ps_arith and src:
+        body = [f"        for (int _i = 0; _i < 4; ++_i) {{ const float a = {D}.f32[_i]; const float b = _s.f32[_i]; {D}.f32[_i] = {ps_arith[mnem]}; }}"]
+        return block(body, src)
+
+    if mnem in ("rcpps", "rsqrtps", "sqrtps") and src:
+        e = {"rcpps": "1.0f / _s.f32[_i]", "rsqrtps": "1.0f / std::sqrt(_s.f32[_i])", "sqrtps": "std::sqrt(_s.f32[_i])"}[mnem]
+        return block([f"        for (int _i = 0; _i < 4; ++_i) {D}.f32[_i] = {e};"], src)
+    if mnem in ("rcpss", "rsqrtss") and src:
+        e = "1.0f / _s.f32[0]" if mnem == "rcpss" else "1.0f / std::sqrt(_s.f32[0])"
+        return block([f"        {D}.f32[0] = {e};"], src)
+
+    if mnem == "shufps" and src and len(ops) == 3 and ops[2].type == X86_OP_IMM:
+        imm = ops[2].imm & 0xFF
+        body = [f"        const outlast::XMMReg _d = {D};",
+                f"        {D}.f32[0] = _d.f32[{imm & 3}]; {D}.f32[1] = _d.f32[{(imm >> 2) & 3}];",
+                f"        {D}.f32[2] = _s.f32[{(imm >> 4) & 3}]; {D}.f32[3] = _s.f32[{(imm >> 6) & 3}];"]
+        return block(body, src)
+    if mnem in ("unpcklps", "unpckhps") and src:
+        o = 0 if mnem == "unpcklps" else 2
+        body = [f"        const outlast::XMMReg _d = {D};",
+                f"        {D}.f32[0] = _d.f32[{o}]; {D}.f32[1] = _s.f32[{o}]; {D}.f32[2] = _d.f32[{o + 1}]; {D}.f32[3] = _s.f32[{o + 1}];"]
+        return block(body, src)
+    if mnem == "movhlps" and src:
+        return block([f"        {D}.u64[0] = _s.u64[1];"], src)
+    if mnem == "movlhps" and src:
+        return block([f"        {D}.u64[1] = _s.u64[0];"], src)
+
+    m = None
+    if mnem.startswith("cmp") and (mnem.endswith("ps") or mnem.endswith("ss")):
+        pred = mnem[3:-2]
+        if pred in _CMP_PRED:
+            m = pred
+    if m and src:
+        n = 4 if mnem.endswith("ps") else 1
+        body = [f"        for (int _i = 0; _i < {n}; ++_i) {{ const float a = {D}.f32[_i]; const float b = _s.f32[_i];",
+                f"            {D}.u32[_i] = ({_CMP_PRED[m]}) ? 0xFFFFFFFFU : 0U; }}"]
+        return block(body, src)
+
+    if mnem == "cvtps2pd" and src:
+        return block([f"        const float _a = _s.f32[0], _b = _s.f32[1]; {D}.f64[0] = _a; {D}.f64[1] = _b;"], src)
+    if mnem == "cvtdq2pd" and src:
+        return block([f"        const int32_t _a = static_cast<int32_t>(_s.u32[0]), _b = static_cast<int32_t>(_s.u32[1]); {D}.f64[0] = _a; {D}.f64[1] = _b;"], src)
+    if mnem in ("cvtps2dq", "cvttps2dq") and src:
+        rnd = "std::nearbyint(_s.f32[_i])" if mnem == "cvtps2dq" else "_s.f32[_i]"
+        body = [f"        for (int _i = 0; _i < 4; ++_i) {{ const float f = {rnd}; {D}.u32[_i] = static_cast<uint32_t>({_I32}); }}"]
+        return block(body, src)
+
+    if mnem in ("punpcklbw", "punpcklwd") and src:
+        if mnem == "punpcklbw":
+            body = [f"        const outlast::XMMReg _d = {D};",
+                    f"        for (int _i = 0; _i < 8; ++_i) {{ {D}.u8[2*_i] = _d.u8[_i]; {D}.u8[2*_i+1] = _s.u8[_i]; }}"]
+        else:
+            body = [f"        const outlast::XMMReg _d = {D};",
+                    f"        for (int _i = 0; _i < 4; ++_i) {{ {D}.u16[2*_i] = _d.u16[_i]; {D}.u16[2*_i+1] = _s.u16[_i]; }}"]
+        return block(body, src)
+    if mnem == "packssdw" and src:
+        sat = "static_cast<uint16_t>(static_cast<int16_t>(v > 32767 ? 32767 : (v < -32768 ? -32768 : v)))"
+        body = [f"        const outlast::XMMReg _d = {D};",
+                "        for (int _i = 0; _i < 4; ++_i) { int32_t v = static_cast<int32_t>(_d.u32[_i]); "
+                f"{D}.u16[_i] = {sat}; v = static_cast<int32_t>(_s.u32[_i]); {D}.u16[4+_i] = {sat}; }}"]
+        return block(body, src)
+    if mnem in ("pslld", "psrld", "psrad") and len(ops) == 2:
+        if ops[1].type == X86_OP_IMM:
+            cnt = f"{ops[1].imm & 0xFF}U"
+            pre = None
+        else:
+            pre = _xmm_src(insn, ops[1])
+            cnt = "(_s.u64[0] > 255 ? 255U : static_cast<unsigned>(_s.u64[0]))"
+        if mnem == "pslld":
+            e = f"(_c > 31 ? 0U : ({D}.u32[_i] << _c))"
+        elif mnem == "psrld":
+            e = f"(_c > 31 ? 0U : ({D}.u32[_i] >> _c))"
+        else:
+            e = f"static_cast<uint32_t>(static_cast<int32_t>({D}.u32[_i]) >> (_c > 31 ? 31 : _c))"
+        body = [f"        const unsigned _c = {cnt};",
+                f"        for (int _i = 0; _i < 4; ++_i) {D}.u32[_i] = {e};"]
+        return block(body, pre)
+
     return None
 
 

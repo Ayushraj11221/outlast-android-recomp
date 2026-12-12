@@ -103,3 +103,6 @@ PHASE 2 TODO (lifter): emit catch funclets as callable fns; per-function resume 
 
 ## EH phase 1b: run_unwind_actions (merged, not hooked in yet)
 - Caveat for phase 2: funclets are called via dispatch, so before each call push a return address (rsp-=8, write sentinel) and set rdx=establisher; do not reuse regs_at_frame.rsp directly or the funclet's `ret` pops the wrong slot. Place the call frame below the deepest live frame.
+
+## Lifter: packed SSE was unlifted (fixed)
+- CI unlifted report showed ~38k skipped instructions (mulps/shufps/addps/cvtps2pd/rsqrtss/...). They executed as no-ops => broken vector/matrix math. Now lifted by lift_packed_sse (+leave, lahf/sahf, cld/std/clc/stc/cmc, prefetch, ldmxcsr/stmxcsr). Still unlifted (rare): x87 (fadd/fld/fist...), string scas/lods/stos variants without rep, cmpsb/cmpsd string, cpuid, rcl, in/out, retf, a few 'mov' forms. Recheck unlifted report after next CI.
