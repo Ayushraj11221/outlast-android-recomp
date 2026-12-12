@@ -11,6 +11,91 @@ namespace {
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
 void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
 
+// ---------------------------------------------------------------------------
+// Fake DirectInput8: one object type for IDirectInput8 and IDirectInputDevice8.
+// Every method returns DI_OK; devices report "no buffered data" and a zeroed state.
+// Input from the touch controls will be wired into GetDeviceState/GetDeviceData later.
+// ---------------------------------------------------------------------------
+struct FakeDiVtbl {
+    uint64_t methods[64]{};
+};
+struct FakeDiObject {
+    const FakeDiVtbl* vtbl = nullptr;
+    uint32_t ref_count = 1;
+};
+
+template <LiftedFunc Fn>
+void di_thunk(CPUContext* ctx) noexcept {
+    Fn(ctx);
+    ctx->rsp += 8;  // called through the dispatch table: pop the caller's return address
+}
+template <LiftedFunc Fn>
+uint64_t di_method() noexcept {
+    const uint64_t va = reinterpret_cast<uint64_t>(&di_thunk<Fn>);
+    register_lifted_func(va, &di_thunk<Fn>);
+    return va;
+}
+
+FakeDiObject g_fake_di_device;
+FakeDiObject g_fake_di;
+
+void di_ok(CPUContext* ctx) noexcept { ctx->rax = 0; }
+void di_query_interface(CPUContext* ctx) noexcept {
+    if (ctx->r8 != 0) {
+        mem_write<uint64_t>(ctx->r8, ctx->rcx);
+    }
+    ctx->rax = 0;
+}
+void di_add_ref(CPUContext* ctx) noexcept { ctx->rax = 2; }
+void di_release(CPUContext* ctx) noexcept { ctx->rax = 1; }
+// IDirectInput8::CreateDevice(this, rguid, ppDevice, punkOuter)
+void di_create_device(CPUContext* ctx) noexcept {
+    if (ctx->r8 != 0) {
+        mem_write<uint64_t>(ctx->r8, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_fake_di_device)));
+    }
+    ctx->rax = 0;
+}
+// IDirectInputDevice8::GetDeviceState(this, cbData, lpvData): all keys/buttons up
+void di_get_device_state(CPUContext* ctx) noexcept {
+    const uint64_t size = ctx->rdx & 0xFFFFU;
+    for (uint64_t i = 0; ctx->r8 != 0 && i < size; ++i) {
+        mem_write<uint8_t>(ctx->r8 + i, 0);
+    }
+    ctx->rax = 0;
+}
+// IDirectInputDevice8::GetDeviceData(this, cbObjectData, rgdod, pdwInOut, flags): no events
+void di_get_device_data(CPUContext* ctx) noexcept {
+    if (ctx->r9 != 0) {
+        mem_write<uint32_t>(ctx->r9, 0);
+    }
+    ctx->rax = 0;
+}
+
+const FakeDiVtbl& di_vtbl() noexcept {
+    static const FakeDiVtbl v = []() {
+        FakeDiVtbl t{};
+        for (auto& m : t.methods) m = di_method<&di_ok>();
+        t.methods[0] = di_method<&di_query_interface>();
+        t.methods[1] = di_method<&di_add_ref>();
+        t.methods[2] = di_method<&di_release>();
+        t.methods[3] = di_method<&di_create_device>();  // IDirectInput8::CreateDevice
+        t.methods[9] = di_method<&di_get_device_state>();  // IDirectInputDevice8::GetDeviceState
+        t.methods[10] = di_method<&di_get_device_data>();  // IDirectInputDevice8::GetDeviceData
+        return t;
+    }();
+    return v;
+}
+
+// DirectInput8Create(hinst, version, riid, ppvOut, punkOuter): IAT shim, no return pop
+void dinput8_create(CPUContext* ctx) noexcept {
+    g_fake_di.vtbl = &di_vtbl();
+    g_fake_di_device.vtbl = &di_vtbl();
+    if (ctx->r9 != 0) {
+        mem_write<uint64_t>(ctx->r9, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_fake_di)));
+    }
+    ctx->rax = 0;
+}
+
 void winmm_timeGetTime(CPUContext* ctx) noexcept {
     struct timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -96,7 +181,7 @@ void register_win32_misc_shims() {
     register_shim("PSAPI.DLL", "GetPerformanceInfo", &stub_one);
     register_shim("PSAPI.DLL", "GetProcessMemoryInfo", &stub_one);
     register_shim("FAULTREP.DLL", "ReportFault", &stub_zero);
-    register_shim("DINPUT8.DLL", "DirectInput8Create", &stub_zero);
+    register_shim("DINPUT8.DLL", "DirectInput8Create", &dinput8_create);
     register_shim("IPHLPAPI.DLL", "GetAdaptersInfo", &stub_zero);
 
     // DBGHELP.DLL (12)

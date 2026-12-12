@@ -85,3 +85,9 @@ Not tested locally (no capstone) - CI is the first run. If CI fails look at lift
 - Crash now: sub_140bfc640 (vertex declaration creation) because every IDirect3DDevice9::Create* returns S_OK without writing the out-pointer -> engine holds NULL objects. FIX IN PROGRESS: real COM resource objects (D3D9 resource objects task for DeepSeek).
 - GFx/Scaleform flood: "Error: Too few parameters for Object.registerClass (0)" - ActionScript native call sees 0 args. Probably a lifter/ABI issue in GFx native fn arg count. TODO investigate.
 - Device pointer field at [obj+0xc] (packed struct, ppDevice=...834) is read back as 0 at 0x140bfe668 (GetBackBuffer-like call). Check after objects exist.
+
+## 2026-12-12 23:10 first run without crash
+- Game now runs minutes: D3D9 device, textures, vertex buffers/decls created, Clear(0x00000000) x5 -> screen black. Then spun at 100% CPU.
+- Spin causes: (1) DirectInput8Create returned 0 with no object -> NULL IDirectInputDevice8 polled in a loop at 0x140c45178 (GetDeviceData, rdx=0x18=sizeof(DIDEVICEOBJECTDATA)). Now a fake DInput8 (all DI_OK, no events, zeroed state). TODO: feed touch/gamepad look+buttons into GetDeviceState/GetDeviceData. (2) GetMessageW returned instantly (12M calls/s). Now sleeps 4 ms, returns WM_NULL.
+- Still unshimmed: SteamAPI_* (game says "Steamworks is disabled" - ok), UI script flood "Too few parameters for Object.registerClass".
+- Still no SetStreamSource/DrawPrimitive/shaders translation (all S_OK stubs).

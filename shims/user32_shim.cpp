@@ -1,5 +1,7 @@
 #include "shim_registry.h"
 
+#include <time.h>
+
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -78,6 +80,14 @@ void GetMessageW(CPUContext* ctx) noexcept {
     if (g_quit_requested.load(std::memory_order_relaxed)) {
         ctx->rax = 0;
         return;
+    }
+    // Real GetMessage blocks until a message arrives. We have no message source yet, so
+    // wait a few ms and hand back WM_NULL; otherwise message loops spin at 100% CPU.
+    struct timespec ts{0, 4 * 1000 * 1000};
+    ::nanosleep(&ts, nullptr);
+    if (ctx->rcx != 0) {
+        mem_write<uint64_t>(ctx->rcx + 0, 0);   // hwnd
+        mem_write<uint32_t>(ctx->rcx + 8, 0);   // message = WM_NULL
     }
     ctx->rax = 1;
 }
