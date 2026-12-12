@@ -32,3 +32,24 @@ Large groups of SSE (mulps, shufps, addps, ...) were reported as unlifted. Re-ru
 - New diagnostics: `[FileNotFound]` lines show which file or path failed to open (first 60).
 - D3D9 (placeholder): IDirect3D9 now answers adapter/format/caps queries (everything "supported", MSAA off); all unimplemented D3D9 and device methods return S_OK. Real rendering still TODO (DXVK/Turnip). CheckDeviceFormat requests are traced as `[D3D9.CheckDeviceFormat]`.
 - OpenEventW: always "not found". KNOWN BUG to chase: UE3 ini parsing of InputAliases / ConfiguredAxisEmulationDefinitions fails ("Missing closing parenthesis", strings run together). Probably a CRT shim (wcsncpy/wcschr/etc.) or lifter bug. Not blocking the menu, but breaks input mapping.
+
+## TODO / known issues (kept up to date, newest first)
+Status as of 2026-12-12: game boots, loads configs and packages, survives for minutes. Blocked at `Failed to find object 'Class None'` (likely fixed by the jump-table fix, unverified).
+
+| # | Issue | Priority | Notes |
+|---|---|---|---|
+| 1 | Verify jump-table fix (723-case switch at 0x140b60c60) removed the ~50 MISSED CALLs and the `Class None` error | P0 | next log |
+| 2 | Real C++ exceptions: `_CxxThrowException` logs and aborts | P0 | UE3 uses them; needs unwind + catch lookup (.pdata/handler data) |
+| 3 | MISSED CALLs at host-looking addresses 0x77beb5c000, 0x77c1600000 and target 0x0 | P0 | bad object pointer from a COM/D3D9 call? find the caller |
+| 4 | D3D9 is a placeholder (device methods return S_OK; nothing is drawn) | P0 for the menu picture | write our own D3D9 on Vulkan: device, textures, buffers, state, draw. Stage 1 = clear colour, stage 2 = textures, stage 3 = shader translator |
+| 5 | D3D9 shader translator (SM3 bytecode to SPIR-V) | P0 for the menu picture | biggest single piece. RefShaderCache has the shaders |
+| 6 | Ini parsing bug: InputAliases / ConfiguredAxisEmulationDefinitions garbled ("Missing closing parenthesis") | P1 | suspect a CRT string shim or lifter bug (wcsncpy/wcschr/wcsstr family). Breaks input mapping |
+| 7 | Package loading speed (48 MB RefShaderCache, 64 MB OLGame.upk through lifted code) | P1 | check `[BUSY]` / `[ReadProgress]` lines; optimise hot loops (memcpy/zlib/LZO) |
+| 8 | PhysX is fake (NxCreatePhysicsSDK, NxGetCookingLib, NxCreateExtension) | P1 | real physics needed to play, not for the menu |
+| 9 | Audio (Wwise/AkAudio), game runs with -nosound | P2 | |
+| 10 | Input: XInput shim exists; touch controls built, untested in game | P2 | LEAN R not visible in the first screenshot, label fit and button overlap to tidy |
+| 11 | Unshimmed: FindResourceW, SteamAPI_Init, SteamGameServer_Init | P2 | Steam returning "failed" is fine offline |
+| 12 | Lifted `lock` prefix is non-atomic | P2 | matters once real threads share data |
+| 13 | SSE instructions not lifted (30k+ mulps/shufps/addps etc.) | P1 | needed for correct maths in rendering/physics |
+| 14 | Performance for 60 fps on Snapdragon 7s Gen 3 | later | thread affinity, flag-liveness elimination, cheaper mem_translate, 720p + upscale |
+| 15 | Hygiene: main repo should go private (artifacts hold lifted game code), debug.keystore committed | later | |
