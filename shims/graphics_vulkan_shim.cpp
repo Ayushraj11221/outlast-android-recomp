@@ -196,7 +196,27 @@ void d3d9_get_device_caps(CPUContext* ctx) noexcept {
         mem_write<uint32_t>(ctx->r9 + 196, 0xFFFE0300U);  // VertexShaderVersion 3.0
         mem_write<uint32_t>(ctx->r9 + 200, 256);          // MaxVertexShaderConst
         mem_write<uint32_t>(ctx->r9 + 204, 0xFFFF0300U);  // PixelShaderVersion 3.0
+        mem_write<uint32_t>(ctx->r9 + 156, 0xFFU);        // VertexProcessingCaps
+        mem_write<uint32_t>(ctx->r9 + 160, 8);            // MaxActiveLights
+        mem_write<uint32_t>(ctx->r9 + 164, 6);            // MaxUserClipPlanes
+        mem_write<uint32_t>(ctx->r9 + 168, 4);            // MaxVertexBlendMatrices
+        mem_write<uint32_t>(ctx->r9 + 236, 0x3FFU);       // DeclTypes: UBYTE4..FLOAT16_4 (the engine builds its vertex-format table from this)
         mem_write<uint32_t>(ctx->r9 + 240, 4);            // NumSimultaneousRTs
+        mem_write<uint32_t>(ctx->r9 + 244, 0x3F00U);      // StretchRectFilterCaps
+        mem_write<uint32_t>(ctx->r9 + 248, 1);            // VS20Caps.Caps
+        mem_write<uint32_t>(ctx->r9 + 252, 24);           // VS20Caps.DynamicFlowControlDepth
+        mem_write<uint32_t>(ctx->r9 + 256, 32);           // VS20Caps.NumTemps
+        mem_write<uint32_t>(ctx->r9 + 260, 4);            // VS20Caps.StaticFlowControlDepth
+        mem_write<uint32_t>(ctx->r9 + 264, 0x1FU);        // PS20Caps.Caps
+        mem_write<uint32_t>(ctx->r9 + 268, 24);           // PS20Caps.DynamicFlowControlDepth
+        mem_write<uint32_t>(ctx->r9 + 272, 32);           // PS20Caps.NumTemps
+        mem_write<uint32_t>(ctx->r9 + 276, 4);            // PS20Caps.StaticFlowControlDepth
+        mem_write<uint32_t>(ctx->r9 + 280, 512);          // PS20Caps.NumInstructionSlots
+        mem_write<uint32_t>(ctx->r9 + 284, 0x3F00U);      // VertexTextureFilterCaps
+        mem_write<uint32_t>(ctx->r9 + 288, 65535);        // MaxVShaderInstructionsExecuted
+        mem_write<uint32_t>(ctx->r9 + 292, 65535);        // MaxPShaderInstructionsExecuted
+        mem_write<uint32_t>(ctx->r9 + 296, 32768);        // MaxVertexShader30InstructionSlots
+        mem_write<uint32_t>(ctx->r9 + 300, 32768);        // MaxPixelShader30InstructionSlots
     }
     ctx->rax = kS_OK;
 }

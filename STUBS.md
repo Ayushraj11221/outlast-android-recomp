@@ -74,3 +74,8 @@ PlatformInterface getters: 0x14029c590 CloudStorage, 0x14029c800 LocalStorage, 0
 We lifted every chunk as its own function, so jumps parent -> chunk became bogus calls (MISSED CALL target mid-function, e.g. 0x140f349e1)
 and garbage state followed (Wwise crash in sub_140f34a80). Fix: read_chained_chunks() merges chunks into the parent's C++ function (labels/gotos).
 Not tested locally (no capstone) - CI is the first run. If CI fails look at lifter/pe_lifter.py lift_function (chunks param).
+
+## 2026-12-12 20:20 D3D9 caps / misc shims
+- D3DCAPS9.DeclTypes (offset 236, NOT 240) was 0 -> engine said "Vertex element type N not supported" (table at 0x141ffd238 filled from caps) and crashed. Now 0x3FF, plus VS/PS20 caps, VertexProcessingCaps.
+- Added trivial shims: SuspendThread, ResumeThread, SetFileAttributesW, FindResourceW, GetFileTime. (Threads are never really suspended - revisit with real render thread.)
+- OPEN: game calls through a NULL D3D device/object (MISSED CALL rcx=0 at 0x140bf7dc2.., 0x140bfc5a8): need [D3D9.*] trace lines to see whether CreateDevice is ever called.

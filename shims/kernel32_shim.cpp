@@ -538,6 +538,18 @@ void OpenEventW(CPUContext* ctx) noexcept {  // no named events exist: "not foun
     ctx->rax = 0;
 }
 
+void SuspendThread(CPUContext* ctx) noexcept { ctx->rax = 0; }  // previous suspend count (threads never really suspend yet)
+void ResumeThread(CPUContext* ctx) noexcept { ctx->rax = 0; }
+void SetFileAttributesW(CPUContext* ctx) noexcept { ctx->rax = 1; }
+void FindResourceW(CPUContext* ctx) noexcept {  // no PE resources: "not found"
+    g_last_error = 1813;
+    ctx->rax = 0;
+}
+void GetFileTime(CPUContext* ctx) noexcept {
+    g_last_error = 6;
+    ctx->rax = 0;
+}
+
 void WriteFile(CPUContext* ctx) noexcept {
     const uint64_t handle_id = ctx->rcx;
     const uint64_t buf_va = ctx->rdx;
@@ -1985,6 +1997,11 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "WaitForSingleObjectEx", &WaitForSingleObject);
     register_shim("KERNEL32.DLL", "WriteFile", &WriteFile);
     register_shim("KERNEL32.DLL", "OpenEventW", &OpenEventW);
+    register_shim("KERNEL32.DLL", "SuspendThread", &SuspendThread);
+    register_shim("KERNEL32.DLL", "ResumeThread", &ResumeThread);
+    register_shim("KERNEL32.DLL", "SetFileAttributesW", &SetFileAttributesW);
+    register_shim("KERNEL32.DLL", "FindResourceW", &FindResourceW);
+    register_shim("KERNEL32.DLL", "GetFileTime", &GetFileTime);
     register_shim("KERNEL32.DLL", "CopyFileW", &CopyFileW);
     register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &physx_NxCreateExtension);
     register_shim("KERNEL32.DLL", "SetEvent", &SetEvent);
