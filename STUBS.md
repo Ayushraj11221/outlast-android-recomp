@@ -100,3 +100,6 @@ Not tested locally (no capstone) - CI is the first run. If CI fails look at lift
 Library: find_runtime_function, virtual_unwind (x64 unwind codes v1/v2, chained), find_cxx_catch (FuncInfo/IPtoState/TryBlock/HandlerType matching, destructor unwind actions). Tested vs OLGame.exe: 3 pass. NOT hooked into _CxxThrowException yet.
 Note: font helper 0x140b8b4e0 has 0 try blocks (only unwind actions) => its catch is higher up the stack.
 PHASE 2 TODO (lifter): emit catch funclets as callable fns; per-function resume labels; host try/catch in lifted fns; call unwind_actions funclets (rdx=establisher) and the catch funclet (returns resume address in rax); restore regs_at_frame/rsp.
+
+## EH phase 1b: run_unwind_actions (merged, not hooked in yet)
+- Caveat for phase 2: funclets are called via dispatch, so before each call push a return address (rsp-=8, write sentinel) and set rdx=establisher; do not reuse regs_at_frame.rsp directly or the funclet's `ret` pops the wrong slot. Place the call frame below the deepest live frame.
