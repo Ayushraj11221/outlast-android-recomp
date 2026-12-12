@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -65,6 +66,14 @@ public:
     // Optimization 3: Unlocked 120Hz swapchain presentation + VkTimelineSemaphore triple-buffering.
     bool begin_frame(uint32_t& out_image_index) noexcept;
     bool present_frame(uint32_t image_index) noexcept;
+
+    // Clear colour requested by the guest (IDirect3DDevice9::Clear). D3DCOLOR is 0xAARRGGBB.
+    // Once set, present_frame() clears the swapchain image with this RGB instead of the
+    // built-in night-vision pulse. Safe to call from any thread.
+    void set_clear_color(uint32_t d3dcolor) noexcept;
+    bool has_clear_color() const noexcept {
+        return clear_color_set_.load(std::memory_order_relaxed);
+    }
     uint64_t advance_timeline() noexcept;
     bool wait_timeline(uint64_t value, uint64_t timeout_ns = 1'000'000'000ULL) noexcept;
 
@@ -123,6 +132,9 @@ private:
     uint64_t timeline_value_ = 0;
     uint64_t presented_frames_ = 0;
     uint32_t frame_slot_ = 0;
+
+    std::atomic<uint32_t> clear_color_{0};
+    std::atomic<bool> clear_color_set_{false};
 
     VkPhysicalDeviceMemoryProperties mem_props_{};
 };

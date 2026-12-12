@@ -38,6 +38,11 @@ AdrenoVulkanBackend::~AdrenoVulkanBackend() {
     shutdown();
 }
 
+void AdrenoVulkanBackend::set_clear_color(uint32_t d3dcolor) noexcept {
+    clear_color_.store(d3dcolor, std::memory_order_relaxed);
+    clear_color_set_.store(true, std::memory_order_relaxed);
+}
+
 uint32_t AdrenoVulkanBackend::find_memory_type(
     uint32_t type_filter,
     VkMemoryPropertyFlags preferred,
@@ -681,13 +686,22 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          0, nullptr, 0, nullptr, 1, &to_clear);
 
-    // Subtle night-vision green pulse on the clear color so visible Vulkan frames are verifiable.
-    const float pulse = 0.04f + 0.03f * std::sin(static_cast<float>(presented_frames_) * 0.04f);
     VkClearColorValue clear_val{};
-    clear_val.float32[0] = 0.01f;
-    clear_val.float32[1] = pulse;
-    clear_val.float32[2] = 0.02f;
-    clear_val.float32[3] = 1.0f;
+    if (clear_color_set_.load(std::memory_order_relaxed)) {
+        // Use the colour the guest passed to IDirect3DDevice9::Clear (D3DCOLOR 0xAARRGGBB).
+        const uint32_t c = clear_color_.load(std::memory_order_relaxed);
+        clear_val.float32[0] = static_cast<float>((c >> 16) & 0xFFU) / 255.0f;
+        clear_val.float32[1] = static_cast<float>((c >> 8) & 0xFFU) / 255.0f;
+        clear_val.float32[2] = static_cast<float>(c & 0xFFU) / 255.0f;
+        clear_val.float32[3] = 1.0f;
+    } else {
+        // Subtle night-vision green pulse on the clear color so visible Vulkan frames are verifiable.
+        const float pulse = 0.04f + 0.03f * std::sin(static_cast<float>(presented_frames_) * 0.04f);
+        clear_val.float32[0] = 0.01f;
+        clear_val.float32[1] = pulse;
+        clear_val.float32[2] = 0.02f;
+        clear_val.float32[3] = 1.0f;
+    }
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_val, 1, &range);
 

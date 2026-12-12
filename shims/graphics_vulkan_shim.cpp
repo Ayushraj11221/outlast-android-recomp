@@ -202,10 +202,7 @@ void d3d9_get_device_caps(CPUContext* ctx) noexcept {
 }
 
 // Last colour the guest passed to IDirect3DDevice9::Clear, as D3DCOLOR (0xAARRGGBB).
-// TODO: no backend hook exists yet for the clear colour. AdrenoVulkanBackend::present_frame()
-// hardcodes its night-vision green/black pulse ("Subtle night-vision green pulse" in
-// shims/dxvk_adreno_backend.cpp), so for now we only store the value and trace it. Add a
-// AdrenoVulkanBackend::set_clear_color(uint32_t) setter to show this colour instead.
+// d3d9_device_clear() forwards it to the Vulkan backend, which uses it as the present clear.
 std::atomic<uint32_t> g_d3d9_clear_color{0xFF000000U};
 
 void d3d9_device_begin_scene(CPUContext* ctx) noexcept {
@@ -225,6 +222,7 @@ void d3d9_device_end_scene(CPUContext* ctx) noexcept {
 void d3d9_device_clear(CPUContext* ctx) noexcept {
     const uint32_t color = (ctx->rsp != 0) ? mem_read<uint32_t>(ctx->rsp + 0x28) : 0U;
     g_d3d9_clear_color.store(color, std::memory_order_relaxed);
+    AdrenoVulkanBackend::instance().set_clear_color(color);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 5) {
         char line[112];
