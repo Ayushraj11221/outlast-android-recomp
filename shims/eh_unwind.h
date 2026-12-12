@@ -8,6 +8,10 @@
 #include <vector>
 
 namespace outlast {
+
+// Declared here so this header stays free of mmap and platform includes.
+struct alignas(64) CPUContext;
+
 namespace eh {
 
 // Memory access to the guest image. va is an absolute guest address.
@@ -64,6 +68,14 @@ bool virtual_unwind(const Memory& mem, const Regs& in, Regs& out,
 // _CxxThrowException; at_throw.r[4] is rsp after that return.
 CatchResult find_cxx_catch(const Memory& mem, const Regs& at_throw,
                            uint64_t throw_info_va, uint64_t exception_object);
+
+// Run the cleanup funclets of res.unwind_actions, from the newest action to
+// the oldest one (that is the order MSVC uses). Each funclet is called
+// through outlast::g_func_table with rdx = the establisher frame of that
+// action. After each call the registers are restored from res.regs_at_frame.
+// A funclet that is not in the dispatch table is skipped. ctx must not be
+// null; a null ctx is a no-op.
+void run_unwind_actions(CatchResult& res, CPUContext* ctx);
 
 }  // namespace eh
 }  // namespace outlast

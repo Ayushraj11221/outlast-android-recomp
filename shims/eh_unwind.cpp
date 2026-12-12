@@ -1,6 +1,8 @@
 // Windows x64 exception unwinder (plain C++17). No Win32/Android calls.
 #include "eh_unwind.h"
 
+#include "../runtime/cpu_context.h"
+
 namespace outlast {
 namespace eh {
 namespace {
@@ -357,6 +359,28 @@ void add_actions(const Memory& m, const FuncInfoRec& f, int32_t state,
   }
 }
 
+// Copy one guest register state into the lifted-function context.
+void restore_regs(CPUContext& c, const Regs& r) {
+  c.rax = r.r[0];
+  c.rcx = r.r[1];
+  c.rdx = r.r[2];
+  c.rbx = r.r[3];
+  c.rsp = r.r[4];
+  c.rbp = r.r[5];
+  c.rsi = r.r[6];
+  c.rdi = r.r[7];
+  c.r8 = r.r[8];
+  c.r9 = r.r[9];
+  c.r10 = r.r[10];
+  c.r11 = r.r[11];
+  c.r12 = r.r[12];
+  c.r13 = r.r[13];
+  c.r14 = r.r[14];
+  c.r15 = r.r[15];
+  c.rip = r.rip;
+  for (int i = 0; i < 16; ++i) c.xmm[i].u64[0] = r.xmm_lo[i];
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- public
@@ -525,6 +549,19 @@ CatchResult find_cxx_catch(const Memory& mem, const Regs& at_throw,
     cur = next;
   }
   return res;
+}
+
+void run_unwind_actions(CatchResult& res, CPUContext* ctx) {
+  if (ctx == nullptr) return;
+  // add_actions() fills the list while it walks the unwind map from the state
+  // at the throw site down to the target state, so the newest action (the one
+  // closest to the throw) is first. Walk the list in that order.
+  for (size_t k = 0; k < res.unwind_actions.size(); ++k) {
+    const UnwindAction& a = res.unwind_actions[k];
+    ctx->rdx = a.establisher;
+    (void)g_func_table.dispatch(a.funclet_va, ctx);
+    restore_regs(*ctx, res.regs_at_frame);
+  }
 }
 
 }  // namespace eh

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../../shims/eh_unwind.h"
+#include "../../runtime/cpu_context.h"
 
 namespace {
 
@@ -174,6 +175,32 @@ void report(const char* name, bool ok) {
     ++g_fail;
   }
 }
+
+// ---- fake funclets for the run_unwind_actions test
+struct FuncletLog {
+  int count = 0;
+  int order[8] = {};
+  uint64_t rdx[8] = {};
+};
+
+FuncletLog g_log;
+
+void fake_funclet(int id, outlast::CPUContext* ctx) {
+  if (g_log.count < 8) {
+    g_log.order[g_log.count] = id;
+    g_log.rdx[g_log.count] = ctx->rdx;
+  }
+  ++g_log.count;
+  // Clobber state that run_unwind_actions must undo.
+  ctx->rax = 0xDEAD0000ull + (uint64_t)id;
+  ctx->rsp -= 0x40;
+  ctx->rip = 0;
+  ctx->xmm[3].u64[0] = 0xBADC0FFEEull;
+}
+
+void fake_funclet_0(outlast::CPUContext* c) { fake_funclet(0, c); }
+void fake_funclet_1(outlast::CPUContext* c) { fake_funclet(1, c); }
+void fake_funclet_2(outlast::CPUContext* c) { fake_funclet(2, c); }
 
 }  // namespace
 
@@ -355,6 +382,65 @@ int main(int argc, char** argv) {
     }
   }
   report("Test 3", t3);
+
+  // ---- test 4: run_unwind_actions with fake funclets
+  printf("\nTest 4: run_unwind_actions with fake funclets\n");
+  const uint64_t kFuncletBase = 0x140f0000000ull;
+  outlast::g_func_table.register_func(kFuncletBase + 0x00, &fake_funclet_0);
+  outlast::g_func_table.register_func(kFuncletBase + 0x10, &fake_funclet_1);
+  outlast::g_func_table.register_func(kFuncletBase + 0x20, &fake_funclet_2);
+
+  CatchResult cr;
+  cr.found = true;
+  for (int i = 0; i < 3; ++i) {
+    outlast::eh::UnwindAction a;
+    a.funclet_va = kFuncletBase + (uint64_t)i * 0x10;
+    a.establisher = 0x7ff000001000ull + (uint64_t)i * 0x80;
+    cr.unwind_actions.push_back(a);
+  }
+  for (int i = 0; i < 16; ++i) {
+    cr.regs_at_frame.r[i] = 0x2222000000000000ull + (uint64_t)i;
+  }
+  cr.regs_at_frame.xmm_lo[3] = 0x5151515151515151ull;
+  cr.regs_at_frame.rip = 0x14000abc0ull;
+
+  outlast::CPUContext ctx;
+  ctx.rdx = 0;
+  ctx.rsp = 0x7ff000009000ull;
+
+  outlast::eh::run_unwind_actions(cr, &ctx);
+  printf("  calls=%d order=%d,%d,%d\n", g_log.count, g_log.order[0],
+         g_log.order[1], g_log.order[2]);
+  printf("  rax=0x%llx rsp=0x%llx rip=0x%llx xmm3=0x%llx\n",
+         (unsigned long long)ctx.rax, (unsigned long long)ctx.rsp,
+         (unsigned long long)ctx.rip,
+         (unsigned long long)ctx.xmm[3].u64[0]);
+
+  bool t4 = g_log.count == 3;
+  t4 = t4 && g_log.order[0] == 0 && g_log.order[1] == 1 && g_log.order[2] == 2;
+  for (int i = 0; i < 3; ++i) {
+    if (g_log.rdx[i] != cr.unwind_actions[(size_t)i].establisher) {
+      printf("  funclet %d got rdx=0x%llx, expected 0x%llx\n", i,
+             (unsigned long long)g_log.rdx[i],
+             (unsigned long long)cr.unwind_actions[(size_t)i].establisher);
+      t4 = false;
+    }
+  }
+  if (ctx.rax != cr.regs_at_frame.r[0] || ctx.rsp != cr.regs_at_frame.r[4] ||
+      ctx.rip != cr.regs_at_frame.rip ||
+      ctx.xmm[3].u64[0] != cr.regs_at_frame.xmm_lo[3]) {
+    printf("  registers were not restored\n");
+    t4 = false;
+  }
+
+  // A null context must do nothing.
+  g_log.count = 0;
+  outlast::eh::run_unwind_actions(cr, nullptr);
+  if (g_log.count != 0) {
+    printf("  null context still ran %d funclet(s)\n", g_log.count);
+    t4 = false;
+  }
+  report("Test 4", t4);
 
   printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
