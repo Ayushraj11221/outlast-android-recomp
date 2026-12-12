@@ -247,8 +247,16 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
 
     // Out parameter ppReturnedDeviceInterface is on stack at [rsp + 0x38] in Win64 ABI (arg 7)
     const uint64_t out_ptr_va = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x38) : 0;
+    const uint64_t dev_va = reinterpret_cast<uint64_t>(&g_d3d9_device);
     if (out_ptr_va != 0) {
-        mem_write<uint64_t>(out_ptr_va, reinterpret_cast<uint64_t>(&g_d3d9_device));
+        mem_write<uint64_t>(out_ptr_va, dev_va);
+    }
+    {
+        char line[128];
+        std::snprintf(line, sizeof(line), "ppDevice=0x%llx dev=0x%llx",
+                      static_cast<unsigned long long>(out_ptr_va),
+                      static_cast<unsigned long long>(dev_va));
+        trace_shim_msg("D3D9.CreateDevice", line);
     }
     ctx->rax = kS_OK;
 }

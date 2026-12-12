@@ -419,14 +419,50 @@ extern "C" void outlast_write_iat_trace_line(const char* line) noexcept {
     }
 }
 
-extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va) {
-    static std::atomic<int> reported{0};
-    if (reported.fetch_add(1, std::memory_order_relaxed) >= 60) {
+extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va,
+                                             uint64_t rcx_va, uint64_t rdx_va) {
+    // Group misses by (target, from) so one broken vtable slot costs one line, not thousands.
+    struct MissPair {
+        uint64_t target;
+        uint64_t from;
+        uint32_t count;
+    };
+    static constexpr int kMaxPairs = 100;
+    static MissPair pairs[kMaxPairs];
+    static std::atomic<int> unique_pairs{0};
+    static std::mutex miss_mutex;
+
+    uint32_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(miss_mutex);
+        int idx = -1;
+        const int n = unique_pairs.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; ++i) {
+            if (pairs[i].target == target_va && pairs[i].from == ret_va) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            if (n >= kMaxPairs) {
+                return;
+            }
+            idx = n;
+            pairs[idx] = MissPair{target_va, ret_va, 0};
+            unique_pairs.store(n + 1, std::memory_order_relaxed);
+        }
+        count = ++pairs[idx].count;
+    }
+
+    if ((count & (count - 1)) != 0) {  // print on 1, 2, 4, 8, ... occurrences only
         return;
     }
-    char line[96];
-    std::snprintf(line, sizeof(line), "[MISSED CALL] target=0x%llx from=0x%llx",
-                  static_cast<unsigned long long>(target_va), static_cast<unsigned long long>(ret_va));
+    char line[176];
+    std::snprintf(line, sizeof(line),
+                  "[MISSED CALL] target=0x%llx from=0x%llx rcx=0x%llx rdx=0x%llx x%u",
+                  static_cast<unsigned long long>(target_va), static_cast<unsigned long long>(ret_va),
+                  static_cast<unsigned long long>(rcx_va), static_cast<unsigned long long>(rdx_va),
+                  count);
     write_iat_trace_line(line);
 }
 

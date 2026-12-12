@@ -1266,7 +1266,9 @@ struct DummyNxPhysicsSDK {
     uint64_t* vtable = nullptr;
 };
 
-uint64_t g_dummy_physx_vtbl[64]{};
+// PhysX interfaces have far more than 64 virtual methods; a short table leaves
+// holes that the game calls as null pointers. 512 slots covers every interface we fake.
+uint64_t g_dummy_physx_vtbl[512]{};
 DummyNxPhysicsSDK g_dummy_nx_sdk{};
 std::once_flag g_physx_once;
 
