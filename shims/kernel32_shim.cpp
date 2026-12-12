@@ -483,8 +483,25 @@ void ReleaseSemaphore(CPUContext* ctx) noexcept {  // (h, releaseCount, prevCoun
     ctx->rax = 1;
 }
 
+bool trace_first_time(const std::string& key);
+// Diagnostic: log each distinct (caller, handle) that starts a long/infinite wait,
+// so a stalled game shows which thread waits on what.
+static void trace_long_wait(const char* api, CPUContext* ctx, const uint64_t* hs, uint32_t n, uint32_t ms) {
+    if (ms < 1000) return;
+    const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
+    char key[160];
+    std::snprintf(key, sizeof(key), "W%llx/%llx", (unsigned long long)ret, (unsigned long long)(n ? hs[0] : 0));
+    if (!trace_first_time(key)) return;
+    char msg[240];
+    std::snprintf(msg, sizeof(msg), "%s tid=%llu ret=0x%llx h0=0x%llx n=%u ms=0x%x",
+                  api, (unsigned long long)t_tid, (unsigned long long)ret,
+                  (unsigned long long)(n ? hs[0] : 0), n, ms);
+    trace_shim_msg("LongWait", msg);
+}
+
 void WaitForSingleObject(CPUContext* ctx) noexcept {
     const uint64_t h = ctx->rcx;
+    trace_long_wait("WaitSingle", ctx, &h, 1, static_cast<uint32_t>(ctx->rdx));
     ctx->rax = sync_wait(&h, 1, false, static_cast<uint32_t>(ctx->rdx));
 }
 
@@ -492,6 +509,7 @@ void WaitForMultipleObjects(CPUContext* ctx) noexcept {  // (count, handles, wai
     const uint32_t n = std::min<uint32_t>(static_cast<uint32_t>(ctx->rcx), 64);
     uint64_t hs[64];
     for (uint32_t i = 0; i < n; ++i) hs[i] = mem_read<uint64_t>(ctx->rdx + 8ULL * i);
+    trace_long_wait("WaitMulti", ctx, hs, n, static_cast<uint32_t>(ctx->r9));
     ctx->rax = sync_wait(hs, n, (ctx->r8 & 0xFF) != 0, static_cast<uint32_t>(ctx->r9));
 }
 
@@ -539,7 +557,17 @@ void OpenEventW(CPUContext* ctx) noexcept {  // no named events exist: "not foun
 }
 
 void SuspendThread(CPUContext* ctx) noexcept { ctx->rax = 0; }  // previous suspend count (threads never really suspend yet)
-void ResumeThread(CPUContext* ctx) noexcept { ctx->rax = 0; }
+// Threads created with CREATE_SUSPENDED wait here until ResumeThread.
+static std::mutex g_susp_mu;
+static std::condition_variable g_susp_cv;
+static std::unordered_map<uint64_t, bool> g_susp;  // thread handle -> still suspended
+void ResumeThread(CPUContext* ctx) noexcept {
+    std::lock_guard<std::mutex> lk(g_susp_mu);
+    auto it = g_susp.find(ctx->rcx);
+    ctx->rax = (it != g_susp.end() && it->second) ? 1 : 0;
+    if (it != g_susp.end()) it->second = false;
+    g_susp_cv.notify_all();
+}
 void SetFileAttributesW(CPUContext* ctx) noexcept { ctx->rax = 1; }
 void FindResourceW(CPUContext* ctx) noexcept {  // no PE resources: "not found"
     g_last_error = 1813;
@@ -1556,9 +1584,18 @@ void CreateThread(CPUContext* ctx) noexcept {
     SyncObj thread_obj;
     thread_obj.kind = SyncObj::Thread;
     const uint64_t thread_handle = sync_create(thread_obj);
+    const uint32_t cflags = (ctx->rsp != 0) ? mem_read<uint32_t>(ctx->rsp + 0x28) : 0U;
+    if ((cflags & 0x4U) != 0) {
+        std::lock_guard<std::mutex> lk(g_susp_mu);
+        g_susp[thread_handle] = true;
+    }
     if (start_va != 0) {
         std::thread([start_va, param_va, tid, thread_handle]() {
             t_tid = tid;
+            {
+                std::unique_lock<std::mutex> lk(g_susp_mu);
+                g_susp_cv.wait(lk, [&] { auto it = g_susp.find(thread_handle); return it == g_susp.end() || !it->second; });
+            }
             constexpr size_t kStackSz = 2ULL * 1024ULL * 1024ULL;
             void* stk = ::mmap(nullptr, kStackSz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             void* teb = ::mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
