@@ -1049,6 +1049,20 @@ def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> Lis
     return sorted(targets)
 
 
+def load_overrides() -> Dict[int, int]:
+    """Game functions replaced by "return N" (see lifter/overrides.json). Used to skip parts of the
+    game that are not needed yet (analytics, ads, ...) until real C++ exception handling and friends exist."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "overrides.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    return {int(k, 16): int(v.get("rax", 0)) for k, v in raw.items() if not k.startswith("_")}
+
+
+OVERRIDES: Dict[int, int] = load_overrides()
+
+
 def lift_function(
     md: "Cs",
     code: bytes,
@@ -1058,6 +1072,10 @@ def lift_function(
     image_base: int,
     jump_targets: Dict[int, List[int]],
 ) -> str:
+    if func_va in OVERRIDES:
+        return (f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{\n"
+                f"    // override (lifter/overrides.json): function skipped, returns {OVERRIDES[func_va]}\n"
+                f"    ctx->rax = {OVERRIDES[func_va]}ULL;\n    ctx->rsp += 8;\n}}")
     insns = list(md.disasm(code, func_va))
     func_end = func_va + len(code)
     insn_addrs = {i.address for i in insns}

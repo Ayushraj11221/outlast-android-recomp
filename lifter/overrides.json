@@ -1,0 +1,4 @@
+{
+  "_readme": "Game functions to skip: key = guest address, value = {rax: return value, why: reason}. Every entry is a temporary stub, also list it in STUBS.md.",
+  "0x14029cce0": {"rax": 0, "why": "UPlatformInterfaceBase analytics singleton getter: config class name is empty and the engine's load throws a C++ exception we cannot catch yet (needs real EH, STUBS.md #2). Returns NULL = no analytics."}
+}

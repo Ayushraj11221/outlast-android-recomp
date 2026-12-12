@@ -1309,6 +1309,12 @@ void physx_stub_zero_ret(CPUContext* ctx) noexcept {
     ctx->rsp += 8;
 }
 
+// PhysXExtensions: fake object whose methods all return 0 (same dummy table as the SDK).
+void physx_NxCreateExtension(CPUContext* ctx) noexcept {
+    ensure_physx_vtable();
+    ctx->rax = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&g_dummy_nx_sdk));
+}
+
 struct FindHandleState {
     DIR* dir = nullptr;
     std::string dir_path;
@@ -1980,7 +1986,7 @@ void register_kernel32_shims() {
     register_shim("KERNEL32.DLL", "WriteFile", &WriteFile);
     register_shim("KERNEL32.DLL", "OpenEventW", &OpenEventW);
     register_shim("KERNEL32.DLL", "CopyFileW", &CopyFileW);
-    register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &stub_zero);
+    register_shim("PHYSXEXTENSIONS64.DLL", "NxCreateExtension", &physx_NxCreateExtension);
     register_shim("KERNEL32.DLL", "SetEvent", &SetEvent);
     register_shim("KERNEL32.DLL", "ResetEvent", &ResetEvent);
     register_shim("KERNEL32.DLL", "PulseEvent", &PulseEvent);
