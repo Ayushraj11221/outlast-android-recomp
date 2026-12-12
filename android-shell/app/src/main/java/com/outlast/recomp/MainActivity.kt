@@ -82,6 +82,8 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var selectedDriverPath: String = STOCK_DRIVER
     private var driverChosen = false
     private var touchButtonsMask = 0
+    private var touchTriggerL = 0
+    private var touchTriggerR = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -98,8 +100,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
         touchControls = TouchControlsView(this)
         touchControls.onPress = { hapticsBridge.uiTick() }
-        touchControls.onState = { buttons, lx, ly, rx, ry ->
+        touchControls.onState = { buttons, lx, ly, rx, ry, lt, rt ->
             touchButtonsMask = buttons
+            touchTriggerL = lt
+            touchTriggerR = rt
             pushTouchGamepad(lx, ly, rx, ry)
         }
         getSharedPreferences("touch_prefs", MODE_PRIVATE).let {
@@ -354,7 +358,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun pushTouchGamepad(lx: Float, ly: Float, rx: Float, ry: Float) {
         if (!nativeLoaded) return
-        nativeOnInputEvent(INPUT_GAMEPAD_STATE, 0, lx, ly, rx, ry, touchButtonsMask, 0, 0)
+        nativeOnInputEvent(
+            INPUT_GAMEPAD_STATE, 0, lx, ly, rx, ry,
+            touchButtonsMask, touchTriggerL, touchTriggerR
+        )
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -447,7 +454,10 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
             val ry = -event.getAxisValue(MotionEvent.AXIS_RZ)
             val lt = (event.getAxisValue(MotionEvent.AXIS_LTRIGGER) * 255f).toInt()
             val rt = (event.getAxisValue(MotionEvent.AXIS_RTRIGGER) * 255f).toInt()
-            nativeOnInputEvent(INPUT_GAMEPAD_STATE, 0, lx, ly, rx, ry, touchButtonsMask, lt, rt)
+            nativeOnInputEvent(
+                INPUT_GAMEPAD_STATE, 0, lx, ly, rx, ry, touchButtonsMask,
+                maxOf(lt, touchTriggerL), maxOf(rt, touchTriggerR)
+            )
             return true
         }
         return super.onGenericMotionEvent(event)
