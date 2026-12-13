@@ -1674,6 +1674,44 @@ void RaiseException(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
+// Live guest threads (created by CreateThread): lets the stall detector print where each one is.
+struct ThreadReg { outlast::CPUContext* ctx; uint64_t stack_base; };
+static std::mutex g_thr_mu;
+static std::unordered_map<uint32_t, ThreadReg> g_thr_reg;
+
+extern "C" void outlast_dump_thread_stacks() noexcept {
+    std::vector<std::pair<uint32_t, ThreadReg>> snap;
+    {
+        std::lock_guard<std::mutex> lk(g_thr_mu);
+        for (auto& kv : g_thr_reg) snap.push_back(kv);
+    }
+    for (auto& kv : snap) {
+        const outlast::CPUContext* c = kv.second.ctx;
+        const uint64_t sb = kv.second.stack_base;
+        const uint64_t rsp = c->rsp;
+        char head[260];
+        std::snprintf(head, sizeof(head), "tid=%u rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx",
+                      kv.first, (unsigned long long)rsp, (unsigned long long)c->rax, (unsigned long long)c->rcx,
+                      (unsigned long long)c->rdx, (unsigned long long)c->rbx, (unsigned long long)c->rsi,
+                      (unsigned long long)c->rdi);
+        std::string line = head;
+        if (rsp != 0 && rsp < sb && (sb - rsp) <= (2ULL << 20)) {
+            int found = 0;
+            for (uint64_t a = rsp; a + 8 <= sb && a < rsp + 8192 && found < 24; a += 8) {
+                uint64_t v;
+                std::memcpy(&v, reinterpret_cast<const void*>(a), 8);
+                if (v >= 0x140000000ULL && v < 0x142100000ULL) {
+                    char t[40];
+                    std::snprintf(t, sizeof(t), " +%llx:%llx", (unsigned long long)(a - rsp), (unsigned long long)v);
+                    line += t;
+                    ++found;
+                }
+            }
+        }
+        trace_shim_msg("THREADSTACK", line);
+    }
+}
+
 void CreateThread(CPUContext* ctx) noexcept {
     const uint64_t start_va = ctx->r8;
     const uint64_t param_va = ctx->r9;
@@ -1720,7 +1758,15 @@ void CreateThread(CPUContext* ctx) noexcept {
                 outlast::mem_write<uint64_t>(tctx.rsp, 0ULL);
                 tctx.gs_base = teb_va;
                 tctx.rcx = param_va;
+                {
+                    std::lock_guard<std::mutex> lk(g_thr_mu);
+                    g_thr_reg[tid] = ThreadReg{&tctx, stack_base};
+                }
                 (void)outlast::g_func_table.dispatch(start_va, &tctx);
+                {
+                    std::lock_guard<std::mutex> lk(g_thr_mu);
+                    g_thr_reg.erase(tid);
+                }
             }
             if (stk != MAP_FAILED) ::munmap(stk, kStackSz);
             if (teb != MAP_FAILED) ::munmap(teb, 8192);
