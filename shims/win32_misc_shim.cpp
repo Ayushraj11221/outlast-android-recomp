@@ -9,6 +9,19 @@ namespace outlast::shims::win32_misc {
 namespace {
 
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
+
+// SHGetFolderPathW(hwnd, csidl, hToken, flags, pszPath): the old stub wrote nothing, so the game
+// appended "My Games\\Outlast..." to stale buffer contents. Return a fixed documents folder.
+void sh_get_folder_path(CPUContext* ctx) noexcept {
+    const uint64_t out = mem_read<uint64_t>(ctx->rsp + 0x28);
+    if (out != 0) {
+        const char16_t* p = u"C:\\Users\\Outlast\\Documents";
+        size_t n = 0;
+        for (; p[n]; ++n) mem_write<uint16_t>(out + n * 2, static_cast<uint16_t>(p[n]));
+        mem_write<uint16_t>(out + n * 2, 0);
+    }
+    ctx->rax = 0;  // S_OK
+}
 void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
 
 // ---------------------------------------------------------------------------
@@ -148,7 +161,7 @@ void register_win32_misc_shims() {
     // SHELL32.DLL (3)
     register_shim("SHELL32.DLL", "CommandLineToArgvW", &stub_zero);
     register_shim("SHELL32.DLL", "ShellExecuteW", &stub_one);
-    register_shim("SHELL32.DLL", "SHGetFolderPathW", &stub_zero);
+    register_shim("SHELL32.DLL", "SHGetFolderPathW", &sh_get_folder_path);
 
     // OLE32.DLL (10) & OLEAUT32.DLL (4)
     register_shim("OLE32.DLL", "CoTaskMemAlloc", &ole_CoTaskMemAlloc);
