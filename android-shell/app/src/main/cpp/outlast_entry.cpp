@@ -82,6 +82,9 @@ std::atomic<uint64_t> g_main_stack_base{0};
 auto g_fps_window_start = std::chrono::steady_clock::now();
 uint64_t g_fps_window_frames = 0;
 
+void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept;
+thread_local bool g_in_prev_handler = false;
+
 void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
     const uint64_t fault_addr = (info != nullptr)
                                     ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->si_addr))
@@ -145,6 +148,11 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
 #else
     (void)uctx;
 #endif
+    if (g_in_prev_handler) {
+        // Low-address emulation failed: let the main handler write the crash report.
+        outlast_crash_signal_handler(sig, info, uctx);
+        return;
+    }
     std::snprintf(g_crash_hud, sizeof(g_crash_hud),
                   "CRASH sig=%d fault=0x%llx pc=0x%llx (%s)",
                   sig,
@@ -288,8 +296,10 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
     const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
     if (sig == SIGSEGV && fault < 0x2000ULL &&
         (g_prev_sigsegv.sa_flags & SA_SIGINFO) != 0 &&
-        g_prev_sigsegv.sa_sigaction != nullptr) {
+        g_prev_sigsegv.sa_sigaction != nullptr && !g_in_prev_handler) {
+        g_in_prev_handler = true;
         g_prev_sigsegv.sa_sigaction(sig, info, uctx);
+        g_in_prev_handler = false;
         return;
     }
     uintptr_t pc = 0;
