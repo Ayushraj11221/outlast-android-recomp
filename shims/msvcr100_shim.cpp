@@ -361,8 +361,8 @@ void crt_time64(CPUContext* ctx) noexcept {
     }
     ctx->rax = static_cast<uint64_t>(now);
 }
-void crt_abort(CPUContext* ctx) noexcept { (void)ctx; std::abort(); }
-void crt_exit(CPUContext* ctx) noexcept { std::exit(static_cast<int>(ctx->rcx)); }
+void crt_abort(CPUContext* ctx) noexcept { trace_shim_msg("EXIT", std::string("abort ret=") + std::to_string(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0)); std::abort(); }
+void crt_exit(CPUContext* ctx) noexcept { trace_shim_msg("EXIT", std::string("exit ret=") + std::to_string(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0)); std::exit(static_cast<int>(ctx->rcx)); }
 
 namespace {
 std::array<std::recursive_mutex, 64> g_crt_locks;
@@ -372,6 +372,7 @@ alignas(16) uint8_t g_iob_storage[3 * 48]{};
 }  // namespace
 
 void crt_amsg_exit(CPUContext* ctx) noexcept {
+    trace_shim_msg("EXIT", std::string("_amsg_exit code= ret=") + std::to_string(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0));
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
                         "MSVCR100!_amsg_exit(%d)", static_cast<int>(ctx->rcx));
@@ -422,7 +423,8 @@ void crt_purecall(CPUContext* ctx) noexcept {
 }
 
 void crt_terminate(CPUContext* ctx) noexcept {
-    (void)ctx;
+    trace_shim_msg("EXIT", std::string("terminate ret=") + std::to_string(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0));
+
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", "MSVCR100!terminate invoked");
 #endif

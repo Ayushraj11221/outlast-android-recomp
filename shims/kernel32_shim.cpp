@@ -1628,6 +1628,7 @@ void CreateThread(CPUContext* ctx) noexcept {
 
 void TerminateProcess(CPUContext* ctx) noexcept {
     const uint32_t exit_code = static_cast<uint32_t>(ctx->rdx);
+    trace_shim_msg("EXIT", "TerminateProcess code=" + std::to_string(exit_code) + " ret=0x" + [&] { char b[24]; std::snprintf(b, sizeof(b), "%llx", (unsigned long long)(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0)); return std::string(b); }());
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_ERROR, "OutlastNative",
                         "KERNEL32!TerminateProcess(handle=0x%llx, exit_code=0x%x)",
@@ -1641,6 +1642,7 @@ void TerminateProcess(CPUContext* ctx) noexcept {
 
 void ExitProcess(CPUContext* ctx) noexcept {
     const uint32_t exit_code = static_cast<uint32_t>(ctx->rcx);
+    trace_shim_msg("EXIT", "ExitProcess code=" + std::to_string(exit_code) + " ret=0x" + [&] { char b[24]; std::snprintf(b, sizeof(b), "%llx", (unsigned long long)(ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0)); return std::string(b); }());
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "OutlastNative",
                         "KERNEL32!ExitProcess(exit_code=0x%x)", exit_code);
