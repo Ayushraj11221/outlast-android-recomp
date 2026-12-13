@@ -20,6 +20,7 @@ try:
         X86_OP_IMM,
         X86_OP_MEM,
         X86_OP_REG,
+        X86_REG_RAX,
         X86_REG_RIP,
     )
 except ImportError:
@@ -1255,6 +1256,103 @@ def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> Lis
     return sorted(targets)
 
 
+def funclet_resume(md: "Cs", read_va, funclet_va: int, lo: int, hi: int) -> Optional[int]:
+    """Resume address a catch funclet returns in rax (`lea rax, [rip + disp]`).
+
+    MSVC ends a catch funclet that continues with such a lea and a ret. A funclet
+    that rethrows ends in a call and int3 and has no resume address at all.
+    """
+    for insn in md.disasm(read_va(funclet_va, 1024), funclet_va):
+        if insn.mnemonic in ("ret", "int3", "ud2"):
+            return None
+        if insn.mnemonic != "lea" or len(insn.operands) != 2:
+            continue
+        dst, src = insn.operands
+        if dst.type != X86_OP_REG or dst.reg != X86_REG_RAX or src.type != X86_OP_MEM:
+            continue
+        if src.mem.base != X86_REG_RIP:
+            continue
+        target = insn.address + insn.size + src.mem.disp
+        if lo <= target < hi:
+            return target
+    return None
+
+
+def read_eh_catches(pe: "pefile.PE", read_va, image_base: int, md: "Cs") -> Dict[int, List[dict]]:
+    """Map function start VA -> C++ catch handlers, read from .pdata/.xdata.
+
+    Each entry is {funclet, resume, adjectives, catch_obj_disp, disp_frame,
+    try_low, try_high}. Only functions that own a catch appear. Funclet bodies
+    are skipped: their .xdata points at the parent FuncInfo, so without that
+    filter they look like parents too.
+    """
+    d = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+    if not d.Size:
+        return {}
+    raw = read_va(image_base + d.VirtualAddress, d.Size)
+    entries: List[Tuple[int, int, int]] = []
+    for off in range(0, len(raw) - 11, 12):
+        begin, end, unwind = struct.unpack_from("<III", raw, off)
+        if begin and end > begin:
+            entries.append((begin, end, unwind))
+    ends = {image_base + b: image_base + e for b, e, _ in entries}
+
+    parents: Dict[int, List[dict]] = {}
+    funclets: Set[int] = set()
+    for begin, _end, unwind in entries:
+        info = read_va(image_base + unwind, 4)
+        if len(info) < 4:
+            continue
+        if not (info[0] >> 3) & 3:  # UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER
+            continue
+        after = image_base + unwind + 4 + ((info[2] + 1) & ~1) * 2
+        raw_fi = read_va(after + 4, 4)
+        if len(raw_fi) < 4:
+            continue
+        fi_rva = struct.unpack("<i", raw_fi)[0]
+        if fi_rva <= 0:
+            continue
+        fi = read_va(image_base + fi_rva, 28)
+        if len(fi) < 28:
+            continue
+        magic, _max_state, _disp_unwind, n_try, disp_try, _n_ip, _disp_ip = \
+            struct.unpack_from("<IiiIiiI", fi, 0)
+        if magic not in (0x19930520, 0x19930521, 0x19930522) or not n_try or disp_try <= 0:
+            continue
+        catches: List[dict] = []
+        for t in range(min(n_try, 64)):
+            tb = read_va(image_base + disp_try + t * 20, 20)
+            if len(tb) < 20:
+                break
+            try_low, try_high, _catch_high, n_catch, disp_h = struct.unpack("<iiiIi", tb)
+            if n_catch > 64 or disp_h <= 0:
+                continue
+            for h in range(n_catch):
+                ht = read_va(image_base + disp_h + h * 20, 20)
+                if len(ht) < 20:
+                    break
+                adjectives, disp_type, disp_catch_obj, disp_of_handler, disp_frame = \
+                    struct.unpack("<Iiiii", ht)
+                if disp_of_handler <= 0:
+                    continue
+                catches.append(dict(funclet=image_base + disp_of_handler, resume=None,
+                                    adjectives=adjectives, type=disp_type,
+                                    catch_obj_disp=disp_catch_obj, disp_frame=disp_frame,
+                                    try_low=try_low, try_high=try_high))
+        if catches:
+            parents[image_base + begin] = catches
+            funclets.update(c["funclet"] for c in catches)
+
+    for funclet in funclets:
+        parents.pop(funclet, None)
+    for begin, catches in parents.items():
+        lo = begin
+        hi = ends.get(begin, begin)
+        for c in catches:
+            c["resume"] = funclet_resume(md, read_va, c["funclet"], lo, hi)
+    return parents
+
+
 def load_overrides() -> Dict[int, int]:
     """Game functions replaced by "return N" (see lifter/overrides.json). Used to skip parts of the
     game that are not needed yet (analytics, ads, ...) until real C++ exception handling and friends exist."""
@@ -1278,6 +1376,7 @@ def lift_function(
     image_base: int,
     jump_targets: Dict[int, List[int]],
     chunks: Optional[List[Tuple[int, int]]] = None,
+    eh_catches: Optional[List[dict]] = None,
 ) -> str:
     if func_va in OVERRIDES:
         return (f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{\n"
@@ -1316,7 +1415,31 @@ def lift_function(
                 cases[i.address] = inside
                 local_labels.update(inside)
 
+    # --eh: the catch continuation addresses a funclet can resume at must be labels.
+    eh = eh_catches or []
+    resume_labels: List[int] = []
+    for c in eh:
+        r = c.get("resume")
+        if r is not None and r in insn_addrs and r not in resume_labels:
+            resume_labels.append(r)
+            local_labels.add(r)
+
     lines = [f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{"]
+    if eh:
+        lines.append("    uint64_t _eh_resume = 0;")
+        lines.append("    for (;;) {")
+        lines.append("    try {")
+        lines.append("    if (_eh_resume != 0) {  // came back from a catch funclet")
+        lines.append("        const uint64_t _eh_r = _eh_resume;")
+        lines.append("        _eh_resume = 0;")
+        lines.append("        switch (_eh_r) {")
+        for r in resume_labels:
+            lines.append(f"        case 0x{r:x}ULL: goto L_{r:016x};")
+        lines.append("        default: break;")
+        lines.append("        }")
+        lines.append("        outlast::eh_unknown_resume(_eh_r, ctx);")
+        lines.append("        return;")
+        lines.append("    }")
     for i in insns:
         if i.address in cases:
             expr = read_op(i, i.operands[0])
@@ -1337,6 +1460,16 @@ def lift_function(
             if not any("goto " in l or "return" in l for l in rest):
                 lifted = lbl + ["    outlast::x86_lock_acquire();"] + rest + ["    outlast::x86_lock_release();"]
         lines.extend(lifted)
+    if eh:
+        cond = " || ".join(f"(_eh_e.catch_funclet_va == 0x{c['funclet']:x}ULL)" for c in eh)
+        lines.append("    } catch (outlast::GuestException& _eh_e) {")
+        lines.append(f"        if (!({cond})) throw;  // not this function's catch")
+        lines.append("        _eh_resume = outlast::eh_run_catch(_eh_e, ctx);")
+        lines.append("        if (_eh_resume == 0) return;")
+        lines.append("        continue;")
+        lines.append("    }")
+        lines.append("    return;")
+        lines.append("    }")
     lines.append("}")
     return "\n".join(lines)
 
@@ -1409,6 +1542,7 @@ def run_lifter(
     shard_size: int,
     max_functions: Optional[int],
     runtime_init_path: str,
+    eh: bool = False,
 ) -> None:
     if pefile is None or Cs is None:
         raise RuntimeError("pefile and capstone packages are required to run pe_lifter.py")
@@ -1449,6 +1583,26 @@ def run_lifter(
     parsed_funcs = [(va, sz) for va, sz in parsed_funcs if va not in chunk_starts]
     print(f"Merged {len(chunk_starts)} chained unwind chunks into {len(chunk_map)} parent functions")
 
+    # --eh: find the functions that own a C++ catch. Off = no change to the output.
+    eh_catches: Dict[int, List[dict]] = {}
+    if eh:
+        eh_catches = read_eh_catches(pe, read_va, image_base, md)
+        present = {va for va, _ in parsed_funcs}
+        missing: Dict[int, int] = {}
+        for catches in eh_catches.values():
+            for c in catches:
+                f = c["funclet"]
+                if f not in present and f not in missing:
+                    size = leaf_size(md, read_va, f)
+                    if size > 0:
+                        missing[f] = size
+        if missing:
+            added.update(missing)
+            parsed_funcs = sorted(parsed_funcs + list(missing.items()))
+            print(f"Added {len(missing)} catch funclets missing from the symbol list")
+        have_resume = sum(1 for cs in eh_catches.values() for c in cs if c["resume"] is not None)
+        print(f"--eh: {len(eh_catches)} functions with a catch funclet, {have_resume} continue")
+
     known_funcs: Set[int] = {va for va, _ in parsed_funcs}
     os.makedirs(out_dir, exist_ok=True)
 
@@ -1471,14 +1625,17 @@ def run_lifter(
         batch = parsed_funcs[start : start + shard_size]
         shard_path = os.path.join(out_dir, f"shard_{shard_count:04d}.cpp")
         with open(shard_path, "w", encoding="utf-8") as sf:
-            sf.write('#include "lifted_decls.h"\n\n')
+            sf.write('#include "lifted_decls.h"\n')
+            if eh:
+                sf.write('#include "../../runtime/guest_exception.h"\n')
+            sf.write("\n")
             for va, size in batch:
                 if va in added:
                     end = va + size
                 else:
                     end = function_end(va, size, next_starts.get(va), pdata_ends.get(va, 0))
                 code = read_va(va, end - va).rstrip(b"\xcc")
-                sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets, chunk_map.get(va)))
+                sf.write(lift_function(md, code, va, known_funcs, read_va, image_base, jump_targets, chunk_map.get(va), eh_catches.get(va)))
                 sf.write("\n\n")
         shard_count += 1
 
@@ -1499,8 +1656,12 @@ def main() -> None:
     parser.add_argument("--runtime-init", default="runtime/func_table_init.cpp")
     parser.add_argument("--shard-size", type=int, default=200)
     parser.add_argument("--max-functions", type=int, default=None)
+    parser.add_argument("--eh", action="store_true",
+                        help="wrap functions with a C++ catch funclet in a host try/catch "
+                             "(needs -DOUTLAST_GUEST_EH=1 in the runtime build; see STUBS.md)")
     args = parser.parse_args()
-    run_lifter(args.pe, args.symbols, args.out_dir, args.shard_size, args.max_functions, args.runtime_init)
+    run_lifter(args.pe, args.symbols, args.out_dir, args.shard_size, args.max_functions,
+               args.runtime_init, args.eh)
 
 
 if __name__ == "__main__":

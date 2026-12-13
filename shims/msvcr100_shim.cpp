@@ -1,3 +1,4 @@
+#include "../runtime/guest_exception.h"
 #include "shim_registry.h"
 #include "win64_abi.h"
 
@@ -179,8 +180,12 @@ void crt_qsort(CPUContext* ctx) noexcept {  // (base, num, width, compare)
     t_qsort = saved;
 }
 
-// Real C++ exception unwinding is not implemented yet. Log the throw and stop so the cause is visible.
-void CxxThrowException(CPUContext* ctx) noexcept {
+// C++ throw. With --eh lifted code (OUTLAST_GUEST_EH) the phase 2 runtime finds
+// the catch and throws GuestException through the lifted frames. Without it the
+// old behaviour stays: log the throw and abort.
+void CxxThrowException(CPUContext* ctx) {
+    // Throws when a lifted function catches it; returns false otherwise.
+    if (outlast::raise_guest_exception(ctx, ctx->rcx, ctx->rdx)) return;
     trace_shim_msg("_CxxThrowException",
                    "object=" + std::to_string(ctx->rcx) + " typeinfo=" + std::to_string(ctx->rdx) +
                        " from=" + std::to_string(mem_read<uint64_t>(ctx->rsp)));

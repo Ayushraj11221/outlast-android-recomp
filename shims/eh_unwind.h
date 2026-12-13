@@ -34,6 +34,8 @@ struct Regs {
 struct UnwindAction {
   uint64_t funclet_va = 0;
   uint64_t establisher = 0;
+  // rsp inside the frame that owns this funclet. 0 = use regs_at_frame.
+  uint64_t frame_rsp = 0;
 };
 
 struct CatchResult {
@@ -72,9 +74,10 @@ CatchResult find_cxx_catch(const Memory& mem, const Regs& at_throw,
 // Run the cleanup funclets of res.unwind_actions, from the newest action to
 // the oldest one (that is the order MSVC uses). Each funclet is called
 // through outlast::g_func_table with rdx = the establisher frame of that
-// action. After each call the registers are restored from res.regs_at_frame.
-// A funclet that is not in the dispatch table is skipped. ctx must not be
-// null; a null ctx is a no-op.
+// action and a zero return address pushed on the guest stack (x64 requires
+// one word at [rsp] on entry). After each call the registers are restored
+// from res.regs_at_frame. A funclet that is not in the dispatch table is
+// skipped. ctx must not be null; a null ctx is a no-op.
 void run_unwind_actions(CatchResult& res, CPUContext* ctx);
 
 }  // namespace eh
