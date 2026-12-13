@@ -1181,10 +1181,17 @@ extern "C" void Game_TickFrame(double delta_seconds) {
              g_fps.load(std::memory_order_relaxed),
              static_cast<unsigned long long>(calls),
              last_api);
-        char hb_buf[220];
-        std::snprintf(hb_buf, sizeof(hb_buf), "[HEARTBEAT] frame=%llu total_iat_calls=%llu last_api=%s",
+        unsigned long long rss_mb = 0;
+        if (FILE* sm = std::fopen("/proc/self/statm", "r")) {
+            unsigned long long pages_total = 0, pages_rss = 0;
+            if (std::fscanf(sm, "%llu %llu", &pages_total, &pages_rss) == 2) rss_mb = (pages_rss * 4096ULL) >> 20;
+            std::fclose(sm);
+        }
+        char hb_buf[240];
+        std::snprintf(hb_buf, sizeof(hb_buf), "[HEARTBEAT] frame=%llu total_iat_calls=%llu rss_mb=%llu fps=%u last_api=%s",
                       static_cast<unsigned long long>(total),
                       static_cast<unsigned long long>(calls),
+                      rss_mb, g_fps.load(std::memory_order_relaxed),
                       last_api);
         write_iat_trace_line(hb_buf);
 
