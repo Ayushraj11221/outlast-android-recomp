@@ -287,6 +287,9 @@ uint64_t apply_thread_role_affinity(ThreadRole role) noexcept {
 // ---- Real synchronisation objects (see STUBS.md; replaces the old instant-return fakes) ----
 thread_local uint32_t t_tid = 1001;  // main thread id; CreateThread sets its own
 
+// Lets the diagnostic layer (outlast_entry.cpp) name the calling guest thread.
+extern "C" uint32_t outlast_current_tid() noexcept { return t_tid; }
+
 struct SyncObj {
     enum Kind { Event, Mutex, Semaphore, Thread } kind = Event;
     bool manual = false;
@@ -447,10 +450,53 @@ void CreateEvent_(CPUContext* ctx) noexcept {  // (attrs, manualReset, initialSt
     o.manual = (ctx->rdx & 0xFF) != 0;
     o.signaled = (ctx->r8 & 0xFF) != 0;
     ctx->rax = sync_create(o);
-    trace_sync_create("Event", ctx->rax, ctx, o.signaled ? "signaled" : "unsignaled");
+    if (ctx->rax >= 0x7600) {
+        // Handles above 0x7600 include the main-thread stall event: log every one
+        // of them, without the 3000-entry cap that trace_sync_create uses.
+        const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
+        char msg[200];
+        std::snprintf(msg, sizeof(msg), "h=0x%llx tid=%llu ret=0x%llx %s%s",
+                      (unsigned long long)ctx->rax, (unsigned long long)t_tid,
+                      (unsigned long long)ret, (o.signaled ? "signaled" : "unsignaled"),
+                      (o.manual ? " manual" : " auto"));
+        trace_shim_msg("CreateEvent", msg);
+    } else {
+        trace_sync_create("Event", ctx->rax, ctx, o.signaled ? "signaled" : "unsignaled");
+    }
 }
 
-void SetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, true); ctx->rax = 1; }
+// Logs the first 3 SetEvent calls per handle, with its own counter and cap, so the
+// shared trace_first_time cap (already used up by file traces) cannot hide them.
+static void trace_set_event(uint64_t h, CPUContext* ctx) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, uint32_t> per_handle;
+    static std::atomic<uint32_t> total{0};
+    uint32_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (total.load(std::memory_order_relaxed) >= 4000) return;
+        auto it = per_handle.find(h);
+        if (it == per_handle.end()) {
+            if (per_handle.size() >= 4000) return;
+            it = per_handle.emplace(h, 0).first;
+        }
+        if (it->second >= 3) return;
+        n = ++it->second;
+        total.fetch_add(1, std::memory_order_relaxed);
+    }
+    const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "h=0x%llx tid=%llu ret=0x%llx n=%u",
+                  (unsigned long long)h, (unsigned long long)t_tid,
+                  (unsigned long long)ret, n);
+    trace_shim_msg("SETEVENT", msg);
+}
+
+void SetEvent(CPUContext* ctx) noexcept {
+    trace_set_event(ctx->rcx, ctx);
+    sync_set_signaled(ctx->rcx, true);
+    ctx->rax = 1;
+}
 void ResetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, false); ctx->rax = 1; }
 void PulseEvent(CPUContext* ctx) noexcept {
     sync_set_signaled(ctx->rcx, true);

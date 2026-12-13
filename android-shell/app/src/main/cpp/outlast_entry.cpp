@@ -62,6 +62,8 @@ void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
 }  // namespace outlast::shims
 
 extern "C" void outlast_dump_waits() noexcept;
+extern "C" void outlast_dump_thread_apis() noexcept;
+extern "C" uint32_t outlast_current_tid() noexcept;
 
 namespace {
 
@@ -266,6 +268,57 @@ std::atomic<uint32_t> g_unique_iat_seq{0};
 std::atomic<uint32_t> g_last_iat_idx{0xFFFFFFFFu};
 std::atomic<uint32_t> g_iat_ring[kIatRingSize]{};
 std::atomic<uint64_t> g_iat_ring_seq{0};
+
+// Last API each guest thread called. One fixed slot per thread, found with a
+// short probe and filled with a relaxed compare-exchange: no locks, no alloc.
+constexpr size_t kThreadApiSlots = 64;
+struct ThreadApiSlot {
+    std::atomic<uint32_t> tid{0};  // 0 = free slot
+    std::atomic<uint32_t> last_idx{0xFFFFFFFFu};
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> last_ms{0};
+};
+ThreadApiSlot g_thread_apis[kThreadApiSlots];
+
+uint64_t now_ms() noexcept {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// Returns the slot index that belongs to tid, or false when the table is full.
+bool thread_api_slot(uint32_t tid, size_t& out) noexcept {
+    const size_t start = static_cast<size_t>(tid) & (kThreadApiSlots - 1);
+    for (size_t p = 0; p < kThreadApiSlots; ++p) {
+        const size_t i = (start + p) & (kThreadApiSlots - 1);
+        ThreadApiSlot& s = g_thread_apis[i];
+        const uint32_t cur = s.tid.load(std::memory_order_relaxed);
+        if (cur == tid) {
+            out = i;
+            return true;
+        }
+        if (cur == 0) {
+            uint32_t expected = 0;
+            if (s.tid.compare_exchange_strong(expected, tid, std::memory_order_acq_rel,
+                                              std::memory_order_relaxed) ||
+                expected == tid) {
+                out = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void note_thread_api(uint32_t tid, uint32_t idx) noexcept {
+    if (tid == 0) return;
+    size_t i = 0;
+    if (!thread_api_slot(tid, i)) return;
+    ThreadApiSlot& s = g_thread_apis[i];
+    s.last_idx.store(idx, std::memory_order_relaxed);
+    s.calls.fetch_add(1, std::memory_order_relaxed);
+    s.last_ms.store(now_ms(), std::memory_order_relaxed);
+}
+
 std::mutex g_trace_file_mutex;
 FILE* g_trace_file = nullptr;
 
@@ -458,6 +511,26 @@ extern "C" void outlast_write_iat_trace_line(const char* line) noexcept {
     }
 }
 
+// One line per guest thread that called at least one shimmed API.
+extern "C" void outlast_dump_thread_apis() noexcept {
+    const uint64_t now = now_ms();
+    for (size_t i = 0; i < kThreadApiSlots; ++i) {
+        const ThreadApiSlot& s = g_thread_apis[i];
+        const uint32_t tid = s.tid.load(std::memory_order_relaxed);
+        if (tid == 0) continue;
+        const uint32_t idx = s.last_idx.load(std::memory_order_relaxed);
+        const char* api = (idx < kMaxIatStubs) ? g_iat_names[idx] : "none";
+        const uint64_t calls = s.calls.load(std::memory_order_relaxed);
+        const uint64_t last = s.last_ms.load(std::memory_order_relaxed);
+        const uint64_t idle = (now > last) ? (now - last) : 0;
+        char buf[224];
+        std::snprintf(buf, sizeof(buf), "[THREADAPI] tid=%u last_api=%s calls=%llu idle_ms=%llu",
+                      tid, api, static_cast<unsigned long long>(calls),
+                      static_cast<unsigned long long>(idle));
+        write_iat_trace_line(buf);
+    }
+}
+
 extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va,
                                              uint64_t rcx_va, uint64_t rdx_va) {
     // Group misses by (target, from) so one broken vtable slot costs one line, not thousands.
@@ -510,6 +583,7 @@ extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noe
     outlast::LiftedFunc orig = nullptr;
     if (stub_idx < kMaxIatStubs) {
         g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        note_thread_api(outlast_current_tid(), static_cast<uint32_t>(stub_idx));
         g_iat_counts[stub_idx].fetch_add(1, std::memory_order_relaxed);
         const uint64_t rseq = g_iat_ring_seq.fetch_add(1, std::memory_order_relaxed);
         g_iat_ring[rseq & (kIatRingSize - 1)].store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
@@ -1254,6 +1328,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                                   (unsigned long long)mc->rsi, (unsigned long long)mc->rdi, (unsigned long long)mc->r8, (unsigned long long)mc->r9);
                     write_iat_trace_line(l);
                     outlast_dump_waits();
+                    outlast_dump_thread_apis();
                     const uint64_t rsp = mc->rsp;
                     if (rsp != 0 && rsp < sb && (sb - rsp) < (8ULL << 20)) {
                         std::string bt = "[STALL_STACK]";
