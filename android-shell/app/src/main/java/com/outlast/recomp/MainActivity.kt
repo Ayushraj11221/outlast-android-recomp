@@ -87,8 +87,27 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var touchTriggerL = 0
     private var touchTriggerR = 0
 
+    private fun evt(msg: String) {
+        try {
+            val f = File("/sdcard/Outlast/app_events.log")
+            f.appendText("${System.currentTimeMillis()} $msg\n")
+        } catch (_: Throwable) {}
+    }
+
+    override fun onPause() { evt("onPause"); super.onPause() }
+    override fun onStop() { evt("onStop"); super.onStop() }
+    override fun onTrimMemory(level: Int) { evt("onTrimMemory level=$level"); super.onTrimMemory(level) }
+    override fun onLowMemory() { evt("onLowMemory"); super.onLowMemory() }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try { File("/sdcard/Outlast/app_events.log").writeText("") } catch (_: Throwable) {}
+        evt("onCreate")
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            evt("UNCAUGHT in ${t.name}: ${e}\n${e.stackTrace.take(12).joinToString("\n")}")
+            prevHandler?.uncaughtException(t, e)
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         request120HzDisplayMode()
         ensureStorageAccess()
@@ -404,6 +423,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        evt("surfaceDestroyed")
         stopRenderLoop()
     }
 
@@ -481,6 +501,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        evt("onDestroy isFinishing=$isFinishing")
         stopRenderLoop()
         super.onDestroy()
     }
