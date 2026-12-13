@@ -1,4 +1,5 @@
 #include "../runtime/cpu_context.h"
+#include "shim_registry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -201,6 +202,19 @@ void XInputSetState(CPUContext* ctx) noexcept {
     }
 
     ctx->rax = kErrorSuccess;
+}
+
+void XInputGetCapabilities(CPUContext* ctx) noexcept { ctx->rax = kErrorDeviceNotConnected; }
+void XInputEnable(CPUContext* ctx) noexcept { ctx->rax = 0; }
+
+void register_xinput_shims() {
+    // The game imports xinput1_3 by ordinal: 2=GetState, 3=SetState, 4=GetCapabilities, 5=Enable.
+    register_shim("XINPUT1_3.DLL", "XInputGetState", &XInputGetState);
+    register_shim("XINPUT1_3.DLL", "XInputSetState", &XInputSetState);
+    register_shim("XINPUT1_3.DLL", "Ordinal_2", &XInputGetState);
+    register_shim("XINPUT1_3.DLL", "Ordinal_3", &XInputSetState);
+    register_shim("XINPUT1_3.DLL", "Ordinal_4", &XInputGetCapabilities);
+    register_shim("XINPUT1_3.DLL", "Ordinal_5", &XInputEnable);
 }
 
 }  // namespace outlast::shims::xinput

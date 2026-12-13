@@ -208,6 +208,22 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
     while (!raw.empty() && raw[0] == '/') {
         raw.erase(raw.begin());
     }
+    {   // collapse "." and ".." segments (e.g. Config/../../Engine/...)
+        std::vector<std::string> segs;
+        size_t pos = 0;
+        while (pos <= raw.size()) {
+            size_t nx = raw.find('/', pos);
+            if (nx == std::string::npos) nx = raw.size();
+            std::string seg = raw.substr(pos, nx - pos);
+            if (seg == "..") { if (!segs.empty()) segs.pop_back(); }
+            else if (!seg.empty() && seg != ".") segs.push_back(seg);
+            pos = nx + 1;
+        }
+        std::string joined;
+        for (size_t k = 0; k < segs.size(); ++k) { if (k) joined += '/'; joined += segs[k]; }
+        const bool trailing = !raw.empty() && raw.back() == '/';
+        raw = joined + (trailing && !joined.empty() ? "/" : "");
+    }
     if (raw.size() >= 8 &&
         (raw[0] == 'O' || raw[0] == 'o') && (raw[1] == 'u' || raw[1] == 'U') &&
         (raw[2] == 't' || raw[2] == 'T') && (raw[3] == 'l' || raw[3] == 'L') &&
@@ -500,6 +516,7 @@ void SetEvent(CPUContext* ctx) noexcept {
 void ResetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, false); ctx->rax = 1; }
 void PulseEvent(CPUContext* ctx) noexcept {
     sync_set_signaled(ctx->rcx, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));  // let waiters wake before the reset
     sync_set_signaled(ctx->rcx, false);
     ctx->rax = 1;
 }

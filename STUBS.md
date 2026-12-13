@@ -120,3 +120,8 @@ Static read of `binaries/OLGame.exe` (`llvm-objdump -d --x86-asm-syntax=intel`, 
 
 ## Override 0x140b60090 (crash stub)
 SIGSEGV at sub_140b60090+0x7d0 (fault 0x3474044b0). Function uses AK::IAkStreamMgr (m_pStreamMgr @0x142022a80, NULL: Wwise not initialised) and a descriptor table at 0x141e4b100 whose entry 0 is NULL. Skipped (rax=0). Revisit with audio / Scaleform renderer.
+
+## Audit1 batch (DeepSeek AUDIT.md, verified by hand)
+- Done: jump-table scan no longer stops at out-of-function entries; LOCK-prefix serialised via global spinlock; guest paths collapse `..`; XInput registered (ordinals 2-5) so touch/gamepad state reaches the game; PulseEvent waits 2 ms before reset.
+- Audit items C1-C4 (D3D9 arg slots) are WRONG: it forgot `this` in rcx, existing code is right.
+- Still open: message queue (GetMessageW), unknown handle -> WAIT_FAILED, COM refcounts atomic, Steam shim registration, EH phase 2, D3D9 draw calls.

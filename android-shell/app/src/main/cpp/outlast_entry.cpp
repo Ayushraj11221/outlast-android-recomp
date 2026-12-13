@@ -55,6 +55,7 @@ namespace network { void register_network_offline_shims(); }
 namespace media_audio { void register_media_audio_shims(); }
 namespace graphics { void register_graphics_vulkan_shims(); }
 namespace xinput {
+void register_xinput_shims();
 void register_haptics_jni_bridge(JNIEnv* env, jobject bridge_instance) noexcept;
 void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
                           int16_t lx, int16_t ly, int16_t rx, int16_t ry) noexcept;
@@ -1176,6 +1177,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     outlast::shims::network::register_network_offline_shims();
     outlast::shims::media_audio::register_media_audio_shims();
     outlast::shims::graphics::register_graphics_vulkan_shims();
+    outlast::shims::xinput::register_xinput_shims();
     if (outlast::register_all_lifted_functions != nullptr) {
         outlast::register_all_lifted_functions();
         LOGI("Registered lifted OLGame function table");
