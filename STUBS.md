@@ -33,13 +33,32 @@ Large groups of SSE (mulps, shufps, addps, ...) were reported as unlifted. Re-ru
 - D3D9 (placeholder): IDirect3D9 now answers adapter/format/caps queries (everything "supported", MSAA off); all unimplemented D3D9 and device methods return S_OK. Real rendering still TODO (DXVK/Turnip). CheckDeviceFormat requests are traced as `[D3D9.CheckDeviceFormat]`.
 - OpenEventW: always "not found". KNOWN BUG to chase: UE3 ini parsing of InputAliases / ConfiguredAxisEmulationDefinitions fails ("Missing closing parenthesis", strings run together). Probably a CRT shim (wcsncpy/wcschr/etc.) or lifter bug. Not blocking the menu, but breaks input mapping.
 
+## 2026-12-13: C++ exception handling, phase 2 (`--eh`)
+What exists now:
+- Phase 1 (`shims/eh_unwind.{h,cpp}`, merged earlier): `.pdata` binary search, virtual unwind, `find_cxx_catch` (FuncInfo try map + handler types, type-name match), collect and run destructor funclets. OLGame.exe: 92,098 `.pdata` entries, 20,704 FuncInfos, all magic 0x19930522 with the *old* (uncompressed) try/ip/unwind maps, 20 functions own a catch funclet, 59k distinct destructor funclets.
+- Phase 2, lifter: `python3 lifter/pe_lifter.py --eh`. For each function that owns a catch funclet it wraps the body in a host `try` / `catch (outlast::GuestException&)`. The catch accepts only its own funclet (address compare), runs it with `eh_run_catch`, then `goto`s to the resume address the funclet returned in rax (a `switch` of resume labels sits inside the same try, so the jump is legal C++). 20 functions change; 15 have a resume address, 5 rethrow.
+- Phase 2, runtime (`runtime/guest_exception.{h,cpp}`): `RaiseException` (code 0xE06D7363) and `_CxxThrowException` call `raise_guest_exception`, which walks the frames, runs the unwind actions, restores `ctx` to the catching frame and throws `GuestException` through the lifted frames. `g_func_table.dispatch` is no longer `noexcept`, so a throw can cross it.
+- Test: `tools/eh_throw_test/eh_throw_test.cpp` (synthetic 3-frame image, dtor in the middle frame, catch in the outer one, plus a no-catch case). 13/13 checks pass on the host. It mirrors the generated shape, so it also proves the gotos compile.
+
+How to enable (both steps are needed; default stays exactly as today):
+1. Lift with `--eh`.
+2. Add `-DOUTLAST_GUEST_EH=1` to `CXXFLAGS_O2` in `.github/workflows/phase5-apk-build.yml` (and phase3 if used). Without it `raise_guest_exception` returns false and the shims keep the old behaviour: log and abort.
+
+What is missing / limits:
+- Never run on a device yet. The 20 changed functions and all 20 lifted funclets compile with `-Wall -Wextra -Werror`, nothing more.
+- `catch` object: we store the exception *pointer* in the frame slot named by `dispCatchObj` and pass that slot in rcx, like `_CxxFrameHandler3`. Copy/reference semantics inside the funclet are untested.
+- A funclet that is not in the lifted function table is skipped silently (Phase 1) or logged (`[EH] catch funclet is not a lifted function`).
+- Destructors in a frame run with that frame's rsp minus 8 (sentinel return address); the register state used is `regs_at_frame` from Phase 1, which is the throw site's state, not per-action.
+- A throw inside a shim (native frame with C++ objects) unwinds host frames too; nothing in the shims expects that.
+- `lifter/overrides.json` still skips the PlatformInterface getters that throw. They can be tried again once --eh is on a device, but do not remove them blind.
+
 ## TODO / known issues (kept up to date, newest first)
 Status as of 2026-12-12: game boots, loads configs and packages, survives for minutes. Blocked at `Failed to find object 'Class None'` (likely fixed by the jump-table fix, unverified).
 
 | # | Issue | Priority | Notes |
 |---|---|---|---|
 | 1 | Verify jump-table fix (723-case switch at 0x140b60c60) removed the ~50 MISSED CALLs and the `Class None` error | P0 | next log |
-| 2 | Real C++ exceptions: `_CxxThrowException` logs and aborts | P0 | UE3 uses them; needs unwind + catch lookup (.pdata/handler data) |
+| 2 | Real C++ exceptions: phase 2 is written (`--eh` + `-DOUTLAST_GUEST_EH=1`), not yet enabled or run on a device | P0 | see the 2026-12-13 section; enable it, then try removing the overrides.json getters |
 | 3 | MISSED CALLs at host-looking addresses 0x77beb5c000, 0x77c1600000 and target 0x0 | P0 | bad object pointer from a COM/D3D9 call? find the caller |
 | 4 | D3D9 is a placeholder (device methods return S_OK; nothing is drawn) | P0 for the menu picture | write our own D3D9 on Vulkan: device, textures, buffers, state, draw. Stage 1 = clear colour, stage 2 = textures, stage 3 = shader translator |
 | 5 | D3D9 shader translator (SM3 bytecode to SPIR-V) | P0 for the menu picture | biggest single piece. RefShaderCache has the shaders |
