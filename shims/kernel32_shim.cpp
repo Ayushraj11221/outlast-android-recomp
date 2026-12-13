@@ -2,6 +2,7 @@
 #include <ucontext.h>
 #include <signal.h>
 #include "../runtime/cpu_context.h"
+#include "../runtime/guest_exception.h"
 #include "shim_registry.h"
 
 #include <algorithm>
@@ -1690,10 +1691,19 @@ void GetComputerNameW(CPUContext* ctx) noexcept {
     ctx->rax = 0;
 }
 
-void RaiseException(CPUContext* ctx) noexcept {
+// MSVC C++ throws arrive here with code 0xE06D7363 and a parameter block
+// {magic, object, ThrowInfo}. With --eh lifted code (OUTLAST_GUEST_EH) the
+// runtime finds the catch, so this function may throw GuestException.
+void RaiseException(CPUContext* ctx) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "code=0x%08x", static_cast<uint32_t>(ctx->rcx));
     trace_shim_msg("RaiseException", buf);
+    if (static_cast<uint32_t>(ctx->rcx) == outlast::kGuestCppExceptionCode && ctx->r9 != 0) {
+        const uint64_t obj = mem_read<uint64_t>(ctx->r9 + 8);
+        const uint64_t type_info = mem_read<uint64_t>(ctx->r9 + 16);
+        // Throws when a lifted function catches it; returns false otherwise.
+        (void)outlast::raise_guest_exception(ctx, obj, type_info);
+    }
     ctx->rax = 0;
 }
 
