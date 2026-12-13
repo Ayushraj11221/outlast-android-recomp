@@ -411,6 +411,7 @@ void open_iat_trace_file(const std::string& root_dir) noexcept {
         g_trace_file = nullptr;
     }
     const std::string trace_path = root_dir + "/iat_trace.log";
+    (void)std::rename(trace_path.c_str(), (root_dir + "/iat_trace_prev.log").c_str());
     g_trace_file = std::fopen(trace_path.c_str(), "w");
     if (g_trace_file != nullptr) {
         std::fprintf(g_trace_file, "=== Outlast ARM64 Recomp IAT Execution Trace ===\n");
