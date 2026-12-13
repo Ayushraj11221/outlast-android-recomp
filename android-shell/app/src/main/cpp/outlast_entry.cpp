@@ -77,6 +77,8 @@ char g_crash_hud[192] = "";
 std::atomic<bool> g_has_crash{false};
 std::atomic<bool> g_first_present_done{false};
 std::thread g_game_thread;
+std::atomic<outlast::CPUContext*> g_main_ctx{nullptr};
+std::atomic<uint64_t> g_main_stack_base{0};
 auto g_fps_window_start = std::chrono::steady_clock::now();
 uint64_t g_fps_window_frames = 0;
 
@@ -1135,6 +1137,8 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
         ctx.r8 = reinterpret_cast<uint64_t>(kCmdLine);
         ctx.r9 = 10;  // SW_SHOWDEFAULT
 
+        g_main_stack_base.store(stack_base, std::memory_order_release);
+        g_main_ctx.store(&ctx, std::memory_order_release);
         outlast_report_boot_milestone("WinMain entered");
         write_iat_trace_line("[MILESTONE] WinMain entered");
         const bool ok = outlast::g_func_table.dispatch(entry_va, &ctx);
@@ -1194,6 +1198,43 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                       rss_mb, g_fps.load(std::memory_order_relaxed),
                       last_api);
         write_iat_trace_line(hb_buf);
+
+        // Stall detector: if no IAT call happened for several heartbeats, dump where the
+        // main guest thread is (register state and guest return addresses on its stack).
+        {
+            static uint64_t s_prev_calls = 0;
+            static int s_same = 0;
+            s_same = (calls == s_prev_calls) ? s_same + 1 : 0;
+            s_prev_calls = calls;
+            if (s_same == 3 || s_same == 30) {
+                outlast::CPUContext* mc = g_main_ctx.load(std::memory_order_acquire);
+                const uint64_t sb = g_main_stack_base.load(std::memory_order_acquire);
+                if (mc != nullptr && sb != 0) {
+                    char l[300];
+                    std::snprintf(l, sizeof(l), "[STALL] rsp=0x%llx rbp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rbx=0x%llx rsi=0x%llx rdi=0x%llx r8=0x%llx r9=0x%llx",
+                                  (unsigned long long)mc->rsp, (unsigned long long)mc->rbp, (unsigned long long)mc->rax,
+                                  (unsigned long long)mc->rcx, (unsigned long long)mc->rdx, (unsigned long long)mc->rbx,
+                                  (unsigned long long)mc->rsi, (unsigned long long)mc->rdi, (unsigned long long)mc->r8, (unsigned long long)mc->r9);
+                    write_iat_trace_line(l);
+                    const uint64_t rsp = mc->rsp;
+                    if (rsp != 0 && rsp < sb && (sb - rsp) < (8ULL << 20)) {
+                        std::string bt = "[STALL_STACK]";
+                        int found = 0;
+                        for (uint64_t a = rsp; a + 8 <= sb && a < rsp + 16384 && found < 40; a += 8) {
+                            uint64_t v;
+                            std::memcpy(&v, reinterpret_cast<const void*>(a), 8);
+                            if (v >= 0x140000000ULL && v < 0x142100000ULL) {
+                                char t[40];
+                                std::snprintf(t, sizeof(t), " +%llx:%llx", (unsigned long long)(a - rsp), (unsigned long long)v);
+                                bt += t;
+                                ++found;
+                            }
+                        }
+                        write_iat_trace_line(bt.c_str());
+                    }
+                }
+            }
+        }
 
         // Top 5 APIs called since the last heartbeat: shows what the game is busy doing.
         uint32_t top_idx[5] = {0, 0, 0, 0, 0};
