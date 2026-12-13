@@ -82,7 +82,7 @@ std::atomic<uint64_t> g_main_stack_base{0};
 auto g_fps_window_start = std::chrono::steady_clock::now();
 uint64_t g_fps_window_frames = 0;
 
-void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept;
+void (*g_main_crash_handler)(int, siginfo_t*, void*) = nullptr;
 thread_local bool g_in_prev_handler = false;
 
 void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
@@ -150,7 +150,7 @@ void crash_signal_handler(int sig, siginfo_t* info, void* uctx) {
 #endif
     if (g_in_prev_handler) {
         // Low-address emulation failed: let the main handler write the crash report.
-        outlast_crash_signal_handler(sig, info, uctx);
+        if (g_main_crash_handler != nullptr) g_main_crash_handler(sig, info, uctx);
         return;
     }
     std::snprintf(g_crash_hud, sizeof(g_crash_hud),
@@ -391,6 +391,7 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
 void install_crash_trace_handler(const std::string& trace_path) noexcept {
     std::snprintf(g_trace_file_path, sizeof(g_trace_file_path), "%s", trace_path.c_str());
     struct sigaction sa{};
+    g_main_crash_handler = &outlast_crash_signal_handler;
     sa.sa_sigaction = &outlast_crash_signal_handler;
     sa.sa_flags = SA_SIGINFO;
     ::sigemptyset(&sa.sa_mask);
