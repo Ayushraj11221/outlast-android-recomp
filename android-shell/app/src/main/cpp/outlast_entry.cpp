@@ -388,6 +388,8 @@ void install_crash_trace_handler(const std::string& trace_path) noexcept {
     ::sigaction(SIGILL, &sa, nullptr);
     ::sigaction(SIGBUS, &sa, nullptr);
     ::sigaction(SIGABRT, &sa, nullptr);
+    ::sigaction(SIGSYS, &sa, nullptr);
+    ::sigaction(SIGFPE, &sa, nullptr);
 }
 
 void open_iat_trace_file(const std::string& root_dir) noexcept {

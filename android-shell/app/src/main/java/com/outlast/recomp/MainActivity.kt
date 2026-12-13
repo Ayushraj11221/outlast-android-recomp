@@ -103,6 +103,19 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         try { File("/sdcard/Outlast/app_events.log").writeText("") } catch (_: Throwable) {}
         evt("onCreate")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val am = getSystemService(android.app.ActivityManager::class.java)
+                val infos = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+                val sb = StringBuilder()
+                for (i in infos) {
+                    sb.append("time=${i.timestamp} reason=${i.reason} status=${i.status} importance=${i.importance} ")
+                    sb.append("rssKB=${i.rss} pssKB=${i.pss} desc=${i.description}\n")
+                }
+                File("/sdcard/Outlast/exit_reason.txt").writeText(
+                    "(reasons: 1=EXIT_SELF 2=SIGNALED 3=LOW_MEMORY 4=CRASH 5=CRASH_NATIVE 6=ANR 7=INIT_FAILURE 8=PERMISSION 9=EXCESSIVE_RESOURCE 10=USER_REQUESTED 11=USER_STOPPED 12=DEPENDENCY 13=OTHER 14=FREEZER 15=PACKAGE_STATE_CHANGE 16=PACKAGE_UPDATED)\n$sb")
+            } catch (_: Throwable) {}
+        }
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             evt("UNCAUGHT in ${t.name}: ${e}\n${e.stackTrace.take(12).joinToString("\n")}")
