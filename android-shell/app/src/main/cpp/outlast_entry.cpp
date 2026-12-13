@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <csetjmp>
+#include <unwind.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -294,6 +295,14 @@ void format_dl_symbol(uintptr_t addr, char* out, size_t out_sz) noexcept {
     std::snprintf(out, out_sz, "unknown");
 }
 
+struct BtState { uintptr_t pcs[32]; int n; };
+_Unwind_Reason_Code bt_cb(struct _Unwind_Context* c, void* arg) {
+    auto* st = static_cast<BtState*>(arg);
+    const uintptr_t pc = _Unwind_GetIP(c);
+    if (pc != 0 && st->n < 32) st->pcs[st->n++] = pc;
+    return st->n >= 32 ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+
 void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept {
     const uintptr_t fault = (info != nullptr) ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
     if (sig == SIGSEGV && fault < 0x2000ULL &&
@@ -361,6 +370,18 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
             const uint64_t total_ring = g_iat_ring_seq.load(std::memory_order_relaxed);
             const size_t count = static_cast<size_t>(std::min<uint64_t>(total_ring, kIatRingSize));
             const uint64_t start = total_ring - count;
+            {
+                BtState bt{};
+                _Unwind_Backtrace(bt_cb, &bt);
+                for (int i = 0; i < bt.n; ++i) {
+                    char sym[160]{};
+                    format_dl_symbol(bt.pcs[i], sym, sizeof(sym));
+                    char bl[260];
+                    const int bn = std::snprintf(bl, sizeof(bl), "[CRASH_BT] #%d 0x%llx %s\n", i,
+                                                 static_cast<unsigned long long>(bt.pcs[i]), sym);
+                    if (bn > 0) (void)::write(fd, bl, static_cast<size_t>(bn));
+                }
+            }
             char ring_hdr[] = "[CRASH_IAT_RING] recent calls (oldest -> newest):\n";
             (void)::write(fd, ring_hdr, sizeof(ring_hdr) - 1);
             for (size_t i = 0; i < count; ++i) {
