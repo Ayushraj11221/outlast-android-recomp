@@ -431,12 +431,23 @@ void LeaveCriticalSection(CPUContext* ctx) noexcept {
     g_cs_cv.notify_all();
 }
 
+static void trace_sync_create(const char* what, uint64_t handle, CPUContext* ctx, const char* extra) {
+    static std::atomic<int> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) >= 400) return;
+    const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "%s h=0x%llx tid=%llu ret=0x%llx %s", what, (unsigned long long)handle,
+                  (unsigned long long)t_tid, (unsigned long long)ret, extra);
+    trace_shim_msg("SYNC", msg);
+}
+
 void CreateEvent_(CPUContext* ctx) noexcept {  // (attrs, manualReset, initialState, name)
     SyncObj o;
     o.kind = SyncObj::Event;
     o.manual = (ctx->rdx & 0xFF) != 0;
     o.signaled = (ctx->r8 & 0xFF) != 0;
     ctx->rax = sync_create(o);
+    trace_sync_create("Event", ctx->rax, ctx, o.signaled ? "signaled" : "unsignaled");
 }
 
 void SetEvent(CPUContext* ctx) noexcept { sync_set_signaled(ctx->rcx, true); ctx->rax = 1; }
@@ -455,6 +466,7 @@ void CreateMutex_(CPUContext* ctx) noexcept {  // (attrs, initialOwner, name)
         o.recursion = 1;
     }
     ctx->rax = sync_create(o);
+    trace_sync_create("Mutex", ctx->rax, ctx, "");
 }
 
 void ReleaseMutex(CPUContext* ctx) noexcept {
@@ -471,6 +483,7 @@ void CreateSemaphore_(CPUContext* ctx) noexcept {  // (attrs, initial, max, name
     o.kind = SyncObj::Semaphore;
     o.count = static_cast<int32_t>(ctx->rdx);
     ctx->rax = sync_create(o);
+    trace_sync_create("Semaphore", ctx->rax, ctx, "");
 }
 
 void ReleaseSemaphore(CPUContext* ctx) noexcept {  // (h, releaseCount, prevCountOut)
@@ -487,7 +500,7 @@ bool trace_first_time(const std::string& key);
 // Diagnostic: log each distinct (caller, handle) that starts a long/infinite wait,
 // so a stalled game shows which thread waits on what.
 static void trace_long_wait(const char* api, CPUContext* ctx, const uint64_t* hs, uint32_t n, uint32_t ms) {
-    if (ms < 1000) return;
+    if (ms < 20) return;
     const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
     char key[160];
     std::snprintf(key, sizeof(key), "W%llx/%llx", (unsigned long long)ret, (unsigned long long)(n ? hs[0] : 0));
@@ -1585,6 +1598,11 @@ void CreateThread(CPUContext* ctx) noexcept {
     thread_obj.kind = SyncObj::Thread;
     const uint64_t thread_handle = sync_create(thread_obj);
     const uint32_t cflags = (ctx->rsp != 0) ? mem_read<uint32_t>(ctx->rsp + 0x28) : 0U;
+    {
+        char tm[160];
+        std::snprintf(tm, sizeof(tm), "CreateThread h=0x%llx tid=%u start=0x%llx param=0x%llx flags=0x%x by_tid=%llu", (unsigned long long)thread_handle, tid, (unsigned long long)start_va, (unsigned long long)param_va, cflags, (unsigned long long)t_tid);
+        trace_shim_msg("THREAD", tm);
+    }
     if ((cflags & 0x4U) != 0) {
         std::lock_guard<std::mutex> lk(g_susp_mu);
         g_susp[thread_handle] = true;
@@ -1618,6 +1636,7 @@ void CreateThread(CPUContext* ctx) noexcept {
             }
             if (stk != MAP_FAILED) ::munmap(stk, kStackSz);
             if (teb != MAP_FAILED) ::munmap(teb, 8192);
+            trace_shim_msg("THREAD", "exit tid=" + std::to_string(tid));
             sync_set_signaled(thread_handle, true);
         }).detach();
     } else {
