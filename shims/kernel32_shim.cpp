@@ -186,6 +186,8 @@ std::unordered_map<uint64_t, MappedFileHandle> g_handles;
 uint64_t g_next_handle = 0x1000ULL;
 thread_local uint32_t g_last_error = 0;
 
+thread_local std::string g_last_raw_path;
+
 std::string utf16_to_posix_path(uint64_t wstr_va) {
     if (wstr_va == 0) {
         return {};
@@ -199,6 +201,7 @@ std::string utf16_to_posix_path(uint64_t wstr_va) {
         raw.push_back(ch == '\\' ? '/' : static_cast<char>(ch & 0x7F));
     }
 
+    g_last_raw_path = raw;
     if (raw.size() >= 2 && raw[1] == ':') {
         raw = raw.substr(2);
     }
@@ -643,7 +646,7 @@ bool trace_first_time(const std::string& key) {
 
 void trace_open_fail(const char* what, const std::string& path, int err) {
     if (!trace_first_time(std::string("F") + path)) return;
-    trace_shim_msg("FileNotFound", std::string(what) + " " + path + " errno=" + std::to_string(err));
+    trace_shim_msg("FileNotFound", std::string(what) + " " + path + " raw=" + g_last_raw_path + " errno=" + std::to_string(err));
 }
 
 void CopyFileW(CPUContext* ctx) noexcept {  // (src, dst, failIfExists)
