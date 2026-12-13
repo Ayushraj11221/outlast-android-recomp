@@ -60,6 +60,8 @@ void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
 }  // namespace xinput
 }  // namespace outlast::shims
 
+extern "C" void outlast_dump_waits() noexcept;
+
 namespace {
 
 std::atomic<bool> g_running{false};
@@ -1230,6 +1232,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                                   (unsigned long long)mc->rcx, (unsigned long long)mc->rdx, (unsigned long long)mc->rbx,
                                   (unsigned long long)mc->rsi, (unsigned long long)mc->rdi, (unsigned long long)mc->r8, (unsigned long long)mc->r9);
                     write_iat_trace_line(l);
+                    outlast_dump_waits();
                     const uint64_t rsp = mc->rsp;
                     if (rsp != 0 && rsp < sb && (sb - rsp) < (8ULL << 20)) {
                         std::string bt = "[STALL_STACK]";

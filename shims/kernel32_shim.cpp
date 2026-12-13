@@ -433,7 +433,7 @@ void LeaveCriticalSection(CPUContext* ctx) noexcept {
 
 static void trace_sync_create(const char* what, uint64_t handle, CPUContext* ctx, const char* extra) {
     static std::atomic<int> n{0};
-    if (n.fetch_add(1, std::memory_order_relaxed) >= 400) return;
+    if (n.fetch_add(1, std::memory_order_relaxed) >= 3000) return;
     const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
     char msg[200];
     std::snprintf(msg, sizeof(msg), "%s h=0x%llx tid=%llu ret=0x%llx %s", what, (unsigned long long)handle,
@@ -502,9 +502,14 @@ bool trace_first_time(const std::string& key);
 static void trace_long_wait(const char* api, CPUContext* ctx, const uint64_t* hs, uint32_t n, uint32_t ms) {
     if (ms < 20) return;
     const uint64_t ret = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0;
+    static std::mutex seen_mu;
+    static std::unordered_map<std::string, bool> seen;
     char key[160];
     std::snprintf(key, sizeof(key), "W%llx/%llx", (unsigned long long)ret, (unsigned long long)(n ? hs[0] : 0));
-    if (!trace_first_time(key)) return;
+    {
+        std::lock_guard<std::mutex> lk(seen_mu);
+        if (seen.size() >= 3000 || !seen.emplace(key, true).second) return;
+    }
     char msg[240];
     std::snprintf(msg, sizeof(msg), "%s tid=%llu ret=0x%llx h0=0x%llx n=%u ms=0x%x",
                   api, (unsigned long long)t_tid, (unsigned long long)ret,
@@ -512,9 +517,45 @@ static void trace_long_wait(const char* api, CPUContext* ctx, const uint64_t* hs
     trace_shim_msg("LongWait", msg);
 }
 
+struct WaitRec { uint64_t h; uint64_t ret; uint32_t ms; uint32_t n; };
+static std::mutex g_wait_mu;
+static std::unordered_map<uint64_t, WaitRec> g_waits;  // tid -> what it is blocked on
+struct WaitScope {
+    uint64_t tid;
+    WaitScope(uint64_t t, const WaitRec& r) : tid(t) { std::lock_guard<std::mutex> lk(g_wait_mu); g_waits[tid] = r; }
+    ~WaitScope() { std::lock_guard<std::mutex> lk(g_wait_mu); g_waits.erase(tid); }
+};
+
+extern "C" void outlast_dump_waits() noexcept {
+    std::vector<std::pair<uint64_t, WaitRec>> snap;
+    {
+        std::lock_guard<std::mutex> lk(g_wait_mu);
+        for (auto& kv : g_waits) snap.push_back(kv);
+    }
+    for (auto& kv : snap) {
+        const char* kind = "?";
+        int sig = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_sync_mu);
+            auto it = g_sync.find(kv.second.h);
+            if (it != g_sync.end()) {
+                static const char* names[] = {"Event", "Mutex", "Semaphore", "Thread"};
+                kind = names[it->second.kind];
+                sig = it->second.signaled ? 1 : 0;
+            }
+        }
+        char msg[220];
+        std::snprintf(msg, sizeof(msg), "tid=%llu h0=0x%llx n=%u kind=%s signaled=%d ms=0x%x ret=0x%llx",
+                      (unsigned long long)kv.first, (unsigned long long)kv.second.h, kv.second.n, kind, sig,
+                      kv.second.ms, (unsigned long long)kv.second.ret);
+        trace_shim_msg("WAITING", msg);
+    }
+}
+
 void WaitForSingleObject(CPUContext* ctx) noexcept {
     const uint64_t h = ctx->rcx;
     trace_long_wait("WaitSingle", ctx, &h, 1, static_cast<uint32_t>(ctx->rdx));
+    WaitScope ws(t_tid, WaitRec{h, ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0, static_cast<uint32_t>(ctx->rdx), 1});
     ctx->rax = sync_wait(&h, 1, false, static_cast<uint32_t>(ctx->rdx));
 }
 
@@ -523,6 +564,7 @@ void WaitForMultipleObjects(CPUContext* ctx) noexcept {  // (count, handles, wai
     uint64_t hs[64];
     for (uint32_t i = 0; i < n; ++i) hs[i] = mem_read<uint64_t>(ctx->rdx + 8ULL * i);
     trace_long_wait("WaitMulti", ctx, hs, n, static_cast<uint32_t>(ctx->r9));
+    WaitScope ws(t_tid, WaitRec{n ? hs[0] : 0, ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0, static_cast<uint32_t>(ctx->r9), n});
     ctx->rax = sync_wait(hs, n, (ctx->r8 & 0xFF) != 0, static_cast<uint32_t>(ctx->r9));
 }
 
