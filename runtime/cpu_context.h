@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 
 #include <algorithm>
 #include <cmath>
@@ -307,6 +308,11 @@ extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va
                                               uint64_t rcx_va, uint64_t rdx_va) __attribute__((weak));
 
 namespace outlast {
+
+// Global lock used for guest instructions with a LOCK prefix (keeps lifted atomics atomic).
+inline std::atomic_flag g_x86_lock = ATOMIC_FLAG_INIT;
+inline void x86_lock_acquire() noexcept { while (g_x86_lock.test_and_set(std::memory_order_acquire)) {} }
+inline void x86_lock_release() noexcept { g_x86_lock.clear(std::memory_order_release); }
 
 inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept {
     if (g_func_table.dispatch(target_va, ctx)) {

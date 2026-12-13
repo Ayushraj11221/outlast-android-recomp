@@ -1241,10 +1241,16 @@ def switch_targets(insns, read_va, image_base: int, start: int, end: int) -> Lis
         if mem.scale != 4 or mem.base == 0 or mem.disp < 0x1000:
             continue
         raw = read_va(image_base + mem.disp, 4 * 4096)
+        bad = 0
         for off in range(0, len(raw) - 3, 4):
             target = image_base + struct.unpack_from("<I", raw, off)[0]
             if not start <= target < end:
-                break
+                # a default/out-of-function case (tail into a chunk) must not end the scan
+                bad += 1
+                if bad > 4:
+                    break
+                continue
+            bad = 0
             targets.add(target)
     return sorted(targets)
 
@@ -1323,7 +1329,14 @@ def lift_function(
                 lines.append("      default: outlast::dispatch_indirect_call(_t, ctx); return;")
                 lines.append("      } }")
                 continue
-        lines.extend(lift_instruction(i, func_lo, func_end, known_funcs, local_labels))
+        lifted = lift_instruction(i, func_lo, func_end, known_funcs, local_labels)
+        if len(i.bytes) and 0xF0 in bytes(i.bytes[:4]) and i.mnemonic not in ("jmp", "call", "ret"):
+            # LOCK prefix: serialise through one global spinlock (labels stay outside the lock)
+            lbl = [l for l in lifted if l.endswith(":") and l.startswith("L_")]
+            rest = [l for l in lifted if l not in lbl]
+            if not any("goto " in l or "return" in l for l in rest):
+                lifted = lbl + ["    outlast::x86_lock_acquire();"] + rest + ["    outlast::x86_lock_release();"]
+        lines.extend(lifted)
     lines.append("}")
     return "\n".join(lines)
 
