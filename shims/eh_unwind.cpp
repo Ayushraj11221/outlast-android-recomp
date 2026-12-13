@@ -341,7 +341,7 @@ bool catch_type_matches(const Memory& m, uint64_t handler_desc_va,
 
 // Walk the unwind map from state while state > limit.
 void add_actions(const Memory& m, const FuncInfoRec& f, int32_t state,
-                 uint64_t establisher, int32_t limit,
+                 uint64_t establisher, uint64_t frame_rsp, int32_t limit,
                  std::vector<UnwindAction>& out) {
   int32_t s = state;
   for (int guard = 0; s >= 0 && s > limit && guard < 4096; ++guard) {
@@ -353,6 +353,7 @@ void add_actions(const Memory& m, const FuncInfoRec& f, int32_t state,
       UnwindAction a;
       a.funclet_va = m.image_base + (uint32_t)disp_action;
       a.establisher = establisher;
+      a.frame_rsp = frame_rsp;
       out.push_back(a);
     }
     s = to_state;
@@ -536,13 +537,14 @@ CatchResult find_cxx_catch(const Memory& mem, const Regs& at_throw,
           res.catch_high = tb.catch_high;
           res.frames_unwound = frames;
           res.regs_at_frame = cur;  // registers as they are inside the catching frame (not its caller's)
-          add_actions(mem, fi, state, establisher, tb.try_low - 1,
+          add_actions(mem, fi, state, establisher, cur.r[4], tb.try_low - 1,
                       res.unwind_actions);
           return res;
         }
       }
       // No catch here: run this frame's destructors and keep going.
-      add_actions(mem, fi, state, establisher, -1, res.unwind_actions);
+      add_actions(mem, fi, state, establisher, cur.r[4], -1,
+                  res.unwind_actions);
     }
 
     res.frames_unwound = frames + 1;
@@ -558,6 +560,15 @@ void run_unwind_actions(CatchResult& res, CPUContext* ctx) {
   // closest to the throw) is first. Walk the list in that order.
   for (size_t k = 0; k < res.unwind_actions.size(); ++k) {
     const UnwindAction& a = res.unwind_actions[k];
+    const uint64_t base = a.frame_rsp != 0 ? a.frame_rsp : res.regs_at_frame.r[4];
+    // x64: the callee needs one return address slot at [rsp]. Push it only for
+    // actions that carry a real frame rsp (from find_cxx_catch); a hand built
+    // CatchResult may hold register values that are not readable.
+    ctx->rsp = base;
+    if (a.frame_rsp != 0) {
+      ctx->rsp = base - 8;
+      mem_write<uint64_t>(ctx->rsp, 0);
+    }
     ctx->rdx = a.establisher;
     (void)g_func_table.dispatch(a.funclet_va, ctx);
     restore_regs(*ctx, res.regs_at_frame);

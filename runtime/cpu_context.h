@@ -277,7 +277,8 @@ public:
         return nullptr;
     }
 
-    inline bool dispatch(uint64_t target_va, CPUContext* ctx) const noexcept {
+    // Not noexcept: with --eh a called lifted function may throw GuestException.
+    inline bool dispatch(uint64_t target_va, CPUContext* ctx) const {
         if (LiftedFunc fn = lookup(target_va)) {
             fn(ctx);
             return true;
@@ -314,7 +315,7 @@ inline std::atomic_flag g_x86_lock = ATOMIC_FLAG_INIT;
 inline void x86_lock_acquire() noexcept { while (g_x86_lock.test_and_set(std::memory_order_acquire)) {} }
 inline void x86_lock_release() noexcept { g_x86_lock.clear(std::memory_order_release); }
 
-inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) noexcept {
+inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
     if (g_func_table.dispatch(target_va, ctx)) {
         return true;
     }
