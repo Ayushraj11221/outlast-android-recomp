@@ -63,6 +63,7 @@ void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
 }  // namespace outlast::shims
 
 extern "C" void outlast_dump_waits() noexcept;
+extern "C" void outlast_sample_thread_pcs() noexcept;
 extern "C" void outlast_dump_thread_apis() noexcept;
 extern "C" void outlast_dump_thread_stacks() noexcept;
 extern "C" uint32_t outlast_current_tid() noexcept;
@@ -1333,6 +1334,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                     outlast_dump_waits();
                     outlast_dump_thread_apis();
                     outlast_dump_thread_stacks();
+                    outlast_sample_thread_pcs();
                     const uint64_t rsp = mc->rsp;
                     if (rsp != 0 && rsp < sb && (sb - rsp) < (8ULL << 20)) {
                         std::string bt = "[STALL_STACK]";

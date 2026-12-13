@@ -1,3 +1,6 @@
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <signal.h>
 #include "../runtime/cpu_context.h"
 #include "shim_registry.h"
 
@@ -1695,9 +1698,59 @@ void RaiseException(CPUContext* ctx) noexcept {
 }
 
 // Live guest threads (created by CreateThread): lets the stall detector print where each one is.
-struct ThreadReg { outlast::CPUContext* ctx; uint64_t stack_base; };
+struct ThreadReg { outlast::CPUContext* ctx; uint64_t stack_base; int native_tid; };
 static std::mutex g_thr_mu;
 static std::unordered_map<uint32_t, ThreadReg> g_thr_reg;
+
+// Sample where each guest thread is executing right now (native PC -> lifted function name) so a
+// spinning thread can be named. SIGUSR2 handler only stores PC/LR; symbol lookup happens afterwards.
+static std::atomic<uint64_t> g_samp_pc{0}, g_samp_lr{0};
+static void sample_sig(int, siginfo_t*, void* uc_) {
+    auto* uc = static_cast<ucontext_t*>(uc_);
+#if defined(__aarch64__)
+    g_samp_lr.store(uc->uc_mcontext.regs[30], std::memory_order_relaxed);
+    g_samp_pc.store(uc->uc_mcontext.pc, std::memory_order_release);
+#else
+    (void)uc;
+    g_samp_pc.store(1, std::memory_order_release);
+#endif
+}
+static std::string sym_of(uint64_t a) {
+    Dl_info di{};
+    char b[200];
+    if (a > 1 && ::dladdr(reinterpret_cast<void*>(a), &di) && di.dli_sname) {
+        std::snprintf(b, sizeof(b), "%s+0x%llx", di.dli_sname, (unsigned long long)(a - reinterpret_cast<uint64_t>(di.dli_saddr)));
+    } else {
+        std::snprintf(b, sizeof(b), "0x%llx", (unsigned long long)a);
+    }
+    return b;
+}
+extern "C" void outlast_sample_thread_pcs() noexcept {
+    struct sigaction sa{};
+    sa.sa_sigaction = sample_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGUSR2, &sa, nullptr);
+    std::vector<std::pair<uint32_t, ThreadReg>> snap;
+    {
+        std::lock_guard<std::mutex> lk(g_thr_mu);
+        for (auto& kv : g_thr_reg) snap.push_back(kv);
+    }
+    for (auto& kv : snap) {
+        std::string line = "[PCSAMPLE] tid=" + std::to_string(kv.first);
+        for (int n = 0; n < 4; ++n) {
+            g_samp_pc.store(0, std::memory_order_relaxed);
+            ::syscall(SYS_tgkill, ::getpid(), kv.second.native_tid, SIGUSR2);
+            for (int w = 0; w < 200 && g_samp_pc.load(std::memory_order_acquire) == 0; ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const uint64_t pc = g_samp_pc.load(std::memory_order_acquire);
+            if (pc == 0) { line += " (no-reply)"; break; }
+            line += " " + sym_of(pc) + "<" + sym_of(g_samp_lr.load(std::memory_order_relaxed));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+        trace_shim_msg("PCSAMPLE", line);
+    }
+}
 
 extern "C" void outlast_dump_thread_stacks() noexcept {
     std::vector<std::pair<uint32_t, ThreadReg>> snap;
@@ -1780,7 +1833,7 @@ void CreateThread(CPUContext* ctx) noexcept {
                 tctx.rcx = param_va;
                 {
                     std::lock_guard<std::mutex> lk(g_thr_mu);
-                    g_thr_reg[tid] = ThreadReg{&tctx, stack_base};
+                    g_thr_reg[tid] = ThreadReg{&tctx, stack_base, static_cast<int>(::syscall(SYS_gettid))};
                 }
                 (void)outlast::g_func_table.dispatch(start_va, &tctx);
                 {
