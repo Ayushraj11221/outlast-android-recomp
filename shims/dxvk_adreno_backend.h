@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include <cstdint>
 #include <vector>
 
@@ -66,6 +67,10 @@ public:
     // Optimization 3: Unlocked 120Hz swapchain presentation + VkTimelineSemaphore triple-buffering.
     bool begin_frame(uint32_t& out_image_index) noexcept;
     bool present_frame(uint32_t image_index) noexcept;
+    // Acquire + clear + present in one locked step. Used by the D3D9 Present path so the
+    // swapchain image is always acquired before it is presented (was UB before).
+    bool present_next() noexcept;
+    bool external_presenting() const noexcept { return ext_present_.load(std::memory_order_acquire); }
 
     // Clear colour requested by the guest (IDirect3DDevice9::Clear). D3DCOLOR is 0xAARRGGBB.
     // Once set, present_frame() clears the swapchain image with this RGB instead of the
@@ -86,6 +91,8 @@ public:
     }
 
 private:
+    std::mutex present_mu_;
+    std::atomic<bool> ext_present_{false};
     AdrenoVulkanBackend() = default;
     ~AdrenoVulkanBackend();
 

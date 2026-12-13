@@ -775,6 +775,16 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
     return pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR;
 }
 
+bool AdrenoVulkanBackend::present_next() noexcept {
+    std::lock_guard<std::mutex> lk(present_mu_);
+    ext_present_.store(true, std::memory_order_release);
+    uint32_t idx = 0;
+    if (!begin_frame(idx)) {
+        return false;
+    }
+    return present_frame(idx);
+}
+
 uint64_t AdrenoVulkanBackend::advance_timeline() noexcept {
     return ++timeline_value_;
 }

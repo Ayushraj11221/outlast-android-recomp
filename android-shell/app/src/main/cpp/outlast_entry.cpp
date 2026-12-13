@@ -1173,7 +1173,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
 
     auto& backend = outlast::gfx::AdrenoVulkanBackend::instance();
     uint32_t img_idx = 0;
-    if (!g_first_present_done.load(std::memory_order_acquire) &&
+    if (!g_first_present_done.load(std::memory_order_acquire) && !backend.external_presenting() &&
         backend.is_initialized() && backend.has_swapchain() && backend.begin_frame(img_idx)) {
         (void)backend.present_frame(img_idx);
     }
