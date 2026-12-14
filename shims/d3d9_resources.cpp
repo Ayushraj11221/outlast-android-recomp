@@ -1863,6 +1863,22 @@ uint64_t default_render_target() noexcept {
     return va;
 }
 
+// Read-only views for the draw recorder. No ref count changes.
+uint64_t current_render_target(uint32_t index) noexcept {
+    if (index >= 4) {
+        return 0;
+    }
+    uint64_t va = g_rt[index].load(std::memory_order_acquire);
+    if (va == 0) {
+        va = default_render_target();
+    }
+    return va;
+}
+
+uint64_t current_depth_stencil() noexcept {
+    return g_depth.load(std::memory_order_acquire);
+}
+
 void set_render_target(CPUContext* ctx) noexcept {
     bump(37);
     const uint32_t index = static_cast<uint32_t>(ctx->rdx);

@@ -137,6 +137,11 @@ struct StateBlock {
 
 std::atomic<uint32_t> g_slot_calls[128];
 
+// Bumped by every shader-constant Set* call and by state block Apply. The draw
+// recorder stores these counters instead of copying the constant registers.
+std::atomic<uint64_t> g_vs_const_generation{0};
+std::atomic<uint64_t> g_ps_const_generation{0};
+
 inline void note_slot(uint32_t slot) noexcept {
     if (slot < 128) {
         g_slot_calls[slot].fetch_add(1, std::memory_order_relaxed);
@@ -891,6 +896,7 @@ void device_set_vertex_shader_constant_f(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.vs_float[start * 4], count * 16ULL); });
+    g_vs_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -915,6 +921,7 @@ void device_set_vertex_shader_constant_i(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.vs_int[start * 4], count * 16ULL); });
+    g_vs_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -939,6 +946,7 @@ void device_set_vertex_shader_constant_b(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.vs_bool[start], count * 4ULL); });
+    g_vs_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -963,6 +971,7 @@ void device_set_pixel_shader_constant_f(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.ps_float[start * 4], count * 16ULL); });
+    g_ps_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -987,6 +996,7 @@ void device_set_pixel_shader_constant_i(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.ps_int[start * 4], count * 16ULL); });
+    g_ps_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -1011,6 +1021,7 @@ void device_set_pixel_shader_constant_b(CPUContext* ctx) noexcept {
         return;
     }
     apply_state([&](StateData& s) { copy_in(ctx->r8, &s.ps_bool[start], count * 4ULL); });
+    g_ps_const_generation.fetch_add(1, std::memory_order_relaxed);
     ctx->rax = kS_OK;
 }
 
@@ -1181,6 +1192,14 @@ void state_block_apply(CPUContext* ctx) noexcept {
                                   ? kSecVertex
                                   : (sb->type == kD3DSBT_PIXELSTATE) ? kSecPixel : (kSecVertex | kSecPixel | kSecCommon);
     capture_into(ds.data, sb->captured, sections);
+    // Restored constants may differ from the live ones, so the recorder's
+    // generations must move forward.
+    if ((sections & kSecVertex) != 0) {
+        g_vs_const_generation.fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((sections & kSecPixel) != 0) {
+        g_ps_const_generation.fetch_add(1, std::memory_order_relaxed);
+    }
     ctx->rax = kS_OK;
 }
 
@@ -1236,6 +1255,101 @@ void device_end_state_block(CPUContext* ctx) noexcept {
         mem_write<uint64_t>(ctx->rdx, reinterpret_cast<uint64_t>(sb));
     }
     ctx->rax = kS_OK;
+}
+
+// ---- read-only snapshot for the draw recorder ---------------------------
+// D3DRS indices used here: they are the header values, not slot numbers.
+namespace {
+constexpr uint32_t kRsZEnable = 7;
+constexpr uint32_t kRsFillMode = 8;
+constexpr uint32_t kRsZWriteEnable = 14;
+constexpr uint32_t kRsAlphaTestEnable = 15;
+constexpr uint32_t kRsSrcBlend = 19;
+constexpr uint32_t kRsDestBlend = 20;
+constexpr uint32_t kRsCullMode = 22;
+constexpr uint32_t kRsZFunc = 23;
+constexpr uint32_t kRsAlphaRef = 24;
+constexpr uint32_t kRsAlphaFunc = 25;
+constexpr uint32_t kRsAlphaBlendEnable = 27;
+constexpr uint32_t kRsStencilEnable = 52;
+constexpr uint32_t kRsStencilFail = 53;
+constexpr uint32_t kRsStencilZFail = 54;
+constexpr uint32_t kRsStencilPass = 55;
+constexpr uint32_t kRsStencilFunc = 56;
+constexpr uint32_t kRsStencilRef = 57;
+constexpr uint32_t kRsStencilMask = 58;
+constexpr uint32_t kRsStencilWriteMask = 59;
+constexpr uint32_t kRsColorWriteEnable = 168;
+constexpr uint32_t kRsBlendOp = 171;
+constexpr uint32_t kRsScissorTestEnable = 174;
+constexpr uint32_t kRsSrgbWriteEnable = 194;
+
+// Sampler state types (D3DSAMP_*).
+constexpr uint32_t kSampAddressU = 1;
+constexpr uint32_t kSampAddressV = 2;
+constexpr uint32_t kSampAddressW = 3;
+constexpr uint32_t kSampMagFilter = 5;
+constexpr uint32_t kSampMinFilter = 6;
+constexpr uint32_t kSampMipFilter = 7;
+constexpr uint32_t kSampMaxAnisotropy = 10;
+}  // namespace
+
+bool device_draw_state(DrawDeviceState* out) noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+    read_state([&](const StateData& s) {
+        out->vertex_declaration = s.vertex_declaration;
+        out->vertex_shader = s.vertex_shader;
+        out->pixel_shader = s.pixel_shader;
+        out->index_buffer = s.index_buffer;
+        out->fvf = s.fvf;
+        for (uint32_t i = 0; i < kDrawSnapshotTextures; ++i) {
+            out->textures[i] = s.textures[i];
+            out->streams[i].buffer = s.streams[i].buffer;
+            out->streams[i].offset = s.streams[i].offset;
+            out->streams[i].stride = s.streams[i].stride;
+            out->sampler[i][0] = s.sampler_state[i][kSampAddressU];
+            out->sampler[i][1] = s.sampler_state[i][kSampAddressV];
+            out->sampler[i][2] = s.sampler_state[i][kSampAddressW];
+            out->sampler[i][3] = s.sampler_state[i][kSampMagFilter];
+            out->sampler[i][4] = s.sampler_state[i][kSampMinFilter];
+            out->sampler[i][5] = s.sampler_state[i][kSampMipFilter];
+            out->sampler[i][6] = s.sampler_state[i][kSampMaxAnisotropy];
+        }
+        out->zenable = s.render_state[kRsZEnable];
+        out->zwrite_enable = s.render_state[kRsZWriteEnable];
+        out->zfunc = s.render_state[kRsZFunc];
+        out->cull_mode = s.render_state[kRsCullMode];
+        out->alpha_blend_enable = s.render_state[kRsAlphaBlendEnable];
+        out->src_blend = s.render_state[kRsSrcBlend];
+        out->dest_blend = s.render_state[kRsDestBlend];
+        out->blend_op = s.render_state[kRsBlendOp];
+        out->alpha_test_enable = s.render_state[kRsAlphaTestEnable];
+        out->alpha_ref = s.render_state[kRsAlphaRef];
+        out->alpha_func = s.render_state[kRsAlphaFunc];
+        out->color_write_enable = s.render_state[kRsColorWriteEnable];
+        out->fill_mode = s.render_state[kRsFillMode];
+        out->srgb_write_enable = s.render_state[kRsSrgbWriteEnable];
+        out->stencil_enable = s.render_state[kRsStencilEnable];
+        out->stencil_fail = s.render_state[kRsStencilFail];
+        out->stencil_zfail = s.render_state[kRsStencilZFail];
+        out->stencil_pass = s.render_state[kRsStencilPass];
+        out->stencil_func = s.render_state[kRsStencilFunc];
+        out->stencil_ref = s.render_state[kRsStencilRef];
+        out->stencil_mask = s.render_state[kRsStencilMask];
+        out->stencil_write_mask = s.render_state[kRsStencilWriteMask];
+        out->scissor_test_enable = s.render_state[kRsScissorTestEnable];
+        for (uint32_t i = 0; i < 4; ++i) {
+            out->viewport[i] = s.viewport[i];
+            out->scissor[i] = s.scissor[i];
+        }
+        out->viewport_min_z = s.viewport_min_z;
+        out->viewport_max_z = s.viewport_max_z;
+        out->vs_const_generation = g_vs_const_generation.load(std::memory_order_relaxed);
+        out->ps_const_generation = g_ps_const_generation.load(std::memory_order_relaxed);
+    });
+    return true;
 }
 
 }  // namespace outlast::shims::d3d9

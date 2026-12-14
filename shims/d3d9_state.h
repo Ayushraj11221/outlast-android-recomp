@@ -102,6 +102,71 @@ void device_get_pixel_shader_constant_i(CPUContext* ctx) noexcept;  // 112
 void device_set_pixel_shader_constant_b(CPUContext* ctx) noexcept;  // 113
 void device_get_pixel_shader_constant_b(CPUContext* ctx) noexcept;  // 114
 
+// ---- read-only snapshot for the draw recorder -----------------------------
+// The draw recorder needs a consistent copy of the device state at draw time.
+// This struct holds only the fields a draw depends on, so one short copy is
+// enough and the caller never holds the state mutex.
+
+constexpr uint32_t kDrawSnapshotStreams = 16;
+constexpr uint32_t kDrawSnapshotTextures = 16;
+
+struct DrawStreamState {
+    uint64_t buffer = 0;
+    uint32_t offset = 0;
+    uint32_t stride = 0;
+};
+
+struct DrawDeviceState {
+    uint64_t vertex_declaration = 0;
+    uint64_t vertex_shader = 0;
+    uint64_t pixel_shader = 0;
+    uint64_t index_buffer = 0;
+    uint32_t fvf = 0;
+    uint64_t textures[kDrawSnapshotTextures]{};
+    DrawStreamState streams[kDrawSnapshotStreams]{};
+    // Sampler states for samplers 0..15: address U/V/W, mag/min/mip filter,
+    // max anisotropy.
+    uint32_t sampler[kDrawSnapshotTextures][7]{};
+    // Render states, named after their D3DRS_ constants.
+    uint32_t zenable = 0;
+    uint32_t zwrite_enable = 0;
+    uint32_t zfunc = 0;
+    uint32_t cull_mode = 0;
+    uint32_t alpha_blend_enable = 0;
+    uint32_t src_blend = 0;
+    uint32_t dest_blend = 0;
+    uint32_t blend_op = 0;
+    uint32_t alpha_test_enable = 0;
+    uint32_t alpha_ref = 0;
+    uint32_t alpha_func = 0;
+    uint32_t color_write_enable = 0;
+    uint32_t fill_mode = 0;
+    uint32_t srgb_write_enable = 0;
+    uint32_t stencil_enable = 0;
+    uint32_t stencil_fail = 0;
+    uint32_t stencil_zfail = 0;
+    uint32_t stencil_pass = 0;
+    uint32_t stencil_func = 0;
+    uint32_t stencil_ref = 0;
+    uint32_t stencil_mask = 0;
+    uint32_t stencil_write_mask = 0;
+    uint32_t scissor_test_enable = 0;
+    uint32_t viewport[4]{};  // X, Y, Width, Height
+    float viewport_min_z = 0.0f;
+    float viewport_max_z = 1.0f;
+    int32_t scissor[4]{};  // RECT
+    // Bumped by every shader-constant Set* call (and by state block Apply), so
+    // the recorder can tell whether the constants changed since the last draw
+    // without copying 8 KB of registers.
+    uint64_t vs_const_generation = 0;
+    uint64_t ps_const_generation = 0;
+};
+
+// Copies the draw-relevant device state and writes every member of `out`, so the
+// caller does not have to zero the struct. Returns false only when `out` is
+// null (the same as a plain zeroed snapshot).
+bool device_draw_state(DrawDeviceState* out) noexcept;
+
 // ---- IDirect3DStateBlock9 methods ----------------------------------------
 void state_block_get_device(CPUContext* ctx) noexcept;  // 3
 void state_block_capture(CPUContext* ctx) noexcept;     // 4

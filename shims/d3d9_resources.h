@@ -116,4 +116,10 @@ uint64_t level_size(uint64_t object_va, uint32_t face, uint32_t level) noexcept;
 const uint8_t* level_data(uint64_t object_va, uint32_t face, uint32_t level) noexcept;
 uint32_t dirty_generation(uint64_t object_va) noexcept;
 
+// Current render target (index 0..3; the default one when nothing was set) and
+// current depth-stencil surface. Read-only and never changes a ref count, so a
+// reader can store the pointer without keeping the object alive.
+uint64_t current_render_target(uint32_t index) noexcept;
+uint64_t current_depth_stencil() noexcept;
+
 }  // namespace outlast::shims::d3d9res
