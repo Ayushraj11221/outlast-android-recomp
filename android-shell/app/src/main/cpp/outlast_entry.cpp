@@ -1323,6 +1323,13 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                       rss_mb, g_fps.load(std::memory_order_relaxed),
                       last_api);
         write_iat_trace_line(hb_buf);
+        {   // every 20th heartbeat: how many D3D9 device calls the game made (state layer + stubs)
+            static int s_d3d_dump = 0;
+            if ((++s_d3d_dump % 20) == 1) {
+                outlast_dump_d3d_calls();
+                outlast_dump_d3d_state_calls();
+            }
+        }
 
         // Stall detector: if no IAT call happened for several heartbeats, dump where the
         // main guest thread is (register state and guest return addresses on its stack).
