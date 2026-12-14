@@ -798,7 +798,7 @@ void device_get_software_vertex_processing(CPUContext* ctx) noexcept {
 // SetNPatchMode(this, FLOAT nSegments): the float arrives in xmm1.
 void device_set_npatch_mode(CPUContext* ctx) noexcept {
     note_slot(79);
-    const float segments = ctx->xmm[1].f32[0];
+    const float segments = ctx->xmm[0].f32[0];  // first float argument -> xmm0
     apply_state([&](StateData& s) { s.npatch_mode = segments; });
     ctx->rax = kS_OK;
 }
@@ -1039,7 +1039,7 @@ void device_set_stream_source(CPUContext* ctx) noexcept {
     StreamSource src;
     src.buffer = ctx->r8;
     src.offset = static_cast<uint32_t>(ctx->r9);
-    src.stride = static_cast<uint32_t>(stack_arg(ctx, 1));
+    src.stride = static_cast<uint32_t>(stack_arg(ctx, 0));  // Stride is argument 4
     apply_state([&](StateData& s) { s.streams[stream] = src; });
     ctx->rax = kS_OK;
 }

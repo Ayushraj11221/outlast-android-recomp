@@ -467,7 +467,7 @@ int main() {
         check(c.rax == 1, "software vertex processing round trip");
 
         c = make_ctx();
-        c.xmm[1].f32[0] = 3.5f;
+        c.xmm[0].f32[0] = 3.5f;  // a float argument goes to xmm0
         d3d::device_set_npatch_mode(&c);
         c = make_ctx();
         d3d::device_get_npatch_mode(&c);
@@ -519,7 +519,7 @@ int main() {
         c.rdx = 4;
         c.r8 = 0x7777;
         c.r9 = 128;
-        set_stack_arg(c, 1, 32);  // Stride is the 5th argument
+        set_stack_arg(c, 0, 32);  // arg4 = Stride
         d3d::device_set_stream_source(&c);
         check(c.rax == kS_OK, "SetStreamSource returns S_OK");
         c = make_ctx();
