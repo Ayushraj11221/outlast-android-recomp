@@ -406,8 +406,20 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
                   last_api);
     g_has_crash.store(true, std::memory_order_release);
 
-    if (g_trace_file_path[0] != '\0') {
-        const int fd = ::open(g_trace_file_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    for (int pass = 0; pass < 2 && g_trace_file_path[0] != '\0'; ++pass) {
+        char crash_path[sizeof(g_trace_file_path) + 16];
+        const char* target = g_trace_file_path;
+        int oflags = O_WRONLY | O_CREAT | O_APPEND;
+        if (pass == 1) {
+            // second copy in crash_last.txt (same folder), truncated, easy to find
+            std::snprintf(crash_path, sizeof(crash_path), "%s", g_trace_file_path);
+            char* slash = std::strrchr(crash_path, '/');
+            if (slash == nullptr) break;
+            std::snprintf(slash + 1, sizeof(crash_path) - static_cast<size_t>(slash + 1 - crash_path), "crash_last.txt");
+            target = crash_path;
+            oflags = O_WRONLY | O_CREAT | O_TRUNC;
+        }
+        const int fd = ::open(target, oflags, 0666);
         if (fd >= 0) {
             char msg[1024];
             const int n = std::snprintf(
@@ -495,7 +507,7 @@ void open_iat_trace_file(const std::string& root_dir) noexcept {
     }
     const std::string trace_path = root_dir + "/iat_trace.log";
     (void)std::rename(trace_path.c_str(), (root_dir + "/iat_trace_prev.log").c_str());
-    g_trace_file = std::fopen(trace_path.c_str(), "w");
+    g_trace_file = std::fopen(trace_path.c_str(), "a");  // append: raw crash-handler writes must not be overwritten
     if (g_trace_file != nullptr) {
         std::fprintf(g_trace_file, "=== Outlast ARM64 Recomp IAT Execution Trace ===\n");
         std::fflush(g_trace_file);
