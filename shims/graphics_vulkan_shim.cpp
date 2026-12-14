@@ -1,4 +1,5 @@
 #include "dxvk_adreno_backend.h"
+#include "d3d9_recorder.h"
 #include "d3d9_resources.h"
 #include "d3d9_state.h"
 #include "shim_registry.h"
@@ -257,6 +258,8 @@ void d3d9_device_end_scene(CPUContext* ctx) noexcept {
 // IDirect3DDevice9::Clear(this, Count, pRects, Flags, Color, Z, Stencil).
 // Win64: Color is the 5th argument, so it sits at [rsp + 0x28].
 void d3d9_device_clear(CPUContext* ctx) noexcept {
+    // Recorder hook: records the clear, then the existing behaviour runs.
+    outlast::shims::d3d9rec::notify_clear(ctx);
     const uint32_t color = (ctx->rsp != 0) ? mem_read<uint32_t>(ctx->rsp + 0x28) : 0U;
     g_d3d9_clear_color.store(color, std::memory_order_relaxed);
     AdrenoVulkanBackend::instance().set_clear_color(color);
@@ -289,6 +292,8 @@ void d3d9_dev_present_impl(uint32_t image_index) noexcept {
 void d3d9_device_present(CPUContext* ctx) noexcept {
     auto* dev = reinterpret_cast<D3D9DeviceObject*>(mem_translate(ctx->rcx));
     d3d9_dev_present_impl((dev != nullptr) ? dev->current_image_index : 0U);
+    // Recorder hook: closes the recorded frame and publishes it.
+    outlast::shims::d3d9rec::notify_present();
     ctx->rax = kS_OK;
 }
 
@@ -912,6 +917,17 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
         v.methods[86] = com_method<&create_vertex_declaration>();
         v.methods[91] = com_method<&create_vertex_shader>();
         v.methods[106] = com_method<&create_pixel_shader>();
+        // Draw recorder: slots 81..85 record the draw and return S_OK.
+        using outlast::shims::d3d9rec::draw_indexed_primitive;
+        using outlast::shims::d3d9rec::draw_indexed_primitive_up;
+        using outlast::shims::d3d9rec::draw_primitive;
+        using outlast::shims::d3d9rec::draw_primitive_up;
+        using outlast::shims::d3d9rec::process_vertices;
+        v.methods[81] = com_method<&draw_primitive>();
+        v.methods[82] = com_method<&draw_indexed_primitive>();
+        v.methods[83] = com_method<&draw_primitive_up>();
+        v.methods[84] = com_method<&draw_indexed_primitive_up>();
+        v.methods[85] = com_method<&process_vertices>();
         v.methods[118] = com_method<&d3d9_dev_create_query>();
         // Stateful methods: shims/d3d9_state.cpp remembers Set* values and answers Get*.
         using namespace outlast::shims::d3d9;
