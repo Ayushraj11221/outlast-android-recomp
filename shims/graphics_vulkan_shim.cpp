@@ -1,4 +1,5 @@
 #include "dxvk_adreno_backend.h"
+#include "d3d9_state.h"
 #include "shim_registry.h"
 
 #include <array>
@@ -1145,6 +1146,75 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
         v.methods[91] = com_method<&d3d9_dev_create_vertex_shader>();
         v.methods[106] = com_method<&d3d9_dev_create_pixel_shader>();
         v.methods[118] = com_method<&d3d9_dev_create_query>();
+        // Stateful methods: shims/d3d9_state.cpp remembers Set* values and answers Get*.
+        using namespace outlast::shims::d3d9;
+        v.methods[3] = com_method<&device_test_cooperative_level>();
+        v.methods[4] = com_method<&device_get_available_texture_mem>();
+        v.methods[5] = com_method<&device_evict_managed_resources>();
+        v.methods[8] = com_method<&device_get_display_mode>();
+        v.methods[10] = com_method<&device_set_cursor_properties>();
+        v.methods[11] = com_method<&device_set_cursor_position>();
+        v.methods[12] = com_method<&device_show_cursor>();
+        v.methods[20] = com_method<&device_set_dialog_box_mode>();
+        v.methods[44] = com_method<&device_set_transform>();
+        v.methods[45] = com_method<&device_get_transform>();
+        v.methods[46] = com_method<&device_multiply_transform>();
+        v.methods[47] = com_method<&device_set_viewport>();
+        v.methods[48] = com_method<&device_get_viewport>();
+        v.methods[49] = com_method<&device_set_material>();
+        v.methods[50] = com_method<&device_get_material>();
+        v.methods[51] = com_method<&device_set_light>();
+        v.methods[52] = com_method<&device_get_light>();
+        v.methods[53] = com_method<&device_light_enable>();
+        v.methods[54] = com_method<&device_get_light_enable>();
+        v.methods[55] = com_method<&device_set_clip_plane>();
+        v.methods[56] = com_method<&device_get_clip_plane>();
+        v.methods[57] = com_method<&device_set_render_state>();
+        v.methods[58] = com_method<&device_get_render_state>();
+        v.methods[59] = com_method<&device_create_state_block>();
+        v.methods[60] = com_method<&device_begin_state_block>();
+        v.methods[61] = com_method<&device_end_state_block>();
+        v.methods[62] = com_method<&device_set_clip_status>();
+        v.methods[63] = com_method<&device_get_clip_status>();
+        v.methods[64] = com_method<&device_get_texture>();
+        v.methods[65] = com_method<&device_set_texture>();
+        v.methods[66] = com_method<&device_get_texture_stage_state>();
+        v.methods[67] = com_method<&device_set_texture_stage_state>();
+        v.methods[68] = com_method<&device_get_sampler_state>();
+        v.methods[69] = com_method<&device_set_sampler_state>();
+        v.methods[70] = com_method<&device_validate_device>();
+        v.methods[75] = com_method<&device_set_scissor_rect>();
+        v.methods[76] = com_method<&device_get_scissor_rect>();
+        v.methods[77] = com_method<&device_set_software_vertex_processing>();
+        v.methods[78] = com_method<&device_get_software_vertex_processing>();
+        v.methods[79] = com_method<&device_set_npatch_mode>();
+        v.methods[80] = com_method<&device_get_npatch_mode>();
+        v.methods[87] = com_method<&device_set_vertex_declaration>();
+        v.methods[88] = com_method<&device_get_vertex_declaration>();
+        v.methods[89] = com_method<&device_set_fvf>();
+        v.methods[90] = com_method<&device_get_fvf>();
+        v.methods[92] = com_method<&device_set_vertex_shader>();
+        v.methods[93] = com_method<&device_get_vertex_shader>();
+        v.methods[94] = com_method<&device_set_vertex_shader_constant_f>();
+        v.methods[95] = com_method<&device_get_vertex_shader_constant_f>();
+        v.methods[96] = com_method<&device_set_vertex_shader_constant_i>();
+        v.methods[97] = com_method<&device_get_vertex_shader_constant_i>();
+        v.methods[98] = com_method<&device_set_vertex_shader_constant_b>();
+        v.methods[99] = com_method<&device_get_vertex_shader_constant_b>();
+        v.methods[100] = com_method<&device_set_stream_source>();
+        v.methods[101] = com_method<&device_get_stream_source>();
+        v.methods[102] = com_method<&device_set_stream_source_freq>();
+        v.methods[103] = com_method<&device_get_stream_source_freq>();
+        v.methods[104] = com_method<&device_set_indices>();
+        v.methods[105] = com_method<&device_get_indices>();
+        v.methods[107] = com_method<&device_set_pixel_shader>();
+        v.methods[108] = com_method<&device_get_pixel_shader>();
+        v.methods[109] = com_method<&device_set_pixel_shader_constant_f>();
+        v.methods[110] = com_method<&device_get_pixel_shader_constant_f>();
+        v.methods[111] = com_method<&device_set_pixel_shader_constant_i>();
+        v.methods[112] = com_method<&device_get_pixel_shader_constant_i>();
+        v.methods[113] = com_method<&device_set_pixel_shader_constant_b>();
+        v.methods[114] = com_method<&device_get_pixel_shader_constant_b>();
         return v;
     }();
     g_d3d9_device.vtbl = &kDeviceVtbl;
@@ -1474,6 +1544,10 @@ void register_graphics_vulkan_shims() {
     }
     (void)&d3d9_device_begin_scene;
     (void)&stub_s_ok;
+    // The state-block methods in d3d9_state.cpp replace these two; keep them
+    // referenced so the unused-function warning stays off.
+    (void)&d3d9_dev_create_state_block;
+    (void)&d3d9_dev_end_state_block;
 }
 
 
