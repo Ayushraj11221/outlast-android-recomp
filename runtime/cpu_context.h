@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <initializer_list>
 
 #include <algorithm>
 #include <cmath>
@@ -314,6 +315,9 @@ namespace outlast {
 inline std::atomic_flag g_x86_lock = ATOMIC_FLAG_INIT;
 inline void x86_lock_acquire() noexcept { while (g_x86_lock.test_and_set(std::memory_order_acquire)) {} }
 inline void x86_lock_release() noexcept { g_x86_lock.clear(std::memory_order_release); }
+
+bool probe_hit(uint64_t addr) noexcept;
+void probe(uint64_t addr, CPUContext* ctx, std::initializer_list<uint64_t> mem_addrs) noexcept;
 
 inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
     if (g_func_table.dispatch(target_va, ctx)) {

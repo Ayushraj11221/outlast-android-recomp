@@ -1367,6 +1367,18 @@ def load_overrides() -> Dict[int, int]:
 OVERRIDES: Dict[int, int] = load_overrides()
 
 
+def load_probes() -> Dict[int, list]:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probes.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    return {int(k, 16): v for k, v in raw.items() if not k.startswith("_")}
+
+
+PROBES: Dict[int, list] = load_probes()
+
+
 def lift_function(
     md: "Cs",
     code: bytes,
@@ -1459,6 +1471,13 @@ def lift_function(
             rest = [l for l in lifted if l not in lbl]
             if not any("goto " in l or "return" in l for l in rest):
                 lifted = lbl + ["    outlast::x86_lock_acquire();"] + rest + ["    outlast::x86_lock_release();"]
+        if i.address in PROBES:
+            adds = ", ".join(f"ctx->{r} + {int(o)}ULL" for r, o in PROBES[i.address])
+            probe = [f"    if (outlast::probe_hit(0x{i.address:x}ULL)) outlast::probe(0x{i.address:x}ULL, ctx, {{{adds}}});"]
+            k = 0
+            while k < len(lifted) and lifted[k].startswith("L_") and lifted[k].endswith(":"):
+                k += 1
+            lifted = lifted[:k] + probe + lifted[k:]
         lines.extend(lifted)
     if eh:
         cond = " || ".join(f"(_eh_e.catch_funclet_va == 0x{c['funclet']:x}ULL)" for c in eh)
