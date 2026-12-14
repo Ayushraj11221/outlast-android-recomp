@@ -47,7 +47,7 @@ uint64_t rec_method() noexcept {
 // ---- limits ---------------------------------------------------------------
 constexpr uint32_t kMaxStreams = 16;
 constexpr uint32_t kMaxSamplers = 16;
-constexpr uint32_t kMaxDrawsPerFrame = 200000;
+constexpr uint32_t kMaxDrawsPerFrame = 20000;  // ~37 MB worst case at 1848 B/record (phone RAM)
 constexpr size_t kArenaCapBytes = 16u * 1024u * 1024u;
 constexpr uint32_t kClearRectMax = 4;
 
