@@ -1,3 +1,4 @@
+#include <malloc.h>
 #include <csignal>
 #include <fcntl.h>
 #include <ucontext.h>
@@ -595,6 +596,18 @@ extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va
                   static_cast<unsigned long long>(rcx_va), static_cast<unsigned long long>(rdx_va),
                   count);
     write_iat_trace_line(line);
+    if (ret_va == 0x1400f7e14ULL && count <= 4) {  // GC object loop: show the bad object's bytes
+        const uint64_t* q = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(rcx_va));
+        char l2[240];
+        std::snprintf(l2, sizeof(l2),
+                      "[BADOBJ] obj=0x%llx +0:%llx +8:%llx +10:%llx +18:%llx +20:%llx +28:%llx +30:%llx +38:%llx usable=%zu",
+                      static_cast<unsigned long long>(rcx_va),
+                      (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
+                      (unsigned long long)q[3], (unsigned long long)q[4], (unsigned long long)q[5],
+                      (unsigned long long)q[6], (unsigned long long)q[7],
+                      ::malloc_usable_size(reinterpret_cast<void*>(static_cast<uintptr_t>(rcx_va))));
+        write_iat_trace_line(l2);
+    }
 }
 
 extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
