@@ -1,9 +1,9 @@
 {
-  "_readme": "Debug probes: key = guest address, value = list of [register, offset] qwords to log. Logged as [PROBE] (first 8 hits, then every 262144th).",
-  "0x14080b0f8": [["rbx",104],["rbx",112],["rbx",120],["rbx",128],["rbx",136],["rbx",144]],
-  "0x14080b204": [["rbx",104],["rbx",112],["rbx",120],["rbx",128],["rbx",136],["rbx",144]],
-  "0x14080b39d": [["rbx",104],["rbx",112],["rbx",120],["rbx",128],["rbx",136],["rbx",144]],
-  "0x1409075d2": [["rcx",0],["rsi",24],["rdi",24],["rbx",24]],
-  "0x140235d72": [["rdi",24],["rdi",16]],
-  "0x140588fc0": [["rcx",0],["rcx",8],["rcx",16],["rcx",24]]
+  "_readme": "Debug probes: key = guest address, value = list of [register, offset] qwords to log ([PROBE] lines, with tid).",
+  "0x140c53b70": [["rcx",8],["rcx",16],["rdx",0]],
+  "0x140c53be0": [["rcx",8],["rcx",16]],
+  "0x140c542c0": [["rcx",0],["rcx",8],["rcx",16]],
+  "0x140047633": [["rcx",0],["rax",0]],
+  "0x140c43940": [["rcx",0]],
+  "0x1400fadb0": [["rcx",0]]
 }
