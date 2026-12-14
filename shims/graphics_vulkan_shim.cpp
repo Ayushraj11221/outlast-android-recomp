@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <string>
+#include <utility>
 
 extern "C" void outlast_report_boot_milestone(const char* milestone) __attribute__((weak));
 
@@ -28,6 +30,14 @@ constexpr uint64_t kE_INVALIDARG = 0x80070057ULL;
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
 void stub_one(CPUContext* ctx) noexcept { ctx->rax = 1; }
 void stub_s_ok(CPUContext* ctx) noexcept { ctx->rax = kS_OK; }
+
+// Per-slot call counters for IDirect3DDevice9 methods that are still stubs (dumped on a stall).
+std::atomic<uint32_t> g_dev_stub_calls[128];
+template <size_t I>
+void stub_counted(CPUContext* ctx) noexcept {
+    g_dev_stub_calls[I].fetch_add(1, std::memory_order_relaxed);
+    ctx->rax = kS_OK;
+}
 
 // Minimal Win64 COM vtable layouts so lifted UE3 DirectX calls have valid vtable targets.
 struct ComVtableHeader {
@@ -1103,7 +1113,9 @@ void d3d9_dev_create_query(CPUContext* ctx) noexcept {
 void d3d9_create_device(CPUContext* ctx) noexcept {
     static const ComVtableHeader kDeviceVtbl = []() {
         ComVtableHeader v{};
-        for (auto& m : v.methods) m = com_method<&stub_s_ok>();  // unimplemented methods succeed
+        [&]<size_t... Is>(std::index_sequence<Is...>) {
+            ((v.methods[Is] = com_method<&stub_counted<Is>>()), ...);  // unimplemented methods succeed
+        }(std::make_index_sequence<128>{});
         v.methods[0] = com_method<&com_query_interface>();
         v.methods[1] = com_method<&com_add_ref>();
         v.methods[2] = com_method<&com_release>();
@@ -1462,6 +1474,16 @@ void register_graphics_vulkan_shims() {
     }
     (void)&d3d9_device_begin_scene;
     (void)&stub_s_ok;
+}
+
+
+extern "C" void outlast_dump_d3d_calls() noexcept {
+    std::string line = "[D3DSTUB]";
+    for (size_t i = 0; i < 128; ++i) {
+        const uint32_t n = g_dev_stub_calls[i].load(std::memory_order_relaxed);
+        if (n) line += " " + std::to_string(i) + "=" + std::to_string(n);
+    }
+    trace_shim_msg("D3DSTUB", line);
 }
 
 }  // namespace outlast::shims::graphics
