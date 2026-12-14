@@ -1,4 +1,5 @@
 #include "dxvk_adreno_backend.h"
+#include "d3d9_resources.h"
 #include "d3d9_state.h"
 #include "shim_registry.h"
 
@@ -402,16 +403,6 @@ FormatInfo format_info(uint32_t format) noexcept {
     return {bytes, 1, 1};
 }
 
-uint32_t full_mip_count(uint32_t w, uint32_t h, uint32_t d) noexcept {
-    uint32_t n = 1;
-    while ((w > 1 || h > 1 || d > 1) && n < kMaxLevels) {
-        w = (w > 1) ? w / 2 : 1;
-        h = (h > 1) ? h / 2 : 1;
-        d = (d > 1) ? d / 2 : 1;
-        ++n;
-    }
-    return n;
-}
 
 uint32_t level_dim(uint32_t v, uint32_t level) noexcept {
     for (uint32_t i = 0; i < level; ++i) {
@@ -467,46 +458,6 @@ void alloc_storage(D3D9Res& r) noexcept {
 D3D9Res* make_surface_only(uint32_t w, uint32_t h, uint32_t format, uint32_t usage) noexcept;
 const ComVtableHeader* res_vtable(uint32_t kind) noexcept;
 
-D3D9Res* make_resource(uint32_t kind, uint32_t w, uint32_t h, uint32_t d, uint32_t levels,
-                       uint32_t usage, uint32_t format, uint32_t pool, uint32_t faces) noexcept {
-    const FormatInfo fi = format_info(format);
-    auto* r = new D3D9Res();
-    r->kind = kind;
-    r->vtbl = res_vtable(kind);
-    r->width = (w != 0) ? w : 1;
-    r->height = (h != 0) ? h : 1;
-    r->depth = (d != 0) ? d : 1;
-    r->levels = (levels == 0) ? full_mip_count(r->width, r->height, r->depth) : levels;
-    if (r->levels > kMaxLevels) {
-        r->levels = kMaxLevels;
-    }
-    r->usage = usage;
-    r->format = format;
-    r->pool = pool;
-    r->bpp = fi.block_bytes;
-    r->block_w = fi.block_w;
-    r->block_h = fi.block_h;
-    layout_levels(*r, faces);
-    alloc_storage(*r);
-    return r;
-}
-
-D3D9Res* make_buffer(uint32_t kind, uint32_t length, uint32_t usage, uint32_t fmt_or_fvf,
-                     uint32_t pool) noexcept {
-    auto* r = new D3D9Res();
-    r->kind = kind;
-    r->vtbl = res_vtable(kind);
-    r->usage = usage;
-    r->pool = pool;
-    r->format = fmt_or_fvf;
-    if (kind == kResVertexBuffer) {
-        r->fvf = fmt_or_fvf;
-    }
-    r->size = length;
-    r->level_pitch[0] = length;
-    alloc_storage(*r);
-    return r;
-}
 
 D3D9Res* make_blob(uint32_t kind) noexcept {
     auto* r = new D3D9Res();
@@ -878,18 +829,7 @@ const ComVtableHeader* res_vtable(uint32_t kind) noexcept {
     }
 }
 
-void trace_d3d9_create(const char* what, uint32_t w, uint32_t h, uint32_t format, uint64_t size) noexcept {
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) >= 30) {
-        return;
-    }
-    char line[160];
-    std::snprintf(line, sizeof(line), "%s w=%u h=%u fmt=%u size=%llu", what, w, h, format,
-                  static_cast<unsigned long long>(size));
-    trace_shim_msg("D3D9.Create", line);
-}
-
-// ---- IDirect3DDevice9 Create*/Get* methods --------------------------------
+// ---- IDirect3DDevice9 Get*/Present methods --------------------------------
 
 void d3d9_dev_get_direct3d(CPUContext* ctx) noexcept {
     write_object(ctx->rdx, &g_d3d9);
@@ -914,140 +854,6 @@ void d3d9_dev_get_backbuffer(CPUContext* ctx) noexcept {
     ctx->rax = kS_OK;
 }
 
-void d3d9_dev_create_texture(CPUContext* ctx) noexcept {
-    const uint32_t w = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t h = static_cast<uint32_t>(ctx->r8);
-    const uint32_t levels = static_cast<uint32_t>(ctx->r9);
-    const uint32_t usage = static_cast<uint32_t>(stack_arg(ctx, 0));
-    const uint32_t format = static_cast<uint32_t>(stack_arg(ctx, 1));
-    const uint32_t pool = static_cast<uint32_t>(stack_arg(ctx, 2));
-    const uint64_t out = stack_arg(ctx, 3);
-    D3D9Res* r = make_resource(kResTexture2D, w, h, 1, levels, usage, format, pool, 1);
-    trace_d3d9_create("CreateTexture", w, h, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_volume_texture(CPUContext* ctx) noexcept {
-    const uint32_t w = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t h = static_cast<uint32_t>(ctx->r8);
-    const uint32_t d = static_cast<uint32_t>(ctx->r9);
-    const uint32_t levels = static_cast<uint32_t>(stack_arg(ctx, 0));
-    const uint32_t usage = static_cast<uint32_t>(stack_arg(ctx, 1));
-    const uint32_t format = static_cast<uint32_t>(stack_arg(ctx, 2));
-    const uint32_t pool = static_cast<uint32_t>(stack_arg(ctx, 3));
-    const uint64_t out = stack_arg(ctx, 4);
-    D3D9Res* r = make_resource(kResVolumeTexture, w, h, d, levels, usage, format, pool, 1);
-    trace_d3d9_create("CreateVolumeTexture", w, h, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_cube_texture(CPUContext* ctx) noexcept {
-    const uint32_t edge = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t levels = static_cast<uint32_t>(ctx->r8);
-    const uint32_t usage = static_cast<uint32_t>(ctx->r9);
-    const uint32_t format = static_cast<uint32_t>(stack_arg(ctx, 0));
-    const uint32_t pool = static_cast<uint32_t>(stack_arg(ctx, 1));
-    const uint64_t out = stack_arg(ctx, 2);
-    D3D9Res* r = make_resource(kResCubeTexture, edge, edge, 1, levels, usage, format, pool, 6);
-    trace_d3d9_create("CreateCubeTexture", edge, edge, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_vertex_buffer(CPUContext* ctx) noexcept {
-    const uint32_t length = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t usage = static_cast<uint32_t>(ctx->r8);
-    const uint32_t fvf = static_cast<uint32_t>(ctx->r9);
-    const uint32_t pool = static_cast<uint32_t>(stack_arg(ctx, 0));
-    const uint64_t out = stack_arg(ctx, 1);
-    D3D9Res* r = make_buffer(kResVertexBuffer, length, usage, fvf, pool);
-    trace_d3d9_create("CreateVertexBuffer", length, 1, fvf, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_index_buffer(CPUContext* ctx) noexcept {
-    const uint32_t length = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t usage = static_cast<uint32_t>(ctx->r8);
-    const uint32_t format = static_cast<uint32_t>(ctx->r9);
-    const uint32_t pool = static_cast<uint32_t>(stack_arg(ctx, 0));
-    const uint64_t out = stack_arg(ctx, 1);
-    D3D9Res* r = make_buffer(kResIndexBuffer, length, usage, format, pool);
-    trace_d3d9_create("CreateIndexBuffer", length, 1, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_render_target(CPUContext* ctx) noexcept {
-    const uint32_t w = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t h = static_cast<uint32_t>(ctx->r8);
-    const uint32_t format = static_cast<uint32_t>(ctx->r9);
-    const uint64_t out = stack_arg(ctx, 3);
-    D3D9Res* r = make_surface_only(w, h, format, 1);
-    trace_d3d9_create("CreateRenderTarget", w, h, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_depth_stencil(CPUContext* ctx) noexcept {
-    const uint32_t w = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t h = static_cast<uint32_t>(ctx->r8);
-    const uint32_t format = static_cast<uint32_t>(ctx->r9);
-    const uint64_t out = stack_arg(ctx, 3);
-    D3D9Res* r = make_surface_only(w, h, format, 2);  // D3DUSAGE_DEPTHSTENCIL
-    trace_d3d9_create("CreateDepthStencilSurface", w, h, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_offscreen_surface(CPUContext* ctx) noexcept {
-    const uint32_t w = static_cast<uint32_t>(ctx->rdx);
-    const uint32_t h = static_cast<uint32_t>(ctx->r8);
-    const uint32_t format = static_cast<uint32_t>(ctx->r9);
-    const uint64_t out = stack_arg(ctx, 1);
-    D3D9Res* r = make_surface_only(w, h, format, 0);
-    trace_d3d9_create("CreateOffscreenPlainSurface", w, h, format, (r != nullptr) ? r->size : 0);
-    write_object(out, r);
-    ctx->rax = kS_OK;
-}
-
-D3D9Res*& current_render_target() noexcept {
-    static D3D9Res* rt = make_surface_only(1280, 720, 21, 1);  // A8R8G8B8
-    return rt;
-}
-
-D3D9Res*& current_depth_stencil() noexcept {
-    static D3D9Res* zs = make_surface_only(1280, 720, 75, 2);  // D24S8
-    return zs;
-}
-
-void d3d9_dev_set_render_target(CPUContext* ctx) noexcept {
-    auto* r = res_from(ctx->r8);
-    if (r != nullptr) {
-        current_render_target() = r;
-    }
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_get_render_target(CPUContext* ctx) noexcept {
-    write_object(ctx->r8, current_render_target());
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_set_depth_stencil(CPUContext* ctx) noexcept {
-    auto* r = res_from(ctx->rdx);
-    if (r != nullptr) {
-        current_depth_stencil() = r;
-    }
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_get_depth_stencil(CPUContext* ctx) noexcept {
-    write_object(ctx->rdx, current_depth_stencil());
-    ctx->rax = kS_OK;
-}
 
 void d3d9_dev_create_state_block(CPUContext* ctx) noexcept {
     write_object(ctx->r8, make_blob(kResStateBlock));
@@ -1059,52 +865,6 @@ void d3d9_dev_end_state_block(CPUContext* ctx) noexcept {
     ctx->rax = kS_OK;
 }
 
-// D3DVERTEXELEMENT9 is 8 bytes; the list ends with an element whose Stream is 0xFF.
-void d3d9_dev_create_vertex_declaration(CPUContext* ctx) noexcept {
-    D3D9Res* r = make_blob(kResVertexDecl);
-    const auto* elements = reinterpret_cast<const uint8_t*>(mem_translate(ctx->rdx));
-    if (elements != nullptr) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            const uint8_t* element = elements + i * 8;
-            r->blob.insert(r->blob.end(), element, element + 8);
-            uint16_t stream = 0;
-            std::memcpy(&stream, element, sizeof(stream));
-            if (stream == 0x00FF) {
-                break;
-            }
-        }
-    }
-    trace_d3d9_create("CreateVertexDeclaration", 0, 0, 0, r->blob.size());
-    write_object(ctx->r8, r);
-    ctx->rax = kS_OK;
-}
-
-// Copies the shader bytecode up to and including the DWORD 0x0000FFFF end token.
-void d3d9_dev_create_shader(CPUContext* ctx, const char* what) noexcept {
-    D3D9Res* r = make_blob(kResShader);
-    const auto* code = reinterpret_cast<const uint32_t*>(mem_translate(ctx->rdx));
-    if (code != nullptr) {
-        for (uint32_t i = 0; i < 256u * 1024u; ++i) {
-            const uint32_t dword = code[i];
-            const auto* bytes = reinterpret_cast<const uint8_t*>(&dword);
-            r->blob.insert(r->blob.end(), bytes, bytes + 4);
-            if (dword == 0x0000FFFFu) {
-                break;
-            }
-        }
-    }
-    trace_d3d9_create(what, 0, 0, 0, r->blob.size());
-    write_object(ctx->r8, r);
-    ctx->rax = kS_OK;
-}
-
-void d3d9_dev_create_vertex_shader(CPUContext* ctx) noexcept {
-    d3d9_dev_create_shader(ctx, "CreateVertexShader");
-}
-
-void d3d9_dev_create_pixel_shader(CPUContext* ctx) noexcept {
-    d3d9_dev_create_shader(ctx, "CreatePixelShader");
-}
 
 void d3d9_dev_create_query(CPUContext* ctx) noexcept {
     write_object(ctx->r8, make_blob(kResQuery));
@@ -1125,26 +885,33 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
         v.methods[14] = com_method<&d3d9_dev_get_swapchain>();
         v.methods[17] = com_method<&d3d9_device_present>();
         v.methods[18] = com_method<&d3d9_dev_get_backbuffer>();
-        v.methods[23] = com_method<&d3d9_dev_create_texture>();
-        v.methods[24] = com_method<&d3d9_dev_create_volume_texture>();
-        v.methods[25] = com_method<&d3d9_dev_create_cube_texture>();
-        v.methods[26] = com_method<&d3d9_dev_create_vertex_buffer>();
-        v.methods[27] = com_method<&d3d9_dev_create_index_buffer>();
-        v.methods[28] = com_method<&d3d9_dev_create_render_target>();
-        v.methods[29] = com_method<&d3d9_dev_create_depth_stencil>();
-        v.methods[36] = com_method<&d3d9_dev_create_offscreen_surface>();
-        v.methods[37] = com_method<&d3d9_dev_set_render_target>();
-        v.methods[38] = com_method<&d3d9_dev_get_render_target>();
-        v.methods[39] = com_method<&d3d9_dev_set_depth_stencil>();
-        v.methods[40] = com_method<&d3d9_dev_get_depth_stencil>();
+        // Real resources: shims/d3d9_resources.cpp owns the buffers and answers Lock.
+        using namespace outlast::shims::d3d9res;
+        v.methods[23] = com_method<&create_texture>();
+        v.methods[24] = com_method<&create_volume_texture>();
+        v.methods[25] = com_method<&create_cube_texture>();
+        v.methods[26] = com_method<&create_vertex_buffer>();
+        v.methods[27] = com_method<&create_index_buffer>();
+        v.methods[28] = com_method<&create_render_target>();
+        v.methods[29] = com_method<&create_depth_stencil_surface>();
+        v.methods[30] = com_method<&update_surface>();
+        v.methods[31] = com_method<&update_texture>();
+        v.methods[32] = com_method<&get_render_target_data>();
+        v.methods[34] = com_method<&stretch_rect>();
+        v.methods[35] = com_method<&color_fill>();
+        v.methods[36] = com_method<&create_offscreen_plain_surface>();
+        v.methods[37] = com_method<&set_render_target>();
+        v.methods[38] = com_method<&get_render_target>();
+        v.methods[39] = com_method<&set_depth_stencil_surface>();
+        v.methods[40] = com_method<&get_depth_stencil_surface>();
         v.methods[41] = com_method<&d3d9_device_begin_scene>();
         v.methods[42] = com_method<&d3d9_device_end_scene>();
         v.methods[43] = com_method<&d3d9_device_clear>();
         v.methods[59] = com_method<&d3d9_dev_create_state_block>();
         v.methods[61] = com_method<&d3d9_dev_end_state_block>();
-        v.methods[86] = com_method<&d3d9_dev_create_vertex_declaration>();
-        v.methods[91] = com_method<&d3d9_dev_create_vertex_shader>();
-        v.methods[106] = com_method<&d3d9_dev_create_pixel_shader>();
+        v.methods[86] = com_method<&create_vertex_declaration>();
+        v.methods[91] = com_method<&create_vertex_shader>();
+        v.methods[106] = com_method<&create_pixel_shader>();
         v.methods[118] = com_method<&d3d9_dev_create_query>();
         // Stateful methods: shims/d3d9_state.cpp remembers Set* values and answers Get*.
         using namespace outlast::shims::d3d9;

@@ -66,6 +66,7 @@ extern "C" void outlast_dump_waits() noexcept;
 extern "C" void outlast_sample_thread_pcs() noexcept;
 extern "C" void outlast_dump_d3d_calls() noexcept;
 extern "C" void outlast_dump_d3d_state_calls() noexcept;
+extern "C" void outlast_dump_d3d_res_calls() noexcept;
 extern "C" void outlast_dump_thread_apis() noexcept;
 extern "C" void outlast_dump_thread_stacks() noexcept;
 extern "C" uint32_t outlast_current_tid() noexcept;
@@ -1328,6 +1329,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
             if ((++s_d3d_dump % 20) == 1) {
                 outlast_dump_d3d_calls();
                 outlast_dump_d3d_state_calls();
+                outlast_dump_d3d_res_calls();
             }
         }
 
@@ -1354,6 +1356,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
                     outlast_sample_thread_pcs();
                     outlast_dump_d3d_calls();
                     outlast_dump_d3d_state_calls();
+                    outlast_dump_d3d_res_calls();
                     const uint64_t rsp = mc->rsp;
                     if (rsp != 0 && rsp < sb && (sb - rsp) < (8ULL << 20)) {
                         std::string bt = "[STALL_STACK]";
