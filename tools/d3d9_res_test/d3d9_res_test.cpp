@@ -804,17 +804,18 @@ void test_private_data_and_targets() {
 
 int g_thread_ok = 0;
 
-void thread_worker(uint64_t buf, uint64_t stack_off, uint8_t fill, uint32_t rounds) {
+void thread_worker(uint64_t buf, uint64_t stack_off, uint64_t out_off, uint8_t fill,
+                   uint32_t rounds) {
     for (uint32_t i = 0; i < rounds; ++i) {
         CPUContext c = make_ctx_at(buf, stack_off);
-        g->put<uint64_t>(kOut, 0);
+        g->put<uint64_t>(out_off, 0);
         c.rdx = 0;
         c.r8 = 1024;
-        c.r9 = Guest::va(kOut);
+        c.r9 = Guest::va(out_off);
         if (static_cast<uint32_t>(call_slot(buf, 11, c)) != kS_OK) {
             continue;
         }
-        uint8_t* p = reinterpret_cast<uint8_t*>(g->get<uint64_t>(kOut));
+        uint8_t* p = reinterpret_cast<uint8_t*>(g->get<uint64_t>(out_off));
         std::memset(p, static_cast<int>(fill), 1024);
         CPUContext u = make_ctx_at(buf, stack_off);
         if (static_cast<uint32_t>(call_slot(buf, 12, u)) == kS_OK) {
@@ -826,8 +827,8 @@ void thread_worker(uint64_t buf, uint64_t stack_off, uint8_t fill, uint32_t roun
 void test_threads() {
     const uint64_t a = create_buffer(Buf::Vertex, 4096, 0);
     const uint64_t b = create_buffer(Buf::Vertex, 4096, 0);
-    std::thread t1(thread_worker, a, kStack, 0x11, 200);
-    std::thread t2(thread_worker, b, kStack + 0x100, 0x22, 200);
+    std::thread t1(thread_worker, a, kStack, kOut, 0x11, 200);
+    std::thread t2(thread_worker, b, kStack + 0x100, kOut + 0x40, 0x22, 200);
     t1.join();
     t2.join();
     check(g_thread_ok == 400, "two threads locked different buffers 400 times");

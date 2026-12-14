@@ -40,7 +40,7 @@ constexpr uint64_t kMaxPrivateData = 1ull << 20;  // 1 MiB per private-data blob
 constexpr uint64_t kMaxShaderBytes = 1ull << 20;  // 1 MiB of shader bytecode
 constexpr uint32_t kMaxElements = 64;             // D3DVERTEXELEMENT9 entries
 
-constexpr uint32_t kSlotCount = 32;
+constexpr uint32_t kSlotCount = 48;  // device slots 0..40 are counted
 
 // ---- small helpers --------------------------------------------------------
 
