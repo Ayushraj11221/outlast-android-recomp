@@ -1153,6 +1153,14 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     if (g_running.load(std::memory_order_acquire)) {
         return 0;
     }
+    if (g_game_thread.joinable()) {
+        // A previous session's game thread is still alive (the app was reopened after its surface
+        // went away). Assigning a new std::thread over a joinable one calls std::terminate, and the
+        // recompiled game cannot be started twice in one process. Exit so the next launch is clean.
+        LOGW("Game_Init: previous game thread still alive, exiting process for a clean restart");
+        write_iat_trace_line("[BOOT] re-init refused: previous game thread alive, exiting process");
+        _exit(0);
+    }
 
     LOGI("Game_Init starting (%ux%u, window=%p)", width, height, static_cast<void*>(window));
     install_crash_handler();
