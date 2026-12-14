@@ -1,0 +1,110 @@
+#pragma once
+
+// Stateful IDirect3DDevice9 layer.
+//
+// Every handler has the signature void(CPUContext*) noexcept and receives the
+// guest registers directly (Win64 ABI):
+//   rcx = this, rdx = arg1, r8 = arg2, r9 = arg3,
+//   arg4 at [rsp+0x28], arg5 at [rsp+0x30], arg6 at [rsp+0x38].
+// The return address sits at [rsp]; the thunk that the vtable dispatch calls
+// pops it after the handler returns.
+//
+// The storage lives in shims/d3d9_state.cpp. graphics_vulkan_shim.cpp
+// registers these handlers into the device vtable with com_method<&fn>().
+
+#include "../runtime/cpu_context.h"
+
+#include <cstdint>
+
+namespace outlast::shims::d3d9 {
+
+// Thunk that pops the guest return address, same shape as com_method in the
+// graphics shim. Used for the state block objects' own vtable.
+template <LiftedFunc Fn>
+void state_thunk(CPUContext* ctx) noexcept {
+    Fn(ctx);
+    ctx->rsp += 8;
+}
+
+template <LiftedFunc Fn>
+uint64_t state_method() noexcept {
+    const uint64_t va = reinterpret_cast<uint64_t>(&state_thunk<Fn>);
+    register_lifted_func(va, &state_thunk<Fn>);
+    return va;
+}
+
+// ---- IDirect3DDevice9 slots, in vtable order ------------------------------
+void device_test_cooperative_level(CPUContext* ctx) noexcept;      // 3
+void device_get_available_texture_mem(CPUContext* ctx) noexcept;   // 4
+void device_evict_managed_resources(CPUContext* ctx) noexcept;     // 5
+void device_get_display_mode(CPUContext* ctx) noexcept;            // 8
+void device_set_cursor_properties(CPUContext* ctx) noexcept;       // 10
+void device_set_cursor_position(CPUContext* ctx) noexcept;         // 11
+void device_show_cursor(CPUContext* ctx) noexcept;                 // 12
+void device_set_dialog_box_mode(CPUContext* ctx) noexcept;         // 20
+void device_set_transform(CPUContext* ctx) noexcept;               // 44
+void device_get_transform(CPUContext* ctx) noexcept;               // 45
+void device_multiply_transform(CPUContext* ctx) noexcept;          // 46
+void device_set_viewport(CPUContext* ctx) noexcept;                // 47
+void device_get_viewport(CPUContext* ctx) noexcept;                // 48
+void device_set_material(CPUContext* ctx) noexcept;                // 49
+void device_get_material(CPUContext* ctx) noexcept;                // 50
+void device_set_light(CPUContext* ctx) noexcept;                   // 51
+void device_get_light(CPUContext* ctx) noexcept;                   // 52
+void device_light_enable(CPUContext* ctx) noexcept;                // 53
+void device_get_light_enable(CPUContext* ctx) noexcept;            // 54
+void device_set_clip_plane(CPUContext* ctx) noexcept;              // 55
+void device_get_clip_plane(CPUContext* ctx) noexcept;              // 56
+void device_set_render_state(CPUContext* ctx) noexcept;            // 57
+void device_get_render_state(CPUContext* ctx) noexcept;            // 58
+void device_create_state_block(CPUContext* ctx) noexcept;          // 59
+void device_begin_state_block(CPUContext* ctx) noexcept;           // 60
+void device_end_state_block(CPUContext* ctx) noexcept;             // 61
+void device_set_clip_status(CPUContext* ctx) noexcept;             // 62
+void device_get_clip_status(CPUContext* ctx) noexcept;             // 63
+void device_get_texture(CPUContext* ctx) noexcept;                 // 64
+void device_set_texture(CPUContext* ctx) noexcept;                 // 65
+void device_get_texture_stage_state(CPUContext* ctx) noexcept;     // 66
+void device_set_texture_stage_state(CPUContext* ctx) noexcept;     // 67
+void device_get_sampler_state(CPUContext* ctx) noexcept;           // 68
+void device_set_sampler_state(CPUContext* ctx) noexcept;           // 69
+void device_validate_device(CPUContext* ctx) noexcept;             // 70
+void device_set_scissor_rect(CPUContext* ctx) noexcept;            // 75
+void device_get_scissor_rect(CPUContext* ctx) noexcept;            // 76
+void device_set_software_vertex_processing(CPUContext* ctx) noexcept;  // 77
+void device_get_software_vertex_processing(CPUContext* ctx) noexcept;  // 78
+void device_set_npatch_mode(CPUContext* ctx) noexcept;             // 79
+void device_get_npatch_mode(CPUContext* ctx) noexcept;             // 80
+void device_set_vertex_declaration(CPUContext* ctx) noexcept;      // 87
+void device_get_vertex_declaration(CPUContext* ctx) noexcept;      // 88
+void device_set_fvf(CPUContext* ctx) noexcept;                     // 89
+void device_get_fvf(CPUContext* ctx) noexcept;                     // 90
+void device_set_vertex_shader(CPUContext* ctx) noexcept;           // 92
+void device_get_vertex_shader(CPUContext* ctx) noexcept;           // 93
+void device_set_vertex_shader_constant_f(CPUContext* ctx) noexcept;  // 94
+void device_get_vertex_shader_constant_f(CPUContext* ctx) noexcept;  // 95
+void device_set_vertex_shader_constant_i(CPUContext* ctx) noexcept;  // 96
+void device_get_vertex_shader_constant_i(CPUContext* ctx) noexcept;  // 97
+void device_set_vertex_shader_constant_b(CPUContext* ctx) noexcept;  // 98
+void device_get_vertex_shader_constant_b(CPUContext* ctx) noexcept;  // 99
+void device_set_stream_source(CPUContext* ctx) noexcept;           // 100
+void device_get_stream_source(CPUContext* ctx) noexcept;           // 101
+void device_set_stream_source_freq(CPUContext* ctx) noexcept;      // 102
+void device_get_stream_source_freq(CPUContext* ctx) noexcept;      // 103
+void device_set_indices(CPUContext* ctx) noexcept;                 // 104
+void device_get_indices(CPUContext* ctx) noexcept;                 // 105
+void device_set_pixel_shader(CPUContext* ctx) noexcept;            // 107
+void device_get_pixel_shader(CPUContext* ctx) noexcept;            // 108
+void device_set_pixel_shader_constant_f(CPUContext* ctx) noexcept;  // 109
+void device_get_pixel_shader_constant_f(CPUContext* ctx) noexcept;  // 110
+void device_set_pixel_shader_constant_i(CPUContext* ctx) noexcept;  // 111
+void device_get_pixel_shader_constant_i(CPUContext* ctx) noexcept;  // 112
+void device_set_pixel_shader_constant_b(CPUContext* ctx) noexcept;  // 113
+void device_get_pixel_shader_constant_b(CPUContext* ctx) noexcept;  // 114
+
+// ---- IDirect3DStateBlock9 methods ----------------------------------------
+void state_block_get_device(CPUContext* ctx) noexcept;  // 3
+void state_block_capture(CPUContext* ctx) noexcept;     // 4
+void state_block_apply(CPUContext* ctx) noexcept;       // 5
+
+}  // namespace outlast::shims::d3d9
