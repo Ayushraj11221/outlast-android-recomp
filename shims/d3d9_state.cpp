@@ -1294,6 +1294,23 @@ constexpr uint32_t kSampMipFilter = 7;
 constexpr uint32_t kSampMaxAnisotropy = 10;
 }  // namespace
 
+void device_copy_constants(bool pixel, uint32_t float_count, float* f_out, int32_t* i_out,
+                           uint32_t* b_out) noexcept {
+    read_state([&](const StateData& s) {
+        const uint32_t cap = pixel ? kPsFloatCount : kVsFloatCount;
+        const uint32_t n = float_count < cap ? float_count : cap;
+        if (f_out != nullptr && n != 0) {
+            std::memcpy(f_out, pixel ? s.ps_float : s.vs_float, static_cast<size_t>(n) * 16);
+        }
+        if (i_out != nullptr) {
+            std::memcpy(i_out, pixel ? s.ps_int : s.vs_int, sizeof(int32_t) * 4 * kShaderIntCount);
+        }
+        if (b_out != nullptr) {
+            std::memcpy(b_out, pixel ? s.ps_bool : s.vs_bool, sizeof(uint32_t) * kShaderBoolCount);
+        }
+    });
+}
+
 bool device_draw_state(DrawDeviceState* out) noexcept {
     if (out == nullptr) {
         return false;

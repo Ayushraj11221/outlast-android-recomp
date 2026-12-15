@@ -1,4 +1,5 @@
 #include "dxvk_adreno_backend.h"
+#include "d3d9_vk_renderer.h"
 #include "d3d9_recorder.h"
 #include "d3d9_resources.h"
 #include "d3d9_state.h"
@@ -248,6 +249,7 @@ std::atomic<uint32_t> g_d3d9_clear_color{0xFF000000U};
 void d3d9_device_begin_scene(CPUContext* ctx) noexcept {
     auto* dev = reinterpret_cast<D3D9DeviceObject*>(mem_translate(ctx->rcx));
     (void)dev;  // image acquire now happens inside Present (present_next)
+    outlast::vkr::install();  // idempotent: hooks the draw recorder to the Vulkan renderer
     ctx->rax = kS_OK;
 }
 
@@ -279,7 +281,9 @@ void d3d9_device_clear(CPUContext* ctx) noexcept {
 
 // Shared by IDirect3DDevice9::Present and IDirect3DSwapChain9::Present.
 void d3d9_dev_present_impl(uint32_t image_index) noexcept {
-    (void)AdrenoVulkanBackend::instance().present_next();
+    if (!outlast::vkr::present()) {  // renderer not active (or failed): legacy clear-colour present
+        (void)AdrenoVulkanBackend::instance().present_next();
+    }
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1, std::memory_order_relaxed) < 5) {
         char line[112];

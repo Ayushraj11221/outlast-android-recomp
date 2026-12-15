@@ -324,8 +324,14 @@ void saturating_add(uint32_t& target, uint64_t value) noexcept {
     target = static_cast<uint32_t>((sum > 0xFFFFFFFFULL) ? 0xFFFFFFFFULL : sum);
 }
 
+std::atomic<DrawHook> g_draw_hook{nullptr};
+std::atomic<ClearHook> g_clear_hook{nullptr};
+
 void commit(DrawRecord* rec, const uint8_t* vtx, uint64_t vtx_bytes, const uint8_t* idx,
             uint64_t idx_bytes) noexcept {
+    if (DrawHook hook = g_draw_hook.load(std::memory_order_acquire)) {
+        hook(*rec, vtx, vtx_bytes, idx, idx_bytes);
+    }
     RecorderState& r = rec_state();
     std::lock_guard<std::mutex> guard(r.lock);
     FrameRecording* frame = current_or_new_locked(r);
@@ -574,6 +580,11 @@ uint64_t mix64(uint64_t h) noexcept {
 }  // namespace
 
 // ---- frame API ------------------------------------------------------------
+void recorder_set_hooks(DrawHook draw, ClearHook clear) noexcept {
+    g_draw_hook.store(draw, std::memory_order_release);
+    g_clear_hook.store(clear, std::memory_order_release);
+}
+
 void notify_present() noexcept {
     RecorderState& r = rec_state();
     FrameRecording* finished = nullptr;
@@ -698,6 +709,9 @@ void notify_clear(CPUContext* ctx) noexcept {
         }
     }
 
+    if (ClearHook hook = g_clear_hook.load(std::memory_order_acquire)) {
+        hook(rec);
+    }
     RecorderState& r = rec_state();
     std::lock_guard<std::mutex> guard(r.lock);
     FrameRecording* frame = current_or_new_locked(r);
@@ -748,6 +762,7 @@ void draw_primitive_up(CPUContext* ctx) noexcept {
     const uint64_t data = ctx->r9;
     const uint32_t stride = static_cast<uint32_t>(stack_arg(ctx, 0));  // arg 4
     rec.flags |= kDrawUsesUP;
+    rec.up_stride = stride;
     fill_from_state(&rec);
 
     const uint64_t verts = vertex_count_for(rec.primitive_type, rec.primitive_count);
@@ -770,6 +785,7 @@ void draw_indexed_primitive_up(CPUContext* ctx) noexcept {
     const uint64_t vertex_data = stack_arg(ctx, 3);                  // arg 7
     const uint32_t stride = static_cast<uint32_t>(stack_arg(ctx, 4));  // arg 8
     rec.flags |= kDrawUsesUP;
+    rec.up_stride = stride;
     fill_from_state(&rec);
 
     const uint64_t indices = index_count_for(rec.primitive_type, rec.primitive_count);

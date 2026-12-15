@@ -194,6 +194,7 @@ struct DrawRecord {
     uint32_t up_vertex_bytes = 0;
     uint64_t up_index_offset = 0;
     uint32_t up_index_bytes = 0;
+    uint32_t up_stride = 0;  // vertex stride passed to the *UP draw
 };
 
 struct ClearRecord {
@@ -224,6 +225,13 @@ struct RecorderStats {
     uint64_t dropped_draws = 0;    // draws not stored: over the per-frame cap, or no free frame slot
     uint64_t arena_overflow_bytes = 0;
 };
+
+// Optional immediate-mode consumers (the Vulkan renderer). Called on the game's render
+// thread right as the draw / clear happens, before it is stored. Null = recording only.
+using DrawHook = void (*)(const DrawRecord& rec, const uint8_t* up_vertex, uint64_t up_vertex_bytes,
+                          const uint8_t* up_index, uint64_t up_index_bytes);
+using ClearHook = void (*)(const ClearRecord& rec);
+void recorder_set_hooks(DrawHook draw, ClearHook clear) noexcept;
 
 // ---- IDirect3DDevice9 handlers (slots 81..85) ------------------------------
 void draw_primitive(CPUContext* ctx) noexcept;             // 81

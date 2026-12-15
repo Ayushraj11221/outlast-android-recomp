@@ -82,6 +82,22 @@ public:
     uint64_t advance_timeline() noexcept;
     bool wait_timeline(uint64_t value, uint64_t timeout_ns = 1'000'000'000ULL) noexcept;
 
+    // ---- hooks for the D3D9 Vulkan renderer (d3d9_vk_renderer.cpp) ----
+    bool renderer_features_ok() const noexcept { return has_dyn_rendering_ && has_push_desc_; }
+    PFN_vkVoidFunction device_proc(const char* name) const noexcept {
+        return device_ != VK_NULL_HANDLE ? vkGetDeviceProcAddr(device_, name) : nullptr;
+    }
+    const VkPhysicalDeviceLimits& limits() const noexcept { return props_.limits; }
+    const VkPhysicalDeviceMemoryProperties& memory_properties() const noexcept { return mem_props_; }
+    uint32_t graphics_queue_family() const noexcept { return graphics_queue_family_; }
+    VkFormat swapchain_format() const noexcept { return swapchain_format_; }
+    // Acquire a swapchain image for external rendering. Pair with submit_present_external().
+    bool acquire_external(uint32_t& image_index, VkImage& image, VkExtent2D& extent) noexcept;
+    // Submit the caller's command buffers (they must leave the swapchain image in
+    // PRESENT_SRC_KHR) and present. `fence` may be VK_NULL_HANDLE.
+    bool submit_present_external(uint32_t image_index, const VkCommandBuffer* cbs, uint32_t cb_count,
+                                 VkFence fence) noexcept;
+
     VkDevice device() const noexcept { return device_; }
     VkPhysicalDevice physical_device() const noexcept { return physical_device_; }
     VkQueue graphics_queue() const noexcept { return graphics_queue_; }
@@ -144,6 +160,9 @@ private:
     std::atomic<bool> clear_color_set_{false};
 
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    VkPhysicalDeviceProperties props_{};
+    bool has_dyn_rendering_ = false;
+    bool has_push_desc_ = false;
 };
 
 }  // namespace outlast::gfx

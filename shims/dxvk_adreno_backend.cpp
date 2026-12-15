@@ -144,11 +144,49 @@ bool AdrenoVulkanBackend::create_logical_device() noexcept {
     std::vector<const char*> dev_extensions;
     dev_extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 
+    // Optional extensions used by the D3D9 renderer.
+    vkGetPhysicalDeviceProperties(physical_device_, &props_);
+    uint32_t ext_count = 0;
+    vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ext_count, nullptr);
+    std::vector<VkExtensionProperties> avail(ext_count);
+    if (ext_count > 0) {
+        vkEnumerateDeviceExtensionProperties(physical_device_, nullptr, &ext_count, avail.data());
+    }
+    auto has_ext = [&](const char* name) {
+        for (const auto& e : avail) {
+            if (std::strcmp(e.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+    const bool vk13 = props_.apiVersion >= VK_API_VERSION_1_3;
+    has_dyn_rendering_ = vk13 || has_ext(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    has_push_desc_ = has_ext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    VkPhysicalDeviceDynamicRenderingFeatures dyn_features{};
+    dyn_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dyn_features.dynamicRendering = VK_TRUE;
+    if (has_dyn_rendering_) {
+        if (!vk13) dev_extensions.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+        timeline_features.pNext = &dyn_features;
+    }
+    if (has_push_desc_) dev_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    VK_LOGI("Vulkan device api=%u.%u.%u dynRendering=%d pushDesc=%d",
+            VK_VERSION_MAJOR(props_.apiVersion), VK_VERSION_MINOR(props_.apiVersion),
+            VK_VERSION_PATCH(props_.apiVersion), has_dyn_rendering_ ? 1 : 0, has_push_desc_ ? 1 : 0);
+
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(physical_device_, &supported);
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.samplerAnisotropy = supported.samplerAnisotropy;
+    enabled.textureCompressionBC = supported.textureCompressionBC;
+    enabled.fillModeNonSolid = supported.fillModeNonSolid;
+    enabled.depthClamp = supported.depthClamp;
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &timeline_features;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.pEnabledFeatures = &enabled;
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_extensions.size());
     dci.ppEnabledExtensionNames = dev_extensions.empty() ? nullptr : dev_extensions.data();
 
@@ -772,6 +810,59 @@ bool AdrenoVulkanBackend::present_frame(uint32_t image_index) noexcept {
                 static_cast<unsigned long long>(presented_frames_),
                 static_cast<int>(present_mode_), static_cast<int>(pres));
     }
+    return pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR;
+}
+
+bool AdrenoVulkanBackend::acquire_external(uint32_t& image_index, VkImage& image, VkExtent2D& extent) noexcept {
+    std::lock_guard<std::mutex> lk(present_mu_);
+    ext_present_.store(true, std::memory_order_release);
+    if (!begin_frame(image_index) || image_index >= swapchain_images_.size()) {
+        return false;
+    }
+    image = swapchain_images_[image_index];
+    extent = swapchain_extent_;
+    return true;
+}
+
+bool AdrenoVulkanBackend::submit_present_external(uint32_t image_index, const VkCommandBuffer* cbs,
+                                                  uint32_t cb_count, VkFence fence) noexcept {
+    std::lock_guard<std::mutex> lk(present_mu_);
+    if (!initialized_ || swapchain_ == VK_NULL_HANDLE) return false;
+    const uint64_t next_val = advance_timeline();
+    std::array<VkSemaphore, 2> signal_sems{render_finished_sems_[frame_slot_], timeline_semaphore_};
+    std::array<uint64_t, 2> signal_vals{0, next_val};
+    std::array<uint64_t, 1> wait_vals{0};
+    VkTimelineSemaphoreSubmitInfo tssi{};
+    tssi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    tssi.waitSemaphoreValueCount = 1;
+    tssi.pWaitSemaphoreValues = wait_vals.data();
+    tssi.signalSemaphoreValueCount = 2;
+    tssi.pSignalSemaphoreValues = signal_vals.data();
+    const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext = &tssi;
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &image_available_sems_[frame_slot_];
+    si.pWaitDstStageMask = &wait_stage;
+    si.commandBufferCount = cb_count;
+    si.pCommandBuffers = cbs;
+    si.signalSemaphoreCount = 2;
+    si.pSignalSemaphores = signal_sems.data();
+    if (vkQueueSubmit(graphics_queue_, 1, &si, fence) != VK_SUCCESS) {
+        VK_LOGE("vkQueueSubmit (external) failed");
+        return false;
+    }
+    VkPresentInfoKHR pi{};
+    pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &render_finished_sems_[frame_slot_];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &swapchain_;
+    pi.pImageIndices = &image_index;
+    const VkResult pres = vkQueuePresentKHR(graphics_queue_, &pi);
+    frame_slot_ = (frame_slot_ + 1U) % kMaxFramesInFlight;
+    ++presented_frames_;
     return pres == VK_SUCCESS || pres == VK_SUBOPTIMAL_KHR;
 }
 

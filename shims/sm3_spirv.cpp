@@ -116,6 +116,8 @@ struct Translator {
     Result* out = nullptr;
     bool is_vs = false;
     uint32_t major = 3;
+    Options opt;
+    uint32_t pc_var = 0;
 
     // types
     uint32_t t_void = 0, t_bool = 0, t_f = 0, t_i = 0, t_u = 0;
@@ -162,6 +164,21 @@ struct Translator {
     }
 
     uint32_t ptr(uint32_t sc, uint32_t type) { return b.def(OpTypePointer, {sc, type}); }
+
+    // Push constant block {float hx, hy, alpha_ref, pad}; returns the variable id.
+    uint32_t push_var() {
+        if (pc_var) return pc_var;
+        const uint32_t st = b.def(OpTypeStruct, {t_f, t_f, t_f, t_f});
+        Builder::put(b.annot, OpDecorate, {st, DEC_Block});
+        for (uint32_t i = 0; i < 4; ++i) Builder::put(b.annot, OpMemberDecorate, {st, i, DEC_Offset, i * 4});
+        pc_var = b.id();
+        Builder::put(b.types, OpVariable, {ptr(9 /*PushConstant*/, st), pc_var, 9});
+        return pc_var;
+    }
+    uint32_t push_member(uint32_t m) {
+        const uint32_t p = b.r(OpAccessChain, ptr(9, t_f), {push_var(), ci(static_cast<int32_t>(m))});
+        return b.r(OpLoad, t_f, {p});
+    }
 
     void setup_types() {
         t_void = b.def(OpTypeVoid, {});
@@ -260,11 +277,15 @@ struct Translator {
                 if (!rel) {
                     auto it = defs.find(num);
                     if (it != defs.end()) return it->second;
+                    if (num + 1 > out->max_f_const) out->max_f_const = num + 1;
+                } else {
+                    out->max_f_const = 256;
                 }
                 const uint32_t idx = const_index(num, rel, addr_tok);
                 return b.r(OpLoad, t_v4, {ubo_member_ptr(0, t_v4, idx)});
             }
             case R_CONSTINT: {
+                out->uses_bool_int = true;
                 const uint32_t iv = b.r(OpLoad, t_iv4, {ubo_member_ptr(2, t_iv4, ci(static_cast<int32_t>(num)))});
                 return b.r(OpConvertSToF, t_v4, {iv});
             }
@@ -734,6 +755,7 @@ struct Translator {
                             if (it != bdefs.end()) {
                                 cond = it->second;
                             } else {
+                                out->uses_bool_int = true;
                                 const uint32_t u = b.r(OpLoad, t_uv4, {ubo_member_ptr(1, t_uv4, ci(static_cast<int32_t>(num)))});
                                 cond = b.r(OpINotEqual, t_bool, {comp(u, t_u, 0), cu(0)});
                             }
@@ -795,10 +817,38 @@ struct Translator {
     // ---- epilogue + module assembly ----------------------------------------------------------------------------
     void finish() {
         // Copy outputs to their real variables.
+        // PS alpha test (D3DRS_ALPHAFUNC): kill when the comparison fails.
+        if (!is_vs && opt.alpha_func >= 1 && opt.alpha_func <= 7 && (out->color_outputs & 1u)) {
+            const uint32_t a = comp(load4(reg_var(R_COLOROUT, 0)), t_f, 3);
+            const uint32_t ref = push_member(2);
+            uint32_t pass;
+            switch (opt.alpha_func) {
+                case 1: pass = cb(false); break;
+                case 2: pass = b.r(OpFOrdLessThan, t_bool, {a, ref}); break;
+                case 3: pass = b.r(OpFOrdEqual, t_bool, {a, ref}); break;
+                case 4: pass = b.r(OpFOrdLessThanEqual, t_bool, {a, ref}); break;
+                case 5: pass = b.r(OpFOrdGreaterThan, t_bool, {a, ref}); break;
+                case 6: pass = b.r(OpFOrdNotEqual, t_bool, {a, ref}); break;
+                default: pass = b.r(OpFOrdGreaterThanEqual, t_bool, {a, ref}); break;
+            }
+            const uint32_t kill = b.id(), merge = b.id();
+            b.n(OpSelectionMerge, {merge, 0});
+            b.n(OpBranchConditional, {pass, merge, kill});
+            b.n(OpLabel, {kill});
+            b.n(OpKill, {});
+            b.n(OpLabel, {merge});
+        }
         for (const OutVar& o : out_vars) {
             auto it = regs.find(o.reg_key);
             if (it == regs.end()) continue;
-            b.n(OpStore, {o.var, load4(it->second)});
+            uint32_t v = load4(it->second);
+            if (o.is_pos) {  // D3D9 half-pixel offset: x -= w/width, y += w/height
+                const uint32_t x = comp(v, t_f, 0), y = comp(v, t_f, 1), z = comp(v, t_f, 2), w = comp(v, t_f, 3);
+                const uint32_t nx = b.r(OpFSub, t_f, {x, b.r(OpFMul, t_f, {w, push_member(0)})});
+                const uint32_t ny = b.r(OpFAdd, t_f, {y, b.r(OpFMul, t_f, {w, push_member(1)})});
+                v = b.r(OpCompositeConstruct, t_v4, {nx, ny, z, w});
+            }
+            b.n(OpStore, {o.var, v});
         }
         for (uint32_t i = 0; i < 4; ++i) {
             if (!(out->color_outputs & (1u << i))) continue;
@@ -861,10 +911,11 @@ uint32_t io_location(uint32_t usage, uint32_t index) noexcept {
     }
 }
 
-bool translate(const uint32_t* tokens, size_t token_count, Result& out) {
+bool translate(const uint32_t* tokens, size_t token_count, Result& out, const Options& opt) {
     out = Result{};
     Translator tr;
     tr.out = &out;
+    tr.opt = opt;
     const bool ok = tr.run(tokens, token_count);
     out.ok = ok;
     if (!ok) {

@@ -167,6 +167,11 @@ struct DrawDeviceState {
 // null (the same as a plain zeroed snapshot).
 bool device_draw_state(DrawDeviceState* out) noexcept;
 
+// Copies the current shader constants. `float_count` vec4s are copied (clamped to the
+// register file size); `i_out` receives 16 int4, `b_out` 16 bools. Any pointer may be null.
+void device_copy_constants(bool pixel, uint32_t float_count, float* f_out, int32_t* i_out,
+                           uint32_t* b_out) noexcept;
+
 // ---- IDirect3DStateBlock9 methods ----------------------------------------
 void state_block_get_device(CPUContext* ctx) noexcept;  // 3
 void state_block_capture(CPUContext* ctx) noexcept;     // 4

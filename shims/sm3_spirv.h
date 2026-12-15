@@ -56,12 +56,21 @@ struct Result {
     bool uses_vpos = false;
     bool uses_vface = false;
     uint32_t instruction_count = 0;
+    uint32_t max_f_const = 0;     // highest float constant index read + 1 (256 when relative)
+    bool uses_bool_int = false;   // reads b# or i# constants (needs the full block)
+};
+
+// Push constants (all stages, 16 bytes): float half_pixel_x, half_pixel_y, alpha_ref, pad.
+//   half_pixel_x = 1 / viewport width, half_pixel_y = 1 / viewport height  (VS: D3D9 half-pixel offset)
+//   alpha_ref    = D3DRS_ALPHAREF / 255                                    (PS: alpha test)
+struct Options {
+    uint32_t alpha_func = 0;  // PS only: D3DCMP_* (1 NEVER .. 8 ALWAYS); 0 or 8 = no test
 };
 
 // Location shared by VS output and PS input for a (usage, index) pair. Always < 16.
 uint32_t io_location(uint32_t usage, uint32_t index) noexcept;
 
 // Translate one shader. `tokens` points at the version token.
-bool translate(const uint32_t* tokens, size_t token_count, Result& out);
+bool translate(const uint32_t* tokens, size_t token_count, Result& out, const Options& opt = Options{});
 
 }  // namespace sm3
