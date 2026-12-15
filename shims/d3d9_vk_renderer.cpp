@@ -106,6 +106,7 @@ struct GpuImage {
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool depth = false, stencil = false, can_rt = false;
+    bool decode_bc = false;  // BC source decoded to RGBA8 on CPU at upload
     uint32_t gen = 0xFFFFFFFFu;
     uint32_t cpu_gen = 0;  // last CPU-write generation uploaded
     // pending Clear (applied as loadOp CLEAR on the next pass that renders to it)
@@ -549,7 +550,8 @@ struct Renderer {
     GpuImage* last_color = nullptr;
     GpuImage* prev_present = nullptr;
     std::vector<GpuImage*> used_colors;  // distinct colour targets drawn this frame
-    struct DumpItem { GpuBuffer buf; uint32_t w, h, fmt; GpuImage* img; uint32_t draws; };
+    struct DumpItem { GpuBuffer buf; uint32_t w, h, fmt, d3dfmt; GpuImage* img; uint32_t draws; bool presented; };
+    GpuImage* presented_img = nullptr;
     std::vector<DumpItem> dumps;
     std::unordered_map<GpuImage*, uint32_t> rt_draws;
     bool frame_drew = false;
@@ -695,8 +697,18 @@ struct Renderer {
 
     // ---- images ----------------------------------------------------------------------------
     bool make_image(GpuImage& im, const d3d9res::ResourceView& v, uint32_t kind, bool as_rt_or_depth) {
-        const FormatMap fm = map_format(v.format);
+        FormatMap fm = map_format(v.format);
         if (fm.fmt == VK_FORMAT_UNDEFINED) return false;
+        // Decode BC1/BC2/BC3 textures to RGBA8 during upload. This avoids driver
+        // support gaps for block-compressed sampling/transfer on Android GPUs.
+        bool decode_bc = false;
+        if (fm.fmt == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || fm.fmt == VK_FORMAT_BC2_UNORM_BLOCK ||
+            fm.fmt == VK_FORMAT_BC3_UNORM_BLOCK) {
+            decode_bc = true;
+            fm.fmt = VK_FORMAT_R8G8B8A8_UNORM;
+            fm.swz = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+        }
         VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -756,6 +768,7 @@ struct Renderer {
         im.depth = fm.depth;
         im.stencil = fm.stencil;
         im.can_rt = wants_att;
+        im.decode_bc = decode_bc;
         im.aspect = fm.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
         const VkImageAspectFlags full_aspect =
             im.aspect | (fm.stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -1084,6 +1097,7 @@ struct Renderer {
         rendering = false;
         cur_color = cur_depth = nullptr;
         last_color = nullptr;
+        presented_img = nullptr;
         frame_drew = false;
         used_colors.clear();
         rt_draws.clear();
@@ -1136,7 +1150,131 @@ struct Renderer {
         return std::max(1u, (std::max(1u, v.width >> level) + v.block_w - 1) / v.block_w);
     }
 
+    void bc_palette(uint16_t c0, uint16_t c1, bool allow_3color, uint8_t pal[4][4]) {
+        auto expand = [](uint16_t c, uint8_t out[3]) {
+            const uint8_t r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+            out[0] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+            out[1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+            out[2] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+        };
+        uint8_t rgb[4][3];
+        expand(c0, rgb[0]);
+        expand(c1, rgb[1]);
+        if (allow_3color && c0 <= c1) {
+            for (int k = 0; k < 3; ++k) rgb[2][k] = static_cast<uint8_t>((rgb[0][k] + rgb[1][k]) / 2);
+            rgb[3][0] = rgb[3][1] = rgb[3][2] = 0;
+            for (int p = 0; p < 3; ++p) { pal[p][0] = rgb[p][0]; pal[p][1] = rgb[p][1]; pal[p][2] = rgb[p][2]; pal[p][3] = 255; }
+            pal[3][0] = pal[3][1] = pal[3][2] = 0; pal[3][3] = 0;
+        } else {
+            for (int k = 0; k < 3; ++k) {
+                rgb[2][k] = static_cast<uint8_t>((2 * rgb[0][k] + rgb[1][k]) / 3);
+                rgb[3][k] = static_cast<uint8_t>((rgb[0][k] + 2 * rgb[1][k]) / 3);
+            }
+            for (int p = 0; p < 4; ++p) { pal[p][0] = rgb[p][0]; pal[p][1] = rgb[p][1]; pal[p][2] = rgb[p][2]; pal[p][3] = 255; }
+        }
+    }
+
+    // Decode one 4x4 block of DXT1/2/3/5 to 16 RGBA pixels (row-major).
+    void decode_bc_block(const uint8_t* s, uint32_t d3dfmt, uint8_t px[16][4]) {
+        const bool dxt1 = (d3dfmt == kFourccDxt1);
+        const uint16_t c0 = static_cast<uint16_t>(s[8] | (s[9] << 8));
+        const uint16_t c1 = static_cast<uint16_t>(s[10] | (s[11] << 8));
+        uint8_t pal[4][4];
+        bc_palette(c0, c1, dxt1, pal);
+        const uint32_t bits = static_cast<uint32_t>(s[12]) | (static_cast<uint32_t>(s[13]) << 8) |
+                              (static_cast<uint32_t>(s[14]) << 16) | (static_cast<uint32_t>(s[15]) << 24);
+        uint8_t alpha[16];
+        if (d3dfmt == kFourccDxt5) {
+            const uint8_t a0 = s[0], a1 = s[1];
+            uint8_t ap[8];
+            ap[0] = a0; ap[1] = a1;
+            if (a0 > a1) {
+                for (int k = 1; k <= 6; ++k) ap[1 + k] = static_cast<uint8_t>(((7 - k) * a0 + k * a1) / 7);
+            } else {
+                for (int k = 1; k <= 4; ++k) ap[1 + k] = static_cast<uint8_t>(((5 - k) * a0 + k * a1) / 5);
+                ap[6] = 0; ap[7] = 255;
+            }
+            uint64_t abits = 0;
+            for (int i = 0; i < 6; ++i) abits |= static_cast<uint64_t>(s[2 + i]) << (8 * i);
+            for (int p = 0; p < 16; ++p) alpha[p] = ap[(abits >> (3 * p)) & 7];
+        } else if (d3dfmt == kFourccDxt3) {
+            for (int p = 0; p < 16; ++p) {
+                const uint8_t nib = (s[p >> 1] >> ((p & 1) ? 4 : 0)) & 0xF;
+                alpha[p] = static_cast<uint8_t>(nib * 17);
+            }
+        }
+        for (int p = 0; p < 16; ++p) {
+            const int idx = (bits >> (2 * p)) & 3;
+            px[p][0] = pal[idx][0];
+            px[p][1] = pal[idx][1];
+            px[p][2] = pal[idx][2];
+            px[p][3] = dxt1 ? pal[idx][3] : alpha[p];
+        }
+    }
+
+    // Staging copy for a BC image decoded to tightly packed RGBA8.
+    bool upload_bc_decoded(GpuImage& im, uint64_t va, const d3d9res::ResourceView& v, uint64_t total) {
+        GpuBuffer st;
+        if (total == 0) return false;
+        if (!make_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, st, true)) {
+            retire_buffer(st);
+            return false;
+        }
+        std::vector<VkBufferImageCopy> regions;
+        uint64_t off = 0;
+        for (uint32_t l = 0; l < im.levels; ++l) {
+            const uint8_t* src = d3d9res::level_data(va, 0, l);
+            const uint32_t pitch = d3d9res::level_pitch(va, 0, l);
+            const uint32_t lw = std::max(1u, im.w >> l), lh = std::max(1u, im.h >> l);
+            const uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+            uint8_t* dst = static_cast<uint8_t*>(st.map) + off;
+            if (src != nullptr && pitch >= bw * v.block_bytes) {
+                for (uint32_t by = 0; by < bh; ++by) {
+                    for (uint32_t bx = 0; bx < bw; ++bx) {
+                        uint8_t px[16][4];
+                        decode_bc_block(src + static_cast<uint64_t>(by) * pitch + bx * v.block_bytes,
+                                        im.d3d_format, px);
+                        for (uint32_t py = 0; py < 4; ++py) {
+                            const uint32_t y = by * 4 + py;
+                            if (y >= lh) break;
+                            for (uint32_t pxx = 0; pxx < 4; ++pxx) {
+                                const uint32_t x = bx * 4 + pxx;
+                                if (x >= lw) break;
+                                std::memcpy(dst + (static_cast<uint64_t>(y) * lw + x) * 4, px[py * 4 + pxx], 4);
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::memset(dst, 0, static_cast<uint64_t>(lw) * lh * 4);
+            }
+            VkBufferImageCopy c{};
+            c.bufferOffset = off;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+            c.imageExtent = {lw, lh, 1};
+            regions.push_back(c);
+            off += (static_cast<uint64_t>(lw) * lh * 4 + 15) & ~15ull;
+        }
+        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(fs->cb_up, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               static_cast<uint32_t>(regions.size()), regions.data());
+        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        retire_buffer(st);
+        ++g_stats.tex_uploads;
+        g_stats.tex_bytes += total;
+        return true;
+    }
+
     void upload_texture(GpuImage& im, uint64_t va, const d3d9res::ResourceView& v) {
+        if (im.decode_bc) {
+            uint64_t total = 0;
+            for (uint32_t l = 0; l < im.levels; ++l) {
+                total += (static_cast<uint64_t>(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4 + 15) & ~15ull;
+            }
+            if (total == 0 || total > (512ull << 20)) return;
+            upload_bc_decoded(im, va, v, total);
+            return;
+        }
         // staging size
         uint64_t total = 0;
         const uint32_t faces = im.layers;
@@ -1980,13 +2118,28 @@ struct Renderer {
         if (!ready || disabled) return false;
         ++g_stats.presents;
         if (!frame_open && !begin_frame()) return false;
-        GpuImage* src = last_color;
+        // Present the real current render target 0 when it was drawn this frame.
+        // It may differ from last_color when extra targets were drawn after it.
+        GpuImage* src = nullptr;
+        const uint64_t rt0 = d3d9res::current_render_target(0);
+        if (rt0 != 0) {
+            uint64_t key = rt0;
+            d3d9res::ResourceView rv;
+            if (d3d9res::lookup(rt0, &rv) && rv.container != 0) key = rv.container;
+            auto it = images.find(key);
+            if (it != images.end() && it->second.img != VK_NULL_HANDLE && !it->second.depth &&
+                rt_draws.find(&it->second) != rt_draws.end()) {
+                src = &it->second;
+            }
+        }
+        if (src == nullptr) src = last_color;
         if (src == nullptr && prev_present != nullptr && prev_present->img != VK_NULL_HANDLE) src = prev_present;
         if (src == nullptr && bb.img != VK_NULL_HANDLE) src = &bb;
         if (src == nullptr) {
             abandon_frame();
             return false;
         }
+        presented_img = src;
         end_rendering();
         flush_clear(src);
         uint32_t idx = 0;
@@ -2057,16 +2210,21 @@ struct Renderer {
 
     void record_dumps(VkCommandBuffer cb) {
         dumps.clear();
-        for (GpuImage* im : used_colors) {
-            if (dumps.size() >= 6 || im->img == VK_NULL_HANDLE || im->depth) continue;
+        std::vector<GpuImage*> order = used_colors;
+        if (presented_img != nullptr && std::find(order.begin(), order.end(), presented_img) == order.end())
+            order.push_back(presented_img);
+        for (GpuImage* im : order) {
+            if (dumps.size() >= 12 || im->img == VK_NULL_HANDLE || im->depth) continue;
             const uint32_t bpp = vk_bpp(im->fmt);
             if (bpp == 0) continue;
             DumpItem d{};
             d.w = im->w;
             d.h = im->h;
             d.fmt = im->fmt;
+            d.d3dfmt = im->d3d_format;
             d.img = im;
             d.draws = rt_draws[im];
+            d.presented = (im == presented_img);
             if (!make_buffer(static_cast<VkDeviceSize>(d.w) * d.h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.buf, true)) {
                 retire_buffer(d.buf);
                 continue;
@@ -2131,8 +2289,9 @@ struct Renderer {
                 std::fwrite(out.data(), 1, out.size(), f);
                 std::fclose(f);
             }
-            logf("dump frame=%llu rt%u %ux%u draws=%u maxRGB=%u litPixels(sampled)=%u/%u%s", (unsigned long long)frame_no,
-                 n, d.w, d.h, d.draws, maxc, lit, ow * oh, d.img == last_color ? " [PRESENTED]" : "");
+            logf("dump frame=%llu rt%u %ux%u fmt=%u d3dfmt=%u draws=%u maxRGB=%u litPixels(sampled)=%u/%u%s", (unsigned long long)frame_no,
+                 n, d.w, d.h, static_cast<unsigned>(d.fmt), d.d3dfmt, d.draws, maxc, lit, ow * oh,
+                 d.presented ? " [PRESENTED]" : "");
             retire_buffer(d.buf);
             ++n;
         }

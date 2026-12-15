@@ -475,7 +475,7 @@ D3D9Res* make_blob(uint32_t kind) noexcept {
     return r;
 }
 
-D3D9Res* make_surface_only(uint32_t w, uint32_t h, uint32_t format, uint32_t usage) noexcept {
+[[maybe_unused]] D3D9Res* make_surface_only(uint32_t w, uint32_t h, uint32_t format, uint32_t usage) noexcept {
     const FormatInfo fi = format_info(format);
     auto* r = new D3D9Res();
     r->kind = kResSurface;
@@ -717,8 +717,8 @@ void res_swapchain_present(CPUContext* ctx) noexcept {
 }
 
 void res_swapchain_get_backbuffer(CPUContext* ctx) noexcept {
-    static D3D9Res* backbuffer = make_surface_only(1280, 720, 21, 1);
-    write_object(ctx->r9, backbuffer);
+    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(1920, 1080, 21);
+    write_object(ctx->r9, reinterpret_cast<D3D9Res*>(static_cast<uintptr_t>(va)));
     ctx->rax = kS_OK;
 }
 
@@ -858,8 +858,8 @@ void d3d9_dev_get_swapchain(CPUContext* ctx) noexcept {
 }
 
 void d3d9_dev_get_backbuffer(CPUContext* ctx) noexcept {
-    static D3D9Res* backbuffer = make_surface_only(1280, 720, 21, 1);
-    write_object(stack_arg(ctx, 0), backbuffer);
+    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(1920, 1080, 21);
+    write_object(stack_arg(ctx, 0), reinterpret_cast<D3D9Res*>(static_cast<uintptr_t>(va)));
     ctx->rax = kS_OK;
 }
 

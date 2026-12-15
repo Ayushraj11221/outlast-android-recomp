@@ -2008,6 +2008,23 @@ void set_readback_hook(ReadbackFn fn) noexcept {
     g_readback_hook.store(fn, std::memory_order_release);
 }
 
+uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t format) noexcept {
+    static Resource* cached = nullptr;
+    if (width == 0) width = 1920;
+    if (height == 0) height = 1080;
+    if (cached != nullptr && cached->width == width && cached->height == height &&
+        cached->format == format) {
+        return reinterpret_cast<uint64_t>(cached);
+    }
+    Resource* r = create_surface_object(0, width, height, format, 1 /* D3DUSAGE_RENDERTARGET */,
+                                        0 /* D3DPOOL_DEFAULT */);
+    if (r == nullptr) {
+        return cached != nullptr ? reinterpret_cast<uint64_t>(cached) : 0;
+    }
+    cached = r;
+    return reinterpret_cast<uint64_t>(r);
+}
+
 bool lookup(uint64_t object_va, ResourceView* out) noexcept {
     Resource* r = find(object_va);
     if (r == nullptr) {

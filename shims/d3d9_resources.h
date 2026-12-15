@@ -130,4 +130,9 @@ uint32_t dirty_generation(uint64_t object_va) noexcept;
 uint64_t current_render_target(uint32_t index) noexcept;
 uint64_t current_depth_stencil() noexcept;
 
+// Returns a registered backbuffer surface (render-target usage, D3D format
+// `format`, `width` x `height`). Swapchain and device GetBackBuffer use this so
+// the recorder and the renderer can look the surface up like any other resource.
+uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t format) noexcept;
+
 }  // namespace outlast::shims::d3d9res
