@@ -65,6 +65,8 @@ void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
 
 extern "C" void outlast_dump_waits() noexcept;
 extern "C" void outlast_sample_thread_pcs() noexcept;
+extern "C" void outlast_profile_start(uint32_t seconds) noexcept;
+extern "C" void outlast_profile_add_tid(int tid) noexcept;
 extern "C" void outlast_dump_d3d_calls() noexcept;
 extern "C" void outlast_dump_d3d_state_calls() noexcept;
 extern "C" void outlast_dump_d3d_res_calls() noexcept;
@@ -1237,6 +1239,8 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     g_running.store(true, std::memory_order_release);
 
     g_game_thread = std::thread([resolved_root]() {
+        outlast_profile_add_tid(static_cast<int>(::gettid()));
+        outlast_profile_start(150);  // boot profile: hottest functions every 20 s for 150 s
         constexpr size_t kGuestStackBytes = 8ULL * 1024ULL * 1024ULL;
         const long raw_page = sysconf(_SC_PAGESIZE);
         const size_t guard_bytes = (raw_page > 0) ? static_cast<size_t>(raw_page) : 4096ULL;

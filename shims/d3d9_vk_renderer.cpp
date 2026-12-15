@@ -194,6 +194,10 @@ struct Renderer {
     uint32_t rt_w = 0, rt_h = 0;
     GpuImage* last_color = nullptr;
     GpuImage* prev_present = nullptr;
+    std::vector<GpuImage*> used_colors;  // distinct colour targets drawn this frame
+    struct DumpItem { GpuBuffer buf; uint32_t w, h, fmt; GpuImage* img; uint32_t draws; };
+    std::vector<DumpItem> dumps;
+    std::unordered_map<GpuImage*, uint32_t> rt_draws;
     bool frame_drew = false;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
 
@@ -625,6 +629,8 @@ struct Renderer {
         cur_color = cur_depth = nullptr;
         last_color = nullptr;
         frame_drew = false;
+        used_colors.clear();
+        rt_draws.clear();
         frame_open = true;
         return true;
     }
@@ -1336,6 +1342,7 @@ struct Renderer {
         begin_rendering(color, depth);
         last_color = color;
         frame_drew = true;
+        if (++rt_draws[color] == 1) used_colors.push_back(color);
         VkCommandBuffer cb = fs->cb_main;
 
         if (pipe != bound_pipeline) {
@@ -1513,6 +1520,8 @@ struct Renderer {
             return false;
         }
         VkCommandBuffer cb = fs->cb_main;
+        const bool dump = (frame_no == 100 || frame_no == 300);
+        if (dump) record_dumps(cb);
         barrier(cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1557,6 +1566,7 @@ struct Renderer {
         const VkCommandBuffer cbs[2] = {fs->cb_up, fs->cb_main};
         const bool ok = be->submit_present_external(idx, cbs, 2, fs->fence);
         fs->submitted = ok;
+        if (dump && ok) finish_dumps();
         if (!ok) {
             // fence never signalled: avoid waiting on it forever
             fs->submitted = false;
@@ -1566,6 +1576,73 @@ struct Renderer {
         ++frame_no;
         if (g_stats.presents == 1 || g_stats.presents % 300 == 0) log_stats();
         return ok;
+    }
+
+    void record_dumps(VkCommandBuffer cb) {
+        dumps.clear();
+        for (GpuImage* im : used_colors) {
+            if (dumps.size() >= 6 || im->img == VK_NULL_HANDLE) continue;
+            if (im->fmt != VK_FORMAT_B8G8R8A8_UNORM) continue;
+            DumpItem d{};
+            d.w = im->w;
+            d.h = im->h;
+            d.fmt = im->fmt;
+            d.img = im;
+            d.draws = rt_draws[im];
+            if (!make_buffer(static_cast<VkDeviceSize>(d.w) * d.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.buf, true)) {
+                retire_buffer(d.buf);
+                continue;
+            }
+            barrier(cb, *im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c{};
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.imageExtent = {d.w, d.h, 1};
+            vkCmdCopyImageToBuffer(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d.buf.buf, 1, &c);
+            dumps.push_back(d);
+        }
+    }
+
+    void finish_dumps() {
+        vkWaitForFences(dev, 1, &fs->fence, VK_TRUE, 2000000000ull);
+        uint32_t n = 0;
+        for (DumpItem& d : dumps) {
+            const uint8_t* px = static_cast<const uint8_t*>(d.buf.map);
+            const uint32_t step = d.w >= 1000 ? 4 : 1;
+            const uint32_t ow = d.w / step, oh = d.h / step;
+            uint32_t maxc = 0, lit = 0;
+            std::vector<uint8_t> out(static_cast<size_t>(ow) * oh * 4);
+            for (uint32_t y = 0; y < oh; ++y) {
+                for (uint32_t x = 0; x < ow; ++x) {
+                    const uint8_t* p = px + (static_cast<size_t>(y * step) * d.w + x * step) * 4;
+                    std::memcpy(&out[(static_cast<size_t>(y) * ow + x) * 4], p, 4);
+                    const uint32_t m = std::max(p[0], std::max(p[1], p[2]));
+                    maxc = std::max(maxc, m);
+                    if (m > 8) ++lit;
+                }
+            }
+            char path[160];
+            std::snprintf(path, sizeof(path), "/sdcard/Outlast/frame%llu_rt%u_%ux%u.bmp", (unsigned long long)frame_no, n, d.w, d.h);
+            if (FILE* f = std::fopen(path, "wb")) {
+                uint8_t hdr[54] = {'B', 'M'};
+                const uint32_t fsz = 54 + static_cast<uint32_t>(out.size());
+                std::memcpy(hdr + 2, &fsz, 4);
+                const uint32_t off = 54, dib = 40, planes_bpp = (32u << 16) | 1u;
+                const int32_t bw = static_cast<int32_t>(ow), bh = -static_cast<int32_t>(oh);
+                std::memcpy(hdr + 10, &off, 4);
+                std::memcpy(hdr + 14, &dib, 4);
+                std::memcpy(hdr + 18, &bw, 4);
+                std::memcpy(hdr + 22, &bh, 4);
+                std::memcpy(hdr + 26, &planes_bpp, 4);
+                std::fwrite(hdr, 1, 54, f);
+                std::fwrite(out.data(), 1, out.size(), f);
+                std::fclose(f);
+            }
+            logf("dump frame=%llu rt%u %ux%u draws=%u maxRGB=%u litPixels(sampled)=%u/%u%s", (unsigned long long)frame_no,
+                 n, d.w, d.h, d.draws, maxc, lit, ow * oh, d.img == last_color ? " [PRESENTED]" : "");
+            retire_buffer(d.buf);
+            ++n;
+        }
+        dumps.clear();
     }
 
     void abandon_frame() {

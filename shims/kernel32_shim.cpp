@@ -1762,6 +1762,68 @@ extern "C" void outlast_sample_thread_pcs() noexcept {
     }
 }
 
+// Boot profiler: samples every guest thread (and the game thread) about 50x/s for `seconds`
+// and prints the hottest functions every 20 s as [PROFILE] lines. Diagnostics only.
+static std::atomic<int> g_prof_extra_tid{0};
+extern "C" void outlast_profile_add_tid(int tid) noexcept { g_prof_extra_tid.store(tid); }
+extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
+    std::thread([seconds]() {
+        struct sigaction sa{};
+        sa.sa_sigaction = sample_sig;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        ::sigaction(SIGUSR2, &sa, nullptr);
+        std::unordered_map<std::string, uint64_t> hist;
+        uint64_t total = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto last_dump = t0;
+        auto dump = [&](const char* tag) {
+            std::vector<std::pair<std::string, uint64_t>> v(hist.begin(), hist.end());
+            std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second > y.second; });
+            const auto el = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+            std::string line = std::string(tag) + " t=" + std::to_string(el) + "s samples=" + std::to_string(total);
+            trace_shim_msg("PROFILE", line);
+            for (size_t i = 0; i < v.size() && i < 22; ++i) {
+                trace_shim_msg("PROFILE", std::to_string(v[i].second * 1000 / std::max<uint64_t>(total, 1)) + "/1000 " + v[i].first);
+            }
+        };
+        while (true) {
+            const auto now = std::chrono::steady_clock::now();
+            const auto el = std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
+            if (el >= static_cast<long>(seconds)) break;
+            std::vector<std::pair<uint32_t, int>> tids;
+            {
+                std::lock_guard<std::mutex> lk(g_thr_mu);
+                for (auto& kv : g_thr_reg) tids.push_back({kv.first, kv.second.native_tid});
+            }
+            if (g_prof_extra_tid.load() != 0) tids.push_back({1001u, g_prof_extra_tid.load()});
+            for (auto& t : tids) {
+                g_samp_pc.store(0, std::memory_order_relaxed);
+                ::syscall(SYS_tgkill, ::getpid(), t.second, SIGUSR2);
+                for (int w = 0; w < 40 && g_samp_pc.load(std::memory_order_acquire) == 0; ++w)
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                const uint64_t pc = g_samp_pc.load(std::memory_order_acquire);
+                if (pc == 0) continue;
+                std::string name = sym_of(pc);
+                const size_t plus = name.find('+');
+                if (plus != std::string::npos) name.resize(plus);
+                const size_t sub = name.find("sub_");
+                if (sub != std::string::npos && name.size() >= sub + 20) name = name.substr(sub, 20);
+                ++hist["t" + std::to_string(t.first) + " " + name];
+                ++total;
+            }
+            if (now - last_dump >= std::chrono::seconds(20)) {
+                dump("running");
+                last_dump = now;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        dump("final");
+    }).detach();
+}
+
 extern "C" void outlast_dump_thread_stacks() noexcept {
     std::vector<std::pair<uint32_t, ThreadReg>> snap;
     {
