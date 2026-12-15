@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <sys/stat.h>
 
 namespace outlast::shims::d3d9rec {
 namespace {
@@ -479,6 +480,16 @@ void scan_new_resources(const FrameRecording& frame) noexcept {
         }
         d3d9res::ResourceView v{};
         const uint64_t bytes = d3d9res::lookup(s.ptr, &v) ? v.code_size : 0;
+        if (bytes > 0 && v.code != nullptr) {  // dump raw bytecode for offline translator testing
+            ::mkdir("/sdcard/Outlast/shaders", 0777);
+            char path[128];
+            std::snprintf(path, sizeof(path), "/sdcard/Outlast/shaders/%s_%016llx.bin",
+                          s.vertex ? "vs" : "ps", static_cast<unsigned long long>(s.hash));
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fwrite(v.code, 1, static_cast<size_t>(bytes), f);
+                std::fclose(f);
+            }
+        }
         char buf[176];
         std::snprintf(buf, sizeof(buf), "%s hash=%016llx version=%08x bytes=%llu first_seen_frame=%llu",
                       s.vertex ? "vs" : "ps", static_cast<unsigned long long>(s.hash),
