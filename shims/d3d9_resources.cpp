@@ -2012,8 +2012,11 @@ uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t form
     static Resource* cached = nullptr;
     if (width == 0) width = 1920;
     if (height == 0) height = 1080;
+    // Real GetBackBuffer AddRefs; the game Releases. Keep one permanent ref of our
+    // own so the surface is never destroyed under the cached pointer.
     if (cached != nullptr && cached->width == width && cached->height == height &&
         cached->format == format) {
+        cached->ref.fetch_add(1, std::memory_order_acq_rel);
         return reinterpret_cast<uint64_t>(cached);
     }
     Resource* r = create_surface_object(0, width, height, format, 1 /* D3DUSAGE_RENDERTARGET */,
@@ -2021,6 +2024,8 @@ uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t form
     if (r == nullptr) {
         return cached != nullptr ? reinterpret_cast<uint64_t>(cached) : 0;
     }
+    r->ref.fetch_add(1, std::memory_order_acq_rel);  // permanent ref (cache)
+    r->ref.fetch_add(1, std::memory_order_acq_rel);  // ref for this caller
     cached = r;
     return reinterpret_cast<uint64_t>(r);
 }
