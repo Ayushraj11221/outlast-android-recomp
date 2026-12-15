@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -420,6 +421,37 @@ void crt_onexit(CPUContext* ctx) noexcept {
 }
 
 void crt_purecall(CPUContext* ctx) noexcept {
+    // ARM has weaker memory ordering than x86: UE3's render-command queue can publish a
+    // command before its derived vtable store is visible, so the consumer sees the abstract
+    // base vtable. Wait briefly for the real vtable and run the real virtual method instead.
+    {
+        const uint64_t obj = ctx->rcx;
+        if (obj > 0x10000 && obj < (1ull << 47) && (obj & 7) == 0) {
+            const uint64_t vt0 = __atomic_load_n(reinterpret_cast<const uint64_t*>(obj), __ATOMIC_ACQUIRE);
+            for (int i = 0; i < 200000; ++i) {
+                const uint64_t vt = __atomic_load_n(reinterpret_cast<const uint64_t*>(obj), __ATOMIC_ACQUIRE);
+                if (vt != vt0 && vt > 0x10000) {
+                    const uint64_t slot = *reinterpret_cast<const uint64_t*>(vt + 8);
+                    const uint64_t saved_rsp = ctx->rsp;
+                    static std::atomic<uint32_t> fixed{0};
+                    const uint32_t n = ++fixed;
+                    if ((n & (n - 1)) == 0) {
+                        char buf[120];
+                        std::snprintf(buf, sizeof(buf), "purecall recovered (late vtable) obj=0x%llx n=%u",
+                                      (unsigned long long)obj, n);
+                        trace_shim_msg("PURECALL", buf);
+                    }
+                    if (slot != 0 && dispatch_indirect_call(slot, ctx)) {
+                        ctx->rsp = saved_rsp;  // shim convention: caller pops the return address
+                        return;
+                    }
+                    ctx->rsp = saved_rsp;
+                    break;
+                }
+                if ((i & 63) == 63) __asm__ volatile("yield" ::: "memory");
+            }
+        }
+    }
     // Pure virtual call: log each distinct caller once (+ counts at powers of two).
     const uint64_t ret = ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0;
     static std::mutex mu;
