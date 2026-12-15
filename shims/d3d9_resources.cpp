@@ -11,6 +11,7 @@
 
 #include "shim_registry.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -244,6 +245,7 @@ struct Resource {
     uint32_t autogen = 2;      // D3DTEXF_LINEAR
     bool locked = false;
     std::atomic<uint32_t> dirty{0};
+    std::atomic<uint32_t> cpu_gen{0};  // bumped by CPU writes to storage (re-upload hint)
     Resource* container = nullptr;
     std::vector<uint8_t> code;  // shader bytecode or declaration elements
     uint64_t hash = 0;
@@ -261,6 +263,16 @@ std::unordered_map<uint64_t, Resource*>& registry() noexcept {
     return r;
 }
 
+std::atomic<uint64_t> g_registry_epoch{1};
+std::atomic<ReadbackFn> g_readback_hook{nullptr};
+
+struct LookupCacheEntry {
+    uint64_t va = 0;
+    Resource* r = nullptr;
+    uint64_t epoch = 0;
+};
+thread_local LookupCacheEntry g_lookup_cache[64];
+
 const Vtable* vtable_for(VtKind kind) noexcept;
 
 Resource* new_object(Kind kind, VtKind vt, uint32_t device) noexcept {
@@ -274,6 +286,7 @@ Resource* new_object(Kind kind, VtKind vt, uint32_t device) noexcept {
     {
         std::lock_guard<std::mutex> lock(registry_mutex());
         registry()[reinterpret_cast<uint64_t>(r)] = r;
+        g_registry_epoch.fetch_add(1, std::memory_order_release);
     }
     if (static_cast<uint32_t>(kind) < 11) {
         g_created[static_cast<uint32_t>(kind)].fetch_add(1, std::memory_order_relaxed);
@@ -285,9 +298,18 @@ Resource* find(uint64_t va) noexcept {
     if (va == 0) {
         return nullptr;
     }
+    const uint64_t epoch = g_registry_epoch.load(std::memory_order_acquire);
+    LookupCacheEntry& ce = g_lookup_cache[(va >> 4) & 63];
+    if (ce.va == va && ce.epoch == epoch) {
+        return ce.r;
+    }
     std::lock_guard<std::mutex> lock(registry_mutex());
     auto it = registry().find(va);
-    return (it != registry().end()) ? it->second : nullptr;
+    Resource* r = (it != registry().end()) ? it->second : nullptr;
+    ce.va = va;
+    ce.r = r;
+    ce.epoch = epoch;
+    return r;
 }
 
 void destroy_object(Resource* r) noexcept {
@@ -299,6 +321,7 @@ void destroy_object(Resource* r) noexcept {
         auto it = registry().find(reinterpret_cast<uint64_t>(r));
         if (it != registry().end()) {
             registry().erase(it);
+            g_registry_epoch.fetch_add(1, std::memory_order_release);
         }
     }
     Resource* owner = r->container;
@@ -465,7 +488,32 @@ bool copy_rows(const Resource& src, uint64_t soff, uint64_t spitch, const Resour
 }
 
 uint32_t dirty_bump(Resource& r) noexcept {
-    return r.dirty.fetch_add(1, std::memory_order_relaxed) + 1;
+    r.cpu_gen.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t d = r.dirty.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (r.container != nullptr) {
+        // Surface shares texel memory with its texture: keep the texture in sync.
+        r.container->cpu_gen.fetch_add(1, std::memory_order_relaxed);
+        r.container->dirty.fetch_add(1, std::memory_order_relaxed);
+    }
+    return d;
+}
+
+// Read the GPU contents of a texture/surface back into its level-0 CPU storage.
+// Never call while holding registry_mutex or a resource mutex.
+bool readback_into_storage(Resource& r) noexcept {
+    ReadbackFn fn = g_readback_hook.load(std::memory_order_acquire);
+    if (fn == nullptr || !r.storage || r.levels == 0 || r.lv.empty() || r.block_w > 1 ||
+        r.block_h > 1) {
+        return false;
+    }
+    const Level& L = r.lv[0];
+    if (r.data_offset + L.offset + L.size > r.storage->size) {
+        return false;
+    }
+    const uint32_t w = level_dim(r.width, 0);
+    const uint32_t h = level_dim(r.height, 0);
+    uint8_t* dst = r.storage->base + r.data_offset + L.offset;
+    return fn(reinterpret_cast<uint64_t>(&r), dst, w, h, L.pitch, r.format);
 }
 
 // ---- private data keys ----------------------------------------------------
@@ -818,7 +866,7 @@ void res_volume_get_level(CPUContext* ctx) noexcept {
 
 // Shared LockRect body for texture / cube / surface objects.
 void lock_rect_common(CPUContext* ctx, uint32_t face, uint32_t level, uint64_t rect_out,
-                      uint64_t rect_va) noexcept {
+                      uint64_t rect_va, uint32_t flags) noexcept {
     Resource* r = find(ctx->rcx);
     if (r == nullptr || rect_out == 0 || level >= r->levels || face >= r->faces) {
         ctx->rax = kD3DERR_INVALIDCALL;
@@ -833,6 +881,11 @@ void lock_rect_common(CPUContext* ctx, uint32_t face, uint32_t level, uint64_t r
     if (!r->storage || r->block_bytes == 0) {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
+    }
+    // Render-target/depth surfaces may hold GPU-only content. Read it back on a
+    // lock-for-read (D3DLOCK_DISCARD = 0x2000 means the old content is not needed).
+    if (face == 0 && level == 0 && (flags & 0x2000u) == 0 && (r->usage & 0x3) != 0) {
+        readback_into_storage(*r);
     }
     const uint64_t off = r->data_offset + rect_offset(*r, L, rc);
     if (!in_bounds(*r, off, 1)) {
@@ -853,18 +906,19 @@ void lock_rect_common(CPUContext* ctx, uint32_t face, uint32_t level, uint64_t r
 
 void res_tex_lock_rect(CPUContext* ctx) noexcept {
     bump(19);
-    lock_rect_common(ctx, 0, static_cast<uint32_t>(ctx->rdx), ctx->r8, ctx->r9);
+    lock_rect_common(ctx, 0, static_cast<uint32_t>(ctx->rdx), ctx->r8, ctx->r9,
+                     static_cast<uint32_t>(stack_arg(ctx, 0)));
 }
 
 void res_cube_lock_rect(CPUContext* ctx) noexcept {
     bump(19);
     lock_rect_common(ctx, static_cast<uint32_t>(ctx->rdx), static_cast<uint32_t>(ctx->r8),
-                     ctx->r9, stack_arg(ctx, 0));
+                     ctx->r9, stack_arg(ctx, 0), static_cast<uint32_t>(stack_arg(ctx, 1)));
 }
 
 void res_surface_lock_rect(CPUContext* ctx) noexcept {
     bump(13);
-    lock_rect_common(ctx, 0, 0, ctx->rdx, ctx->r8);
+    lock_rect_common(ctx, 0, 0, ctx->rdx, ctx->r8, static_cast<uint32_t>(ctx->r9));
 }
 
 void unlock_common(CPUContext* ctx, uint32_t level) noexcept {
@@ -1636,6 +1690,7 @@ void update_surface(CPUContext* ctx) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
+    readback_into_storage(*s);  // source surface may hold GPU-only content
     const Level& sl = s->lv[0];
     const Level& dl = d->lv[0];
     const uint64_t soff = s->data_offset +
@@ -1662,6 +1717,7 @@ void update_texture(CPUContext* ctx) noexcept {
     }
     const uint32_t faces = (s->faces < d->faces) ? s->faces : d->faces;
     const uint32_t levels = (s->levels < d->levels) ? s->levels : d->levels;
+    readback_into_storage(*s);  // source texture may hold GPU-only content
     for (uint32_t face = 0; face < faces; ++face) {
         for (uint32_t level = 0; level < levels; ++level) {
             const Level& sl = s->lv[static_cast<size_t>(face) * s->levels + level];
@@ -1687,6 +1743,21 @@ void get_render_target_data(CPUContext* ctx) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
+    // First try a direct GPU -> CPU-storage readback into the destination format.
+    ReadbackFn fn = g_readback_hook.load(std::memory_order_acquire);
+    if (fn != nullptr && d->storage && !d->lv.empty() && d->block_w == 1 && d->block_h == 1) {
+        const Level& dl = d->lv[0];
+        const uint32_t dw = level_dim(d->width, 0);
+        const uint32_t dh = level_dim(d->height, 0);
+        uint8_t* dst = d->storage->base + d->data_offset + dl.offset;
+        if (dl.size >= static_cast<uint64_t>(dw) * dh * d->block_bytes &&
+            fn(reinterpret_cast<uint64_t>(s), dst, dw, dh, dl.pitch, d->format)) {
+            dirty_bump(*d);
+            ctx->rax = kS_OK;
+            return;
+        }
+    }
+    readback_into_storage(*s);  // fall back: sync source storage, then copy
     const Level& sl = s->lv[0];
     const Level& dl = d->lv[0];
     const uint32_t rows = (sl.rows < dl.rows) ? sl.rows : dl.rows;
@@ -1764,6 +1835,7 @@ void stretch_rect(CPUContext* ctx) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
+    readback_into_storage(*s);  // source may hold GPU-rendered content
     const uint32_t srw = static_cast<uint32_t>(sr.right - sr.left);
     const uint32_t srh = static_cast<uint32_t>(sr.bottom - sr.top);
     const uint32_t drw = static_cast<uint32_t>(dr.right - dr.left);
@@ -1932,6 +2004,10 @@ void get_depth_stencil_surface(CPUContext* ctx) noexcept {
 
 // ---- renderer accessors ---------------------------------------------------
 
+void set_readback_hook(ReadbackFn fn) noexcept {
+    g_readback_hook.store(fn, std::memory_order_release);
+}
+
 bool lookup(uint64_t object_va, ResourceView* out) noexcept {
     Resource* r = find(object_va);
     if (r == nullptr) {
@@ -1954,6 +2030,7 @@ bool lookup(uint64_t object_va, ResourceView* out) noexcept {
         v.block_h = r->block_h;
         v.size_bytes = r->data_size;
         v.dirty_generation = r->dirty.load(std::memory_order_relaxed);
+        v.cpu_generation = r->cpu_gen.load(std::memory_order_relaxed);
         v.container = reinterpret_cast<uint64_t>(r->container);
         v.device = r->device;
         if (r->storage) {

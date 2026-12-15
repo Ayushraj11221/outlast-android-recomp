@@ -107,6 +107,7 @@ struct GpuImage {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool depth = false, stencil = false, can_rt = false;
     uint32_t gen = 0xFFFFFFFFu;
+    uint32_t cpu_gen = 0;  // last CPU-write generation uploaded
     // pending Clear (applied as loadOp CLEAR on the next pass that renders to it)
     bool pc_color = false, pc_depth = false, pc_stencil = false;
     float pc_rgba[4] = {0, 0, 0, 0};
@@ -137,7 +138,360 @@ struct PKey {  // zero-initialised, compared bytewise
     uint32_t blend = 0, src = 0, dst = 0, op = 0, cmask = 0;
     uint32_t stencil = 0, sfail = 0, szfail = 0, spass = 0, sfunc = 0;
     uint32_t pad = 0;
+    bool operator==(const PKey& o) const noexcept { return std::memcmp(this, &o, sizeof(PKey)) == 0; }
 };
+
+struct PKeyHash {
+    size_t operator()(const PKey& k) const noexcept {
+        uint64_t h = 1469598103934665603ull;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
+        for (size_t i = 0; i < sizeof(PKey); ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+// ---- pixel conversion helpers -------------------------------------------------------
+uint16_t rd16(const uint8_t* p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return v;
+}
+uint32_t rd32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+void put16(uint8_t* p, uint16_t v) { std::memcpy(p, &v, 2); }
+void put32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4); }
+
+float half_to_float(uint16_t h) {
+    const uint32_t s = (static_cast<uint32_t>(h) >> 15) & 1u;
+    uint32_t e = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t m = static_cast<uint32_t>(h) & 0x3FFu;
+    uint32_t f = 0;
+    if (e == 0) {
+        if (m == 0) {
+            f = s << 31;
+        } else {
+            int32_t exp = 127 - 15 + 1;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                --exp;
+            }
+            m &= 0x3FFu;
+            f = (s << 31) | (static_cast<uint32_t>(exp) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        f = (s << 31) | 0x7F800000u | (m << 13);
+    } else {
+        f = (s << 31) | ((e + 127 - 15) << 23) | (m << 13);
+    }
+    float out;
+    std::memcpy(&out, &f, 4);
+    return out;
+}
+
+uint16_t float_to_half(float v) {
+    uint32_t f;
+    std::memcpy(&f, &v, 4);
+    const uint16_t s = static_cast<uint16_t>((f >> 16) & 0x8000u);
+    const uint32_t exp8 = (f >> 23) & 0xFFu;
+    uint32_t m = f & 0x7FFFFFu;
+    if (exp8 == 0xFFu) return static_cast<uint16_t>(s | 0x7C00u | (m ? 1u : 0u));
+    const int32_t e = static_cast<int32_t>(exp8) - 127 + 15;
+    if (e <= 0) {
+        if (e < -10) return s;
+        m |= 0x800000u;
+        m >>= static_cast<uint32_t>(14 - e);
+        return static_cast<uint16_t>(s | (m >> 13));
+    }
+    if (e >= 31) return static_cast<uint16_t>(s | 0x7C00u);
+    return static_cast<uint16_t>(s | (static_cast<uint16_t>(e) << 10) | ((m + 0x1000u) >> 13));
+}
+
+uint32_t vk_bpp(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT:
+            return 1;
+        case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM: case VK_FORMAT_R16_SFLOAT:
+            return 2;
+        case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM: case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R32_SFLOAT:
+            return 4;
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+        case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT:
+            return 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return 16;
+        default:
+            return 4;
+    }
+}
+
+bool is_float_vk(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Decode one pixel from a Vulkan format into linear-ish float RGBA.
+void decode_vk_pixel(const uint8_t* p, VkFormat fmt, float o[4]) {
+    o[0] = o[1] = o[2] = 0.0f;
+    o[3] = 1.0f;
+    switch (fmt) {
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+            o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f;
+            break;
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[2] / 255.0f; o[3] = p[3] / 255.0f;
+            break;
+        case VK_FORMAT_R8G8B8A8_SNORM: {
+            const int8_t* q = reinterpret_cast<const int8_t*>(p);
+            o[0] = q[0] / 127.0f; o[1] = q[1] / 127.0f; o[2] = q[2] / 127.0f; o[3] = q[3] / 127.0f;
+            break;
+        }
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            o[0] = half_to_float(rd16(p + 0)); o[1] = half_to_float(rd16(p + 2));
+            o[2] = half_to_float(rd16(p + 4)); o[3] = half_to_float(rd16(p + 6));
+            break;
+        case VK_FORMAT_R16G16_SFLOAT:
+            o[0] = half_to_float(rd16(p + 0)); o[1] = half_to_float(rd16(p + 2));
+            break;
+        case VK_FORMAT_R16_SFLOAT:
+            o[0] = half_to_float(rd16(p + 0));
+            break;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            std::memcpy(o, p, 16);
+            break;
+        case VK_FORMAT_R32G32_SFLOAT: {
+            float r, g;
+            std::memcpy(&r, p, 4); std::memcpy(&g, p + 4, 4);
+            o[0] = r; o[1] = g;
+            break;
+        }
+        case VK_FORMAT_R32_SFLOAT: {
+            float r;
+            std::memcpy(&r, p, 4);
+            o[0] = r;
+            break;
+        }
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            o[0] = rd16(p + 0) / 65535.0f; o[1] = rd16(p + 2) / 65535.0f;
+            o[2] = rd16(p + 4) / 65535.0f; o[3] = rd16(p + 6) / 65535.0f;
+            break;
+        case VK_FORMAT_R16G16_UNORM:
+            o[0] = rd16(p + 0) / 65535.0f; o[1] = rd16(p + 2) / 65535.0f;
+            break;
+        case VK_FORMAT_R16_UNORM:
+            o[0] = rd16(p + 0) / 65535.0f;
+            break;
+        case VK_FORMAT_R16G16B16A16_SNORM:
+            o[0] = static_cast<int16_t>(rd16(p + 0)) / 32767.0f;
+            o[1] = static_cast<int16_t>(rd16(p + 2)) / 32767.0f;
+            o[2] = static_cast<int16_t>(rd16(p + 4)) / 32767.0f;
+            o[3] = static_cast<int16_t>(rd16(p + 6)) / 32767.0f;
+            break;
+        case VK_FORMAT_R16G16_SNORM:
+            o[0] = static_cast<int16_t>(rd16(p + 0)) / 32767.0f;
+            o[1] = static_cast<int16_t>(rd16(p + 2)) / 32767.0f;
+            break;
+        case VK_FORMAT_R16_SNORM:
+            o[0] = static_cast<int16_t>(rd16(p + 0)) / 32767.0f;
+            break;
+        case VK_FORMAT_R8_UNORM:
+            o[0] = p[0] / 255.0f; o[1] = o[0]; o[2] = o[0];
+            break;
+        case VK_FORMAT_R8_SNORM:
+            o[0] = static_cast<int8_t>(p[0]) / 127.0f; o[1] = o[0]; o[2] = o[0];
+            break;
+        case VK_FORMAT_R8G8_UNORM:
+            o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f;
+            break;
+        case VK_FORMAT_R8G8_SNORM:
+            o[0] = static_cast<int8_t>(p[0]) / 127.0f; o[1] = static_cast<int8_t>(p[1]) / 127.0f;
+            break;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32: {
+            const uint32_t w = rd32(p);
+            o[0] = (w & 0x3FFu) / 1023.0f; o[1] = ((w >> 10) & 0x3FFu) / 1023.0f;
+            o[2] = ((w >> 20) & 0x3FFu) / 1023.0f; o[3] = ((w >> 30) & 3u) / 3.0f;
+            break;
+        }
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32: {
+            const uint32_t w = rd32(p);
+            o[2] = (w & 0x3FFu) / 1023.0f; o[1] = ((w >> 10) & 0x3FFu) / 1023.0f;
+            o[0] = ((w >> 20) & 0x3FFu) / 1023.0f; o[3] = ((w >> 30) & 3u) / 3.0f;
+            break;
+        }
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: {
+            const uint32_t v = rd16(p);
+            o[2] = (v & 31u) / 31.0f; o[1] = ((v >> 5) & 63u) / 63.0f; o[0] = ((v >> 11) & 31u) / 31.0f;
+            break;
+        }
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: {
+            const uint32_t v = rd16(p);
+            o[2] = (v & 31u) / 31.0f; o[1] = ((v >> 5) & 31u) / 31.0f;
+            o[0] = ((v >> 10) & 31u) / 31.0f; o[3] = ((v >> 15) & 1u) ? 1.0f : 0.0f;
+            break;
+        }
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: {
+            const uint32_t v = rd16(p);
+            o[2] = (v & 15u) / 15.0f; o[1] = ((v >> 4) & 15u) / 15.0f;
+            o[0] = ((v >> 8) & 15u) / 15.0f; o[3] = ((v >> 12) & 15u) / 15.0f;
+            break;
+        }
+        default: {
+            const uint32_t b = vk_bpp(fmt);
+            if (b == 4) {
+                o[0] = p[2] / 255.0f; o[1] = p[1] / 255.0f; o[2] = p[0] / 255.0f; o[3] = p[3] / 255.0f;
+            } else if (b == 8) {
+                o[0] = half_to_float(rd16(p + 0)); o[1] = half_to_float(rd16(p + 2));
+                o[2] = half_to_float(rd16(p + 4)); o[3] = half_to_float(rd16(p + 6));
+            } else if (b == 2) {
+                const uint32_t v = rd16(p);
+                o[2] = (v & 31u) / 31.0f; o[1] = ((v >> 5) & 63u) / 63.0f; o[0] = ((v >> 11) & 31u) / 31.0f;
+            } else if (b == 1) {
+                o[0] = o[1] = o[2] = p[0] / 255.0f;
+            }
+            break;
+        }
+    }
+}
+
+uint8_t u8c(float v) {
+    if (!(v > 0.0f)) return 0;
+    if (v > 1.0f) v = 1.0f;
+    return static_cast<uint8_t>(v * 255.0f + 0.5f);
+}
+
+// Encode float RGBA into the memory layout of a D3DFORMAT pixel.
+void encode_d3d_pixel(uint8_t* p, uint32_t fmt, const float in[4], uint32_t dbpp) {
+    const float r = in[0], g = in[1], b = in[2], a = in[3];
+    const uint8_t R = u8c(r), G = u8c(g), B = u8c(b), A = u8c(a);
+    switch (fmt) {
+        case 21: p[0] = B; p[1] = G; p[2] = R; p[3] = A; break;
+        case 22: p[0] = B; p[1] = G; p[2] = R; p[3] = 255; break;
+        case 32: p[0] = R; p[1] = G; p[2] = B; p[3] = A; break;
+        case 33: p[0] = R; p[1] = G; p[2] = B; p[3] = 255; break;
+        case 113:
+            put16(p + 0, float_to_half(r)); put16(p + 2, float_to_half(g));
+            put16(p + 4, float_to_half(b)); put16(p + 6, float_to_half(a));
+            break;
+        case 112: put16(p + 0, float_to_half(r)); put16(p + 2, float_to_half(g)); break;
+        case 111: put16(p + 0, float_to_half(r)); break;
+        case 114: {
+            std::memcpy(p, &r, 4);
+            break;
+        }
+        case 115: {
+            std::memcpy(p + 0, &r, 4);
+            std::memcpy(p + 4, &g, 4);
+            break;
+        }
+        case 116: {
+            std::memcpy(p + 0, &r, 4); std::memcpy(p + 4, &g, 4);
+            std::memcpy(p + 8, &b, 4); std::memcpy(p + 12, &a, 4);
+            break;
+        }
+        case 36:
+            put16(p + 0, static_cast<uint16_t>(R * 257u)); put16(p + 2, static_cast<uint16_t>(G * 257u));
+            put16(p + 4, static_cast<uint16_t>(B * 257u)); put16(p + 6, static_cast<uint16_t>(A * 257u));
+            break;
+        case 34:
+            put16(p + 0, static_cast<uint16_t>(R * 257u)); put16(p + 2, static_cast<uint16_t>(G * 257u));
+            break;
+        case 81: put16(p + 0, static_cast<uint16_t>(R * 257u)); break;
+        case 28: p[0] = A; break;
+        case 50: p[0] = R; break;
+        case 51: p[0] = R; p[1] = A; break;
+        case 23: {
+            const uint32_t v = ((static_cast<uint32_t>(R) * 31u / 255u) << 11) |
+                               ((static_cast<uint32_t>(G) * 63u / 255u) << 5) |
+                               (static_cast<uint32_t>(B) * 31u / 255u);
+            put16(p, static_cast<uint16_t>(v));
+            break;
+        }
+        case 25: case 24: {
+            const uint32_t al = (fmt == 25 && A >= 128) ? 1u : (fmt == 24 ? 1u : 0u);
+            const uint32_t v = (al << 15) | ((static_cast<uint32_t>(R) * 31u / 255u) << 10) |
+                               ((static_cast<uint32_t>(G) * 31u / 255u) << 5) |
+                               (static_cast<uint32_t>(B) * 31u / 255u);
+            put16(p, static_cast<uint16_t>(v));
+            break;
+        }
+        case 31: {
+            const uint32_t v = (static_cast<uint32_t>(R) * 1023u / 255u) |
+                               ((static_cast<uint32_t>(G) * 1023u / 255u) << 10) |
+                               ((static_cast<uint32_t>(B) * 1023u / 255u) << 20) |
+                               ((static_cast<uint32_t>(A) * 3u / 255u) << 30);
+            put32(p, v);
+            break;
+        }
+        case 35: {
+            const uint32_t v = (static_cast<uint32_t>(B) * 1023u / 255u) |
+                               ((static_cast<uint32_t>(G) * 1023u / 255u) << 10) |
+                               ((static_cast<uint32_t>(R) * 1023u / 255u) << 20) |
+                               ((static_cast<uint32_t>(A) * 3u / 255u) << 30);
+            put32(p, v);
+            break;
+        }
+        case 60: {
+            p[0] = static_cast<uint8_t>(static_cast<int32_t>((r * 2.0f - 1.0f) * 127.0f));
+            p[1] = static_cast<uint8_t>(static_cast<int32_t>((g * 2.0f - 1.0f) * 127.0f));
+            break;
+        }
+        case 63:
+            p[0] = R; p[1] = G; p[2] = B; p[3] = A;
+            break;
+        case 64:
+            put16(p + 0, static_cast<uint16_t>(static_cast<int16_t>((r * 2.0f - 1.0f) * 32767.0f)));
+            put16(p + 2, static_cast<uint16_t>(static_cast<int16_t>((g * 2.0f - 1.0f) * 32767.0f)));
+            break;
+        case 62:
+            p[0] = 0; p[1] = R; p[2] = G; p[3] = B;
+            break;
+        default:
+            if (dbpp >= 4) { p[0] = B; p[1] = G; p[2] = R; p[3] = A; }
+            else if (dbpp == 2) { p[0] = R; p[1] = A; }
+            else if (dbpp == 1) { p[0] = R; }
+            break;
+    }
+}
+
+// Copy/scale one GPU image buffer (source VkFormat) into a CPU buffer in D3D format.
+void convert_pixels(const uint8_t* src, VkFormat sfmt, uint32_t sw, uint32_t sh,
+                    uint8_t* dst, uint32_t dw, uint32_t dh, uint32_t dpitch, uint32_t dfmt) {
+    const uint32_t sbpp = vk_bpp(sfmt);
+    const uint32_t dbpp = d3d9res::format_info(dfmt).bytes_per_block;
+    if (sbpp == 0 || dbpp == 0 || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint32_t sy = (dh == sh) ? y : static_cast<uint32_t>(static_cast<uint64_t>(y) * sh / dh);
+        const uint8_t* srow = src + static_cast<size_t>(sy < sh ? sy : sh - 1) * sw * sbpp;
+        uint8_t* drow = dst + static_cast<size_t>(y) * dpitch;
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint32_t sx = (dw == sw) ? x : static_cast<uint32_t>(static_cast<uint64_t>(x) * sw / dw);
+            float rgba[4];
+            decode_vk_pixel(srow + static_cast<size_t>(sx < sw ? sx : sw - 1) * sbpp, sfmt, rgba);
+            encode_d3d_pixel(drow + static_cast<size_t>(x) * dbpp, dfmt, rgba, dbpp);
+        }
+    }
+}
 
 struct FrameSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -183,7 +537,7 @@ struct Renderer {
     std::unordered_map<uint64_t, GpuImage> images;  // by texture / surface key
     std::unordered_map<uint64_t, VkSampler> samplers;
     std::unordered_map<uint64_t, ShaderMod> shaders;  // key: hash ^ variant
-    std::unordered_map<std::string, VkPipeline> pipelines;
+    std::unordered_map<PKey, VkPipeline, PKeyHash> pipelines;
     std::vector<Retired> retired;
     GpuImage bb;  // fallback target for unknown render target pointers
 
@@ -288,7 +642,7 @@ struct Renderer {
         switch (f) {
             case 21: m.fmt = VK_FORMAT_B8G8R8A8_UNORM; break;
             case 22: m.fmt = VK_FORMAT_B8G8R8A8_UNORM; m.swz.a = ONE; break;
-            case 32: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; break;
+            case 32: case 33: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; break;  // 33 = X8B8G8R8
             case 23: m.fmt = VK_FORMAT_R5G6B5_UNORM_PACK16; break;
             case 25: m.fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16; break;
             case 24: m.fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16; m.swz.a = ONE; break;
@@ -305,8 +659,13 @@ struct Renderer {
             case 35: m.fmt = VK_FORMAT_A2R10G10B10_UNORM_PACK32; break;
             case 31: m.fmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32; break;
             case 60: m.fmt = VK_FORMAT_R8G8_SNORM; break;
+            case 62: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; break;       // X8L8V8U8
             case 63: m.fmt = VK_FORMAT_R8G8B8A8_SNORM; break;
+            case 64: m.fmt = VK_FORMAT_R16G16_SNORM; break;         // V16U16
+            case 67: m.fmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32; break;  // A2W10V10U10
+            case 81: m.fmt = VK_FORMAT_R16_UNORM; break;            // L16
             case 111: m.fmt = VK_FORMAT_R16_SFLOAT; break;
+            case 110: m.fmt = VK_FORMAT_R16G16B16A16_SNORM; break;   // Q16W16V16U16
             case 112: m.fmt = VK_FORMAT_R16G16_SFLOAT; break;
             case 113: m.fmt = VK_FORMAT_R16G16B16A16_SFLOAT; break;
             case 114: m.fmt = VK_FORMAT_R32_SFLOAT; break;
@@ -436,6 +795,103 @@ struct Renderer {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0,
                              nullptr, 0, nullptr, 1, &b);
         im.layout = to;
+    }
+
+    // ---- readback --------------------------------------------------------------------------------
+    // End the active pass and submit/wait the open frame command buffers so all
+    // recorded work is visible to the readback copy. The frame stays open with fresh
+    // (empty) command buffers for the rest of the frame.
+    bool flush_frame_for_readback() {
+        if (rendering) end_rendering();
+        if (!frame_open) return true;
+        vkEndCommandBuffer(fs->cb_up);
+        vkEndCommandBuffer(fs->cb_main);
+        VkFence f = VK_NULL_HANDLE;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateFence(dev, &fi, nullptr, &f) != VK_SUCCESS) return false;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        const VkCommandBuffer cbs[2] = {fs->cb_up, fs->cb_main};
+        si.commandBufferCount = 2;
+        si.pCommandBuffers = cbs;
+        bool ok = vkQueueSubmit(queue, 1, &si, f) == VK_SUCCESS;
+        if (ok) ok = vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+        vkDestroyFence(dev, f, nullptr);
+        if (!ok) return false;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(fs->cb_up, 0);
+        vkResetCommandBuffer(fs->cb_main, 0);
+        vkBeginCommandBuffer(fs->cb_up, &bi);
+        vkBeginCommandBuffer(fs->cb_main, &bi);
+        rendering = false;
+        cur_color = cur_depth = nullptr;
+        bound_pipeline = VK_NULL_HANDLE;
+        return true;
+    }
+
+    bool readback(uint64_t va, void* dst, uint32_t dw, uint32_t dh, uint32_t pitch, uint32_t dfmt) {
+        if (!ready || disabled || dst == nullptr || dw == 0 || dh == 0 || pitch == 0) return false;
+        d3d9res::ResourceView v;
+        if (!d3d9res::lookup(va, &v)) return false;
+        uint64_t key = va;
+        if (v.container != 0) {
+            d3d9res::ResourceView cv;
+            if (d3d9res::lookup(v.container, &cv)) key = v.container;
+        }
+        auto it = images.find(key);
+        if (it == images.end()) return false;
+        GpuImage& im = it->second;
+        if (im.img == VK_NULL_HANDLE || im.depth) return false;
+        if (frame_open && im.pc_color) flush_clear(&im);
+        if (!flush_frame_for_readback()) return false;
+        const uint32_t sbpp = vk_bpp(im.fmt);
+        if (sbpp == 0) return false;
+        const VkDeviceSize size = static_cast<VkDeviceSize>(im.w) * im.h * sbpp;
+        if (size == 0 || size > (512ull << 20)) return false;
+        GpuBuffer st;
+        if (!make_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, st, true)) {
+            retire_buffer(st);
+            return false;
+        }
+        VkCommandPool pool = slots[0].pool;
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(dev, &cai, &cb) != VK_SUCCESS) {
+            retire_buffer(st);
+            return false;
+        }
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        const VkImageLayout restore = im.can_rt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {im.w, im.h, 1};
+        vkCmdCopyImageToBuffer(cb, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st.buf, 1, &c);
+        barrier(cb, im, restore);
+        vkEndCommandBuffer(cb);
+        VkFence f = VK_NULL_HANDLE;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        bool ok = vkCreateFence(dev, &fi, nullptr, &f) == VK_SUCCESS;
+        if (ok) {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            ok = vkQueueSubmit(queue, 1, &si, f) == VK_SUCCESS;
+            if (ok) ok = vkWaitForFences(dev, 1, &f, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+        }
+        if (f != VK_NULL_HANDLE) vkDestroyFence(dev, f, nullptr);
+        vkFreeCommandBuffers(dev, pool, 1, &cb);
+        if (ok) convert_pixels(static_cast<const uint8_t*>(st.map), im.fmt, im.w, im.h,
+                               static_cast<uint8_t*>(dst), dw, dh, pitch, dfmt);
+        vkDestroyBuffer(dev, st.buf, nullptr);
+        vkFreeMemory(dev, st.mem, nullptr);
+        return ok;
     }
 
     // ---- init ------------------------------------------------------------------------------------
@@ -756,9 +1212,18 @@ struct Renderer {
             }
         }
         const bool is_rt_tex = (v.usage & 0x3) != 0;  // render target / depth stencil
-        if (!is_rt_tex && im.gen != v.dirty_generation) {
+        if (!is_rt_tex) {
+            if (im.gen != v.dirty_generation) {
+                upload_texture(im, va, v);
+                im.gen = v.dirty_generation;
+                im.cpu_gen = v.cpu_generation;
+            }
+        } else if (im.cpu_gen != v.cpu_generation) {
+            // CPU wrote a new copy into an RT texture (StretchRect/UpdateTexture/
+            // ColorFill/LockRect): upload it so the GPU does not keep stale data.
             upload_texture(im, va, v);
             im.gen = v.dirty_generation;
+            im.cpu_gen = v.cpu_generation;
         }
         im.last_frame = frame_no;
         return &im;
@@ -813,6 +1278,12 @@ struct Renderer {
                 return nullptr;
             }
             ++g_stats.rt_created;
+        }
+        const uint32_t cg = v.cpu_generation + owner.cpu_generation;
+        if (im.cpu_gen != cg) {
+            upload_texture(im, key, owner);
+            im.gen = owner.dirty_generation;
+            im.cpu_gen = cg;
         }
         im.last_frame = frame_no;
         return &im;
@@ -999,8 +1470,9 @@ struct Renderer {
         }
     }
 
-    VkPipeline get_pipeline(const DrawRecord& rec, ShaderMod* vs, ShaderMod* ps, const std::vector<Elem>& elems,
-                            const uint32_t* strides, GpuImage* color, GpuImage* depth, uint32_t topology_d3d) {
+    VkPipeline get_pipeline(const DrawRecord& rec, ShaderMod* vs, ShaderMod* ps, const Elem* elems,
+                            uint32_t elem_count, const uint32_t* strides, GpuImage* color, GpuImage* depth,
+                            uint32_t topology_d3d) {
         PKey k;
         std::memset(&k, 0, sizeof(k));
         k.vs = rec.vertex_shader_hash;
@@ -1028,8 +1500,7 @@ struct Renderer {
             k.spass = rec.rs.stencil_pass;
             k.sfunc = rec.rs.stencil_func;
         }
-        const std::string key(reinterpret_cast<const char*>(&k), sizeof(k));
-        auto it = pipelines.find(key);
+        auto it = pipelines.find(k);
         if (it != pipelines.end()) return it->second;
 
         // vertex input: map shader input registers to declaration elements
@@ -1041,7 +1512,8 @@ struct Renderer {
         bool need_zero = false;
         for (const sm3::IoDecl& in : vs->info.inputs) {
             const Elem* e = nullptr;
-            for (const Elem& c : elems) {
+            for (uint32_t ei = 0; ei < elem_count; ++ei) {
+                const Elem& c = elems[ei];
                 if (c.usage == in.usage && c.index == in.index) { e = &c; break; }
             }
             VkVertexInputAttributeDescription a{};
@@ -1155,7 +1627,7 @@ struct Renderer {
         } else {
             ++g_stats.pipelines;
         }
-        pipelines[key] = pipe;
+        pipelines.emplace(k, pipe);
         return pipe;
     }
 
@@ -1249,14 +1721,16 @@ struct Renderer {
             ++g_stats.skip_no_decl;
             return;
         }
-        std::vector<Elem> elems;
+        Elem elems[32];
+        uint32_t elem_count = 0;
         for (uint64_t i = 0; i + 8 <= dv.code_size; i += 8) {
             const uint8_t* e = dv.code + i;
             uint16_t stream, offset;
             std::memcpy(&stream, e, 2);
             std::memcpy(&offset, e + 2, 2);
             if (stream == 0xFF) break;
-            elems.push_back({stream, offset, e[4], e[6], e[7]});
+            if (elem_count >= 32) break;
+            elems[elem_count++] = {stream, offset, e[4], e[6], e[7]};
         }
 
         const uint32_t alpha_func = rec.rs.alpha_test_enable ? rec.rs.alpha_func : 0;
@@ -1309,7 +1783,8 @@ struct Renderer {
                 ib_off = io;
             }
         } else {
-            for (const Elem& e : elems) {
+            for (uint32_t ei = 0; ei < elem_count; ++ei) {
+                const Elem& e = elems[ei];
                 if (e.stream >= 16 || vb[e.stream] != VK_NULL_HANDLE) continue;
                 const d3d9rec::VertexStreamRecord& s = rec.streams[e.stream];
                 if (!s.valid) { ++g_stats.skip_vb; return; }
@@ -1326,10 +1801,10 @@ struct Renderer {
         }
 
         // pipeline
-        VkPipeline pipe = get_pipeline(rec, vs, ps, elems, strides, color, depth, topology_d3d);
+        VkPipeline pipe = get_pipeline(rec, vs, ps, elems, elem_count, strides, color, depth, topology_d3d);
         if (pipe == VK_NULL_HANDLE) { ++g_stats.skip_pipeline; return; }
         // Recompute the binding map for cached pipelines too.
-        compute_binding_map(vs, elems);
+        compute_binding_map(vs, elems, elem_count);
 
         // constants (before the pass starts so ring allocations cannot fail mid-pass)
         VkDeviceSize vs_o = 0, ps_o = 0;
@@ -1442,7 +1917,7 @@ struct Renderer {
         }
     }
 
-    void compute_binding_map(ShaderMod* vs, const std::vector<Elem>& elems) {
+    void compute_binding_map(ShaderMod* vs, const Elem* elems, uint32_t elem_count) {
         // Must mirror the binding assignment in get_pipeline().
         bind_map.fill(-1);
         int nb = 0;
@@ -1452,8 +1927,10 @@ struct Renderer {
         uint32_t na = 0;
         for (const sm3::IoDecl& in : vs->info.inputs) {
             const Elem* e = nullptr;
-            for (const Elem& c : elems)
+            for (uint32_t ei = 0; ei < elem_count; ++ei) {
+                const Elem& c = elems[ei];
                 if (c.usage == in.usage && c.index == in.index) { e = &c; break; }
+            }
             if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
                 if (s2b[e->stream] < 0) s2b[e->stream] = nb++;
                 ++na;
@@ -1581,15 +2058,16 @@ struct Renderer {
     void record_dumps(VkCommandBuffer cb) {
         dumps.clear();
         for (GpuImage* im : used_colors) {
-            if (dumps.size() >= 6 || im->img == VK_NULL_HANDLE) continue;
-            if (im->fmt != VK_FORMAT_B8G8R8A8_UNORM) continue;
+            if (dumps.size() >= 6 || im->img == VK_NULL_HANDLE || im->depth) continue;
+            const uint32_t bpp = vk_bpp(im->fmt);
+            if (bpp == 0) continue;
             DumpItem d{};
             d.w = im->w;
             d.h = im->h;
             d.fmt = im->fmt;
             d.img = im;
             d.draws = rt_draws[im];
-            if (!make_buffer(static_cast<VkDeviceSize>(d.w) * d.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.buf, true)) {
+            if (!make_buffer(static_cast<VkDeviceSize>(d.w) * d.h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.buf, true)) {
                 retire_buffer(d.buf);
                 continue;
             }
@@ -1607,15 +2085,31 @@ struct Renderer {
         uint32_t n = 0;
         for (DumpItem& d : dumps) {
             const uint8_t* px = static_cast<const uint8_t*>(d.buf.map);
+            const VkFormat vf = static_cast<VkFormat>(d.fmt);
+            const uint32_t sbpp = vk_bpp(vf);
+            const bool hdr = is_float_vk(vf);
             const uint32_t step = d.w >= 1000 ? 4 : 1;
             const uint32_t ow = d.w / step, oh = d.h / step;
             uint32_t maxc = 0, lit = 0;
             std::vector<uint8_t> out(static_cast<size_t>(ow) * oh * 4);
             for (uint32_t y = 0; y < oh; ++y) {
                 for (uint32_t x = 0; x < ow; ++x) {
-                    const uint8_t* p = px + (static_cast<size_t>(y * step) * d.w + x * step) * 4;
-                    std::memcpy(&out[(static_cast<size_t>(y) * ow + x) * 4], p, 4);
-                    const uint32_t m = std::max(p[0], std::max(p[1], p[2]));
+                    const uint8_t* p = px + (static_cast<size_t>(y * step) * d.w + x * step) * sbpp;
+                    float rgba[4];
+                    decode_vk_pixel(p, vf, rgba);
+                    if (hdr) {
+                        for (int k = 0; k < 3; ++k) {
+                            float v = rgba[k];
+                            if (!(v > 0.0f)) v = 0.0f;
+                            rgba[k] = v / (1.0f + v);  // simple HDR tone map
+                        }
+                    }
+                    uint8_t* o = &out[(static_cast<size_t>(y) * ow + x) * 4];
+                    o[0] = u8c(rgba[2]);
+                    o[1] = u8c(rgba[1]);
+                    o[2] = u8c(rgba[0]);
+                    o[3] = 255;
+                    const uint32_t m = std::max(o[0], std::max(o[1], o[2]));
                     maxc = std::max(maxc, m);
                     if (m > 8) ++lit;
                 }
@@ -1692,7 +2186,17 @@ void clear_hook(const ClearRecord& rec) {
 
 }  // namespace
 
-void install() noexcept { d3d9rec::recorder_set_hooks(&draw_hook, &clear_hook); }
+bool readback_hook(uint64_t va, void* dst, uint32_t dw, uint32_t dh, uint32_t pitch,
+                   uint32_t fmt) noexcept {
+    Renderer& r = R();
+    if (!r.ready || r.disabled) return false;
+    return r.readback(va, dst, dw, dh, pitch, fmt);
+}
+
+void install() noexcept {
+    d3d9rec::recorder_set_hooks(&draw_hook, &clear_hook);
+    d3d9res::set_readback_hook(&readback_hook);
+}
 
 bool present() noexcept {
     Renderer& r = R();

@@ -98,6 +98,7 @@ struct ResourceView {
     uint32_t block_h = 1;
     uint64_t size_bytes = 0;       // bytes of this object (level 0 face 0 first)
     uint32_t dirty_generation = 0;
+    uint32_t cpu_generation = 0;
     uint64_t container = 0;        // owning texture pointer, 0 if standalone
     uint64_t device = 0;
     const uint8_t* data = nullptr;  // level 0, face 0
@@ -110,6 +111,13 @@ struct ResourceView {
 
 // Returns false when the pointer is not one of our live objects.
 bool lookup(uint64_t object_va, ResourceView* out) noexcept;
+
+// GPU readback hook installed by the Vulkan renderer. It copies the GPU image of
+// `resource_va` into `dst` (dst_w x dst_h, dst_pitch bytes per row), converted to
+// D3D format `dst_format`. Returns false when no GPU image exists for the resource.
+using ReadbackFn = bool (*)(uint64_t resource_va, void* dst, uint32_t dst_w, uint32_t dst_h,
+                            uint32_t dst_pitch, uint32_t dst_format) noexcept;
+void set_readback_hook(ReadbackFn fn) noexcept;
 
 uint32_t level_pitch(uint64_t object_va, uint32_t face, uint32_t level) noexcept;
 uint64_t level_size(uint64_t object_va, uint32_t face, uint32_t level) noexcept;
