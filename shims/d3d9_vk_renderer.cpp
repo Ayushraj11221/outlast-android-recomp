@@ -552,6 +552,8 @@ struct Renderer {
     std::vector<GpuImage*> used_colors;  // distinct colour targets drawn this frame
     struct DumpItem { GpuBuffer buf; uint32_t w, h, fmt, d3dfmt; GpuImage* img; uint32_t draws; bool presented; };
     GpuImage* presented_img = nullptr;
+    uint32_t frame_draw_idx = 0;
+    uint32_t max_draw = 0;
     std::vector<DumpItem> dumps;
     std::unordered_map<GpuImage*, uint32_t> rt_draws;
     bool frame_drew = false;
@@ -1098,6 +1100,15 @@ struct Renderer {
         cur_color = cur_depth = nullptr;
         last_color = nullptr;
         presented_img = nullptr;
+        frame_draw_idx = 0;
+        if (frame_no % 30 == 0) {  // debug: /sdcard/Outlast/maxdraw.txt limits draws per frame (0 = all)
+            max_draw = 0;
+            if (FILE* mf = std::fopen("/sdcard/Outlast/maxdraw.txt", "r")) {
+                unsigned v = 0;
+                if (std::fscanf(mf, "%u", &v) == 1) max_draw = v;
+                std::fclose(mf);
+            }
+        }
         frame_drew = false;
         used_colors.clear();
         rt_draws.clear();
@@ -1848,6 +1859,7 @@ struct Renderer {
         if (!ready || disabled) return;
         if (!begin_frame()) return;
         ++g_stats.draws;
+        if (max_draw != 0 && ++frame_draw_idx > max_draw) return;
 
         const uint32_t topology_d3d = rec.primitive_type;
         if (topo(topology_d3d) == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) { ++g_stats.skip_topology; return; }
@@ -2210,11 +2222,12 @@ struct Renderer {
 
     void record_dumps(VkCommandBuffer cb) {
         dumps.clear();
-        std::vector<GpuImage*> order = used_colors;
-        if (presented_img != nullptr && std::find(order.begin(), order.end(), presented_img) == order.end())
-            order.push_back(presented_img);
+        std::vector<GpuImage*> order;
+        if (presented_img != nullptr) order.push_back(presented_img);  // always first
+        for (GpuImage* u : used_colors)
+            if (u != presented_img) order.push_back(u);
         for (GpuImage* im : order) {
-            if (dumps.size() >= 12 || im->img == VK_NULL_HANDLE || im->depth) continue;
+            if (dumps.size() >= 16 || im->img == VK_NULL_HANDLE || im->depth) continue;
             const uint32_t bpp = vk_bpp(im->fmt);
             if (bpp == 0) continue;
             DumpItem d{};
