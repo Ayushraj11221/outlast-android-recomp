@@ -420,10 +420,27 @@ void crt_onexit(CPUContext* ctx) noexcept {
 }
 
 void crt_purecall(CPUContext* ctx) noexcept {
-    (void)ctx;
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_ERROR, "OutlastNative", "MSVCR100!_purecall invoked");
-#endif
+    // Pure virtual call: log each distinct caller once (+ counts at powers of two).
+    const uint64_t ret = ctx->rsp ? mem_read<uint64_t>(ctx->rsp) : 0;
+    static std::mutex mu;
+    static uint64_t callers[32];
+    static uint64_t counts[32];
+    static int n = 0;
+    std::lock_guard<std::mutex> lock(mu);
+    int idx = -1;
+    for (int i = 0; i < n; ++i) {
+        if (callers[i] == ret) { idx = i; break; }
+    }
+    if (idx < 0 && n < 32) { idx = n++; callers[idx] = ret; }
+    if (idx >= 0) {
+        const uint64_t c = ++counts[idx];
+        if ((c & (c - 1)) == 0) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "purecall ret=0x%llx rcx=0x%llx x%llu",
+                          (unsigned long long)ret, (unsigned long long)ctx->rcx, (unsigned long long)c);
+            trace_shim_msg("PURECALL", buf);
+        }
+    }
     ctx->rax = 0;
 }
 
