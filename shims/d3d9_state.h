@@ -126,7 +126,7 @@ struct DrawDeviceState {
     DrawStreamState streams[kDrawSnapshotStreams]{};
     // Sampler states for samplers 0..15: address U/V/W, mag/min/mip filter,
     // max anisotropy.
-    uint32_t sampler[kDrawSnapshotTextures][7]{};
+    uint32_t sampler[kDrawSnapshotTextures][8]{};
     // Render states, named after their D3DRS_ constants.
     uint32_t zenable = 0;
     uint32_t zwrite_enable = 0;

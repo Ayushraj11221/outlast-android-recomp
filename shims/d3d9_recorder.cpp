@@ -242,6 +242,7 @@ void fill_from_state(DrawRecord* rec) noexcept {
         s.min_filter = st.sampler[i][4];
         s.mip_filter = st.sampler[i][5];
         s.max_anisotropy = st.sampler[i][6];
+        s.srgb = st.sampler[i][7];
 
         const uint64_t texture = st.textures[i];
         if (texture == 0) {
@@ -794,7 +795,7 @@ void draw_indexed_primitive_up(CPUContext* ctx) noexcept {
     const uint8_t* vtx_src = guest_ptr(vertex_data);
     const uint64_t idx_bytes = (idx_src != nullptr) ? copy_bytes(indices, index_size) : 0;
     const uint64_t vtx_bytes =
-        (vtx_src != nullptr) ? copy_bytes(rec.num_vertices, stride) : 0;
+        (vtx_src != nullptr) ? copy_bytes(static_cast<uint64_t>(rec.min_vertex) + rec.num_vertices, stride) : 0;
     commit(&rec, vtx_src, vtx_bytes, idx_src, idx_bytes);
     ctx->rax = kS_OK;
 }

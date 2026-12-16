@@ -1292,6 +1292,7 @@ constexpr uint32_t kSampMagFilter = 5;
 constexpr uint32_t kSampMinFilter = 6;
 constexpr uint32_t kSampMipFilter = 7;
 constexpr uint32_t kSampMaxAnisotropy = 10;
+constexpr uint32_t kSampSrgbTexture = 11;
 }  // namespace
 
 void device_copy_constants(bool pixel, uint32_t float_count, float* f_out, int32_t* i_out,
@@ -1333,6 +1334,7 @@ bool device_draw_state(DrawDeviceState* out) noexcept {
             out->sampler[i][4] = s.sampler_state[i][kSampMinFilter];
             out->sampler[i][5] = s.sampler_state[i][kSampMipFilter];
             out->sampler[i][6] = s.sampler_state[i][kSampMaxAnisotropy];
+            out->sampler[i][7] = s.sampler_state[i][kSampSrgbTexture];
         }
         out->zenable = s.render_state[kRsZEnable];
         out->zwrite_enable = s.render_state[kRsZWriteEnable];

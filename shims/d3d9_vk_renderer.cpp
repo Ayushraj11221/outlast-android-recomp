@@ -100,6 +100,7 @@ struct GpuImage {
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;     // sampling view (2D / cube / 3D)
+    VkImageView view_srgb = VK_NULL_HANDLE;  // optional sRGB reinterpretation of an 8-bit colour texture
     VkImageView att_view = VK_NULL_HANDLE; // attachment view (level 0, layer 0)
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, d = 1, levels = 1, layers = 1;
@@ -125,6 +126,7 @@ struct Retired {
     VkImageView v0, v1;
     VkBuffer buf;
     VkDeviceMemory mem;
+    VkImageView v2 = VK_NULL_HANDLE;
 };
 
 struct ShaderMod {
@@ -613,7 +615,7 @@ struct Renderer {
     }
     void retire_image(GpuImage& im) {
         if (im.img != VK_NULL_HANDLE || im.mem != VK_NULL_HANDLE) {
-            retired.push_back({frame_no, im.img, im.view, im.att_view, VK_NULL_HANDLE, im.mem});
+            retired.push_back({frame_no, im.img, im.view, im.att_view, VK_NULL_HANDLE, im.mem, im.view_srgb});
         }
         im = GpuImage{};
     }
@@ -624,6 +626,7 @@ struct Renderer {
             if (frame_no >= r.frame + kFrames + 1) {
                 if (r.v0) vkDestroyImageView(dev, r.v0, nullptr);
                 if (r.v1) vkDestroyImageView(dev, r.v1, nullptr);
+                if (r.v2) vkDestroyImageView(dev, r.v2, nullptr);
                 if (r.img) vkDestroyImage(dev, r.img, nullptr);
                 if (r.buf) vkDestroyBuffer(dev, r.buf, nullptr);
                 if (r.mem) vkFreeMemory(dev, r.mem, nullptr);
@@ -740,7 +743,10 @@ struct Renderer {
         levels = std::min(levels, full);
 
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ci.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+        const bool srgb_capable = !wants_att && !fm.depth && !cube && !vol &&
+                                  (fm.fmt == VK_FORMAT_R8G8B8A8_UNORM || fm.fmt == VK_FORMAT_B8G8R8A8_UNORM);
+        ci.flags = (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
+                   (srgb_capable ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0);
         ci.imageType = vol ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
         ci.format = fm.fmt;
         ci.extent = {std::max(v.width, 1u), std::max(v.height, 1u), vol ? std::max(v.depth, 1u) : 1u};
@@ -785,6 +791,11 @@ struct Renderer {
         vi.components = fm.swz;
         vi.subresourceRange = {im.aspect, 0, levels, 0, ci.arrayLayers};
         if (vkCreateImageView(dev, &vi, nullptr, &im.view) != VK_SUCCESS) return false;
+        if (srgb_capable) {
+            VkImageViewCreateInfo si = vi;
+            si.format = (fm.fmt == VK_FORMAT_R8G8B8A8_UNORM) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+            if (vkCreateImageView(dev, &si, nullptr, &im.view_srgb) != VK_SUCCESS) im.view_srgb = VK_NULL_HANDLE;
+        }
         if (wants_att && !cube && !vol) {
             VkImageViewCreateInfo ai2 = vi;
             ai2.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -2099,7 +2110,8 @@ struct Renderer {
         for (const sm3::SamplerDecl& s : ps->info.samplers) {
             if (s.reg >= 16) continue;
             GpuImage* t = tex[s.reg];
-            ii[ni] = {get_sampler(rec.samplers[s.reg]), t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            ii[ni] = {get_sampler(rec.samplers[s.reg]), (rec.samplers[s.reg].srgb && t->view_srgb) ? t->view_srgb : t->view,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             wr[nw].dstBinding = 2 + s.reg;
             wr[nw].descriptorCount = 1;

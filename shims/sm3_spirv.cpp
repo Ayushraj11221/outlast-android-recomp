@@ -461,6 +461,7 @@ struct Translator {
                 const uint32_t v = b.id();
                 Builder::put(b.types, OpVariable, {ptr(SC_Output, t_v4), v, SC_Output});
                 Builder::put(b.annot, OpDecorate, {v, DEC_BuiltIn, BI_Position});
+                Builder::put(b.annot, OpDecorate, {v, 18 /*Invariant*/});  // depth-equal passes must match bit-exactly
                 interface_ids.push_back(v);
                 out_vars.push_back({key, v, 0, true});
             } else if (usage == kPSize) {

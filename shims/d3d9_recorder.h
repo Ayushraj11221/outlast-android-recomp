@@ -96,6 +96,7 @@ struct SamplerRecord {
     uint32_t min_filter = 0;
     uint32_t mip_filter = 0;
     uint32_t max_anisotropy = 0;
+    uint32_t srgb = 0;
 };
 
 // The render states a draw depends on. Values are the raw D3DRS_ values.
