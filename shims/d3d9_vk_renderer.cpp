@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <cstdarg>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <cstring>
@@ -2289,13 +2290,27 @@ struct Renderer {
             const bool hdr = is_float_vk(vf);
             const uint32_t step = d.w >= 1000 ? 4 : 1;
             const uint32_t ow = d.w / step, oh = d.h / step;
-            uint32_t maxc = 0, lit = 0;
+            uint32_t maxc = 0, lit = 0, nonfinite = 0;
+            double cell[4][8][4] = {};
+            uint32_t cellN[4][8] = {};
             std::vector<uint8_t> out(static_cast<size_t>(ow) * oh * 4);
             for (uint32_t y = 0; y < oh; ++y) {
                 for (uint32_t x = 0; x < ow; ++x) {
                     const uint8_t* p = px + (static_cast<size_t>(y * step) * d.w + x * step) * sbpp;
                     float rgba[4];
                     decode_vk_pixel(p, vf, rgba);
+                    {
+                        const uint32_t cy = std::min(3u, y * 4 / oh), cx = std::min(7u, x * 8 / ow);
+                        bool bad = false;
+                        for (int k = 0; k < 4; ++k)
+                            if (!std::isfinite(rgba[k])) bad = true;
+                        if (bad) {
+                            ++nonfinite;
+                        } else {
+                            for (int k = 0; k < 4; ++k) cell[cy][cx][k] += rgba[k];
+                            ++cellN[cy][cx];
+                        }
+                    }
                     if (hdr) {
                         for (int k = 0; k < 3; ++k) {
                             float v = rgba[k];
@@ -2333,6 +2348,19 @@ struct Renderer {
             logf("dump frame=%llu rt%u %ux%u fmt=%u d3dfmt=%u draws=%u maxRGB=%u litPixels(sampled)=%u/%u%s", (unsigned long long)frame_no,
                  n, d.w, d.h, static_cast<unsigned>(d.fmt), d.d3dfmt, d.draws, maxc, lit, ow * oh,
                  d.presented ? " [PRESENTED]" : "");
+            {
+                char g[900];
+                int o = std::snprintf(g, sizeof(g), "grid rt%u nonfinite=%u rows(RGBA mean, 8 cols):", n, nonfinite);
+                for (int cy = 0; cy < 4 && o > 0 && o < 820; ++cy) {
+                    o += std::snprintf(g + o, sizeof(g) - o, " |");
+                    for (int cx = 0; cx < 8 && o > 0 && o < 820; ++cx) {
+                        const double k = cellN[cy][cx] ? 1.0 / cellN[cy][cx] : 0.0;
+                        o += std::snprintf(g + o, sizeof(g) - o, " %.2g,%.2g,%.2g,%.2g", cell[cy][cx][0] * k,
+                                           cell[cy][cx][1] * k, cell[cy][cx][2] * k, cell[cy][cx][3] * k);
+                    }
+                }
+                logf("%s", g);
+            }
             retire_buffer(d.buf);
             ++n;
         }
