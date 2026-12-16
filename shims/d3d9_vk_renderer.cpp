@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -553,6 +554,7 @@ struct Renderer {
     struct DumpItem { GpuBuffer buf; uint32_t w, h, fmt, d3dfmt; GpuImage* img; uint32_t draws; bool presented; };
     GpuImage* presented_img = nullptr;
     uint32_t frame_draw_idx = 0;
+    uint32_t trace_lines = 0;
     uint32_t max_draw = 0;
     std::vector<DumpItem> dumps;
     std::unordered_map<GpuImage*, uint32_t> rt_draws;
@@ -1859,7 +1861,8 @@ struct Renderer {
         if (!ready || disabled) return;
         if (!begin_frame()) return;
         ++g_stats.draws;
-        if (max_draw != 0 && ++frame_draw_idx > max_draw) return;
+        ++frame_draw_idx;
+        if (max_draw != 0 && frame_draw_idx > max_draw) return;
 
         const uint32_t topology_d3d = rec.primitive_type;
         if (topo(topology_d3d) == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) { ++g_stats.skip_topology; return; }
@@ -1969,6 +1972,31 @@ struct Renderer {
         frame_drew = true;
         if (++rt_draws[color] == 1) used_colors.push_back(color);
         VkCommandBuffer cb = fs->cb_main;
+        if (frame_no == 100 && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
+            ++trace_lines;
+            char line[640];
+            int o = std::snprintf(line, sizeof(line),
+                                  "d#%u tgt=%ux%u/f%u n=%u ps=%08llx vs=%08llx blend=%u/%u/%u/%u zt=%u zw=%u cw=%x tex:",
+                                  frame_draw_idx, color->w, color->h, color->d3d_format, rt_draws[color],
+                                  (unsigned long long)(rec.pixel_shader_hash & 0xffffffffu),
+                                  (unsigned long long)(rec.vertex_shader_hash & 0xffffffffu),
+                                  rec.rs.alpha_blend_enable, rec.rs.src_blend, rec.rs.dest_blend, rec.rs.blend_op,
+                                  rec.rs.zenable, rec.rs.z_write_enable, rec.rs.color_write_enable);
+            for (uint32_t r = 0; r < 16 && o > 0 && o < 480; ++r) {
+                if (tex[r] == nullptr) continue;
+                const GpuImage* t = tex[r];
+                const auto di = rt_draws.find(const_cast<GpuImage*>(t));
+                o += std::snprintf(line + o, sizeof(line) - o, " s%u=%ux%u/f%u%s", r, t->w, t->h, t->d3d_format,
+                                   di != rt_draws.end() ? "/RT" : "");
+            }
+            const uint32_t nreg = std::min<uint32_t>(ps->info.max_f_const, 6u);
+            if (o > 0 && o < 520) o += std::snprintf(line + o, sizeof(line) - o, " c:");
+            for (uint32_t r = 0; r < nreg && o > 0 && o < 600; ++r) {
+                const float* f = reinterpret_cast<const float*>(fs->ring_map + ps_o) + r * 4;
+                o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
+            }
+            logf("%s", line);
+        }
 
         if (pipe != bound_pipeline) {
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
@@ -2162,7 +2190,7 @@ struct Renderer {
             return false;
         }
         VkCommandBuffer cb = fs->cb_main;
-        const bool dump = (frame_no == 100 || frame_no == 300);
+        const bool dump = (frame_no == 100 || frame_no == 150 || frame_no == 200 || frame_no == 300 || frame_no == 500);
         if (dump) record_dumps(cb);
         barrier(cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2216,7 +2244,7 @@ struct Renderer {
         frame_open = false;
         prev_present = src;
         ++frame_no;
-        if (g_stats.presents == 1 || g_stats.presents % 300 == 0) log_stats();
+        if (g_stats.presents == 1 || g_stats.presents % 60 == 0) log_stats();
         return ok;
     }
 
@@ -2319,8 +2347,11 @@ struct Renderer {
     }
 
     void log_stats() {
-        logf("frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu rt=%llu "
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        logf("t=%llums frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu rt=%llu "
              "skip{decl=%llu shader=%llu pipe=%llu ring=%llu vb=%llu rt=%llu topo=%llu} texDummy=%llu",
+             (unsigned long long)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull),
              (unsigned long long)frame_no, (unsigned long long)g_stats.draws, (unsigned long long)g_stats.clears,
              (unsigned long long)g_stats.pipelines, (unsigned long long)g_stats.shaders,
              (unsigned long long)g_stats.tex_uploads, (unsigned long long)(g_stats.tex_bytes >> 20),
