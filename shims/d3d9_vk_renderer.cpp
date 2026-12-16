@@ -47,7 +47,7 @@ constexpr uint32_t kMaxBindings = 17;  // 16 streams + zero stream
 // ---- logging ---------------------------------------------------------------------
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void logf(const char* fmt, ...) {
-    char buf[300];
+    char buf[1400];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -1997,6 +1997,47 @@ struct Renderer {
                 o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
             }
             logf("%s", line);
+            const uint32_t ph = static_cast<uint32_t>(rec.pixel_shader_hash & 0xffffffffu);
+            if (ph == 0xc3d811e1u || ph == 0x9a0bfab9u || ph == 0xb28d34ddu || ph == 0x97da0fe9u) {
+                char l2[1300];
+                int q = std::snprintf(l2, sizeof(l2), "  geo ps=%08x prim=%u cnt=%u kind=%u startV=%u baseV=%d startI=%u idxfmt=%u up=%d vp=%d,%d %dx%d z=%g..%g c0-15:",
+                                      ph, rec.primitive_type, rec.primitive_count, rec.kind, rec.start_vertex,
+                                      static_cast<int>(rec.base_vertex), rec.start_index, rec.index_buffer_format,
+                                      up ? 1 : 0, rec.viewport_x, rec.viewport_y, rec.viewport_width,
+                                      rec.viewport_height, rec.viewport_min_z, rec.viewport_max_z);
+                const uint32_t nr = std::min<uint32_t>(ps->info.max_f_const, 16u);
+                for (uint32_t r = 0; r < nr && q > 0 && q < 900; ++r) {
+                    const float* f = reinterpret_cast<const float*>(fs->ring_map + ps_o) + r * 4;
+                    q += std::snprintf(l2 + q, sizeof(l2) - q, " c%u[%.3g %.3g %.3g %.3g]", r, f[0], f[1], f[2], f[3]);
+                }
+                const uint8_t* vd = nullptr;
+                uint32_t vstride = up ? rec.up_stride : rec.streams[0].stride;
+                if (up) {
+                    vd = up_v;
+                } else if (rec.streams[0].valid) {
+                    d3d9res::ResourceView bv;
+                    if (d3d9res::lookup(rec.streams[0].buffer, &bv) && bv.data != nullptr)
+                        vd = bv.data + rec.streams[0].offset;
+                }
+                if (vd != nullptr && vstride >= 8 && vstride <= 256) {
+                    q += std::snprintf(l2 + q, sizeof(l2) - q, " stride=%u verts:", vstride);
+                    for (uint32_t v = 0; v < 6 && q < 1250; ++v) {
+                        const float* f = reinterpret_cast<const float*>(vd + static_cast<size_t>(v + (up ? 0 : rec.start_vertex)) * vstride);
+                        q += std::snprintf(l2 + q, sizeof(l2) - q, " (%.3g %.3g %.3g %.3g)", f[0], f[1], f[2], f[3 < vstride / 4 ? 3 : 2]);
+                    }
+                }
+                logf("%s", l2);
+                if (ph == 0xc3d811e1u && (rec.bound_samplers & 1u)) {
+                    d3d9res::ResourceView tv;
+                    if (d3d9res::lookup(rec.textures[0].texture, &tv) && tv.data != nullptr && tv.size_bytes >= 64) {
+                        char l3[400];
+                        int w = std::snprintf(l3, sizeof(l3), "  lutsrc %ux%u fmt=%u first16px:", tv.width, tv.height, tv.format);
+                        for (uint32_t i = 0; i < 16 && w < 380; ++i)
+                            w += std::snprintf(l3 + w, sizeof(l3) - w, " %08x", *reinterpret_cast<const uint32_t*>(tv.data + i * 4));
+                        logf("%s", l3);
+                    }
+                }
+            }
         }
 
         if (pipe != bound_pipeline) {
