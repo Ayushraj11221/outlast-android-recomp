@@ -221,16 +221,65 @@ inline uint8_t* mem_translate(uint64_t va) noexcept {
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
 }
 
+// x86 is TSO (stores/loads are not reordered with their own kind); ARM64 is weakly
+// ordered. UE3's lock-free queues rely on TSO, so guest data accesses use acquire loads
+// and release stores when naturally aligned (x86 guarantees atomicity there too).
+// Stack traffic (push/pop/call/ret) and 16-byte SSE accesses use the plain forms.
+// Set -DOUTLAST_TSO=0 to disable.
+#ifndef OUTLAST_TSO
+#define OUTLAST_TSO 1
+#endif
+
+template <size_t N> struct tso_uint;
+template <> struct tso_uint<1> { using type = uint8_t; };
+template <> struct tso_uint<2> { using type = uint16_t; };
+template <> struct tso_uint<4> { using type = uint32_t; };
+template <> struct tso_uint<8> { using type = uint64_t; };
+
 template <typename T>
-inline T mem_read(uint64_t va) noexcept {
+inline T mem_read_plain(uint64_t va) noexcept {
     T val{};
     std::memcpy(&val, mem_translate(va), sizeof(T));
     return val;
 }
 
 template <typename T>
-inline void mem_write(uint64_t va, const T& val) noexcept {
+inline void mem_write_plain(uint64_t va, const T& val) noexcept {
     std::memcpy(mem_translate(va), &val, sizeof(T));
+}
+
+template <typename T>
+inline T mem_read(uint64_t va) noexcept {
+#if OUTLAST_TSO
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        uint8_t* p = mem_translate(va);
+        if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
+            using U = typename tso_uint<sizeof(T)>::type;
+            const U u = __atomic_load_n(reinterpret_cast<const U*>(p), __ATOMIC_ACQUIRE);
+            T val{};
+            std::memcpy(&val, &u, sizeof(T));
+            return val;
+        }
+    }
+#endif
+    return mem_read_plain<T>(va);
+}
+
+template <typename T>
+inline void mem_write(uint64_t va, const T& val) noexcept {
+#if OUTLAST_TSO
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        uint8_t* p = mem_translate(va);
+        if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
+            using U = typename tso_uint<sizeof(T)>::type;
+            U u;
+            std::memcpy(&u, &val, sizeof(T));
+            __atomic_store_n(reinterpret_cast<U*>(p), u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+#endif
+    mem_write_plain<T>(va, val);
 }
 
 // Runtime indirect call dispatch table for UE3 vtable jumps & function pointers.

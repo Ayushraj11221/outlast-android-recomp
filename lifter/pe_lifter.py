@@ -485,7 +485,7 @@ def lift_packed_sse(insn, mnem: str, ops) -> Optional[List[str]]:
     if mnem in ("prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "cli", "sti", "hlt", "pause", "lfence", "sfence", "mfence"):
         return out
     if mnem == "leave":
-        out.append("    ctx->rsp = ctx->rbp; ctx->rbp = outlast::mem_read<uint64_t>(ctx->rsp); ctx->rsp += 8;")
+        out.append("    ctx->rsp = ctx->rbp; ctx->rbp = outlast::mem_read_plain<uint64_t>(ctx->rsp); ctx->rsp += 8;")
         return out
     if mnem == "cld":
         return ["    ctx->df = 0;"]
@@ -704,11 +704,11 @@ def lift_instruction(
     if mnem == "push" and len(ops) == 1:
         val = read_op(insn, ops[0], 8)
         if val is not None:
-            out.append(f"    {{ const uint64_t _pv = static_cast<uint64_t>({val}); ctx->rsp -= 8; outlast::mem_write<uint64_t>(ctx->rsp, _pv); }}")
+            out.append(f"    {{ const uint64_t _pv = static_cast<uint64_t>({val}); ctx->rsp -= 8; outlast::mem_write_plain<uint64_t>(ctx->rsp, _pv); }}")
             return out
 
     if mnem == "pop" and len(ops) == 1:
-        dst = write_op(insn, ops[0], "outlast::mem_read<uint64_t>(ctx->rsp)")
+        dst = write_op(insn, ops[0], "outlast::mem_read_plain<uint64_t>(ctx->rsp)")
         if dst is not None:
             out.append(f"    {dst}")
             if not (ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) == "rsp"):
@@ -1053,7 +1053,7 @@ def lift_instruction(
         if ops[0].type == X86_OP_IMM:
             target = ops[0].imm & 0xFFFFFFFFFFFFFFFF
             out.append("    ctx->rsp -= 8;")
-            out.append(f"    outlast::mem_write<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL);")
+            out.append(f"    outlast::mem_write_plain<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL);")
             if target in known_funcs:
                 out.append(f"    {func_symbol(target)}(ctx);")
             else:
@@ -1061,7 +1061,7 @@ def lift_instruction(
             return out
         target_expr = read_op(insn, ops[0])
         if target_expr is not None:
-            out.append(f"    {{ const uint64_t _target = static_cast<uint64_t>({target_expr}); ctx->rsp -= 8; outlast::mem_write<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL); outlast::dispatch_indirect_call(_target, ctx); }}")
+            out.append(f"    {{ const uint64_t _target = static_cast<uint64_t>({target_expr}); ctx->rsp -= 8; outlast::mem_write_plain<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL); outlast::dispatch_indirect_call(_target, ctx); }}")
             return out
 
     if mnem == "jmp" and len(ops) == 1:
