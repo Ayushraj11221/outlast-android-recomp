@@ -2346,6 +2346,10 @@ struct Renderer {
             uint32_t maxc = 0, lit = 0, nonfinite = 0;
             double cell[4][8][4] = {};
             uint32_t cellN[4][8] = {};
+            static double art[36][64];
+            static uint32_t artN[36][64];
+            std::memset(art, 0, sizeof(art));
+            std::memset(artN, 0, sizeof(artN));
             std::vector<uint8_t> out(static_cast<size_t>(ow) * oh * 4);
             for (uint32_t y = 0; y < oh; ++y) {
                 for (uint32_t x = 0; x < ow; ++x) {
@@ -2360,6 +2364,11 @@ struct Renderer {
                         if (bad) {
                             ++nonfinite;
                         } else {
+                            {
+                                const uint32_t ay = std::min(35u, y * 36 / oh), ax = std::min(63u, x * 64 / ow);
+                                art[ay][ax] += (rgba[0] + rgba[1] + rgba[2]) / 3.0;
+                                ++artN[ay][ax];
+                            }
                             for (int k = 0; k < 4; ++k) cell[cy][cx][k] += rgba[k];
                             ++cellN[cy][cx];
                         }
@@ -2401,6 +2410,25 @@ struct Renderer {
             logf("dump frame=%llu rt%u %ux%u fmt=%u d3dfmt=%u draws=%u maxRGB=%u litPixels(sampled)=%u/%u%s", (unsigned long long)frame_no,
                  n, d.w, d.h, static_cast<unsigned>(d.fmt), d.d3dfmt, d.draws, maxc, lit, ow * oh,
                  d.presented ? " [PRESENTED]" : "");
+            if (n < 7 && frame_no == 150) {
+                double mx = 1e-9;
+                for (int ay = 0; ay < 36; ++ay)
+                    for (int ax = 0; ax < 64; ++ax)
+                        if (artN[ay][ax]) mx = std::max(mx, art[ay][ax] / artN[ay][ax]);
+                logf("art rt%u %ux%u fmt=%u max=%.3g (log scale, 4 decades)", n, d.w, d.h, d.fmt, mx);
+                static const char ramp[] = " .:-=+*#%@";
+                for (int ay = 0; ay < 36; ay += 2) {
+                    char row[70];
+                    for (int ax = 0; ax < 64; ++ax) {
+                        const double v = artN[ay][ax] ? art[ay][ax] / artN[ay][ax] : 0.0;
+                        int ci = 0;
+                        if (v > 0) ci = static_cast<int>((std::log10(v / mx) + 4.0) / 4.0 * 9.99);
+                        row[ax] = ramp[std::clamp(ci, 0, 9)];
+                    }
+                    row[64] = 0;
+                    logf("art|%s", row);
+                }
+            }
             {
                 char g[900];
                 int o = std::snprintf(g, sizeof(g), "grid rt%u nonfinite=%u rows(RGBA mean, 8 cols):", n, nonfinite);

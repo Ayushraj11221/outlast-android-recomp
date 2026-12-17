@@ -361,12 +361,12 @@ struct Translator {
     // predicate: 0 = none, else the predicate source token (already read from stream)
     void write_dst(const Dst& d, uint32_t val, uint32_t pred_tok) {
         uint32_t v = val;
-        if (d.resmod & 1) v = ext1(t_v4, G_FClamp, {v, cvec4_splat(0.0f), cvec4_splat(1.0f)});
         if (d.shift) {
             int s = static_cast<int>(d.shift);
             if (s > 7) s -= 16;
             v = fmul(v, cvec4_splat(s >= 0 ? static_cast<float>(1 << s) : 1.0f / static_cast<float>(1 << -s)));
         }
+        if (d.resmod & 1) v = ext1(t_v4, G_FClamp, {v, cvec4_splat(0.0f), cvec4_splat(1.0f)});
         const uint32_t var = reg_var(d.type, d.num);
         mark_output(d);
         uint32_t old = 0;
