@@ -460,6 +460,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
                 val dt = (nowNs - lastNs) / 1_000_000_000.0
                 lastNs = nowNs
                 nativeTickFrame(dt)
+                try { Thread.sleep(8) } catch (_: InterruptedException) {}  // idle tick loop: don't burn a CPU core
                 if (nowNs - lastHudNs >= 500_000_000L) {
                     lastHudNs = nowNs
                     val telemetry = nativeGetTelemetry()
