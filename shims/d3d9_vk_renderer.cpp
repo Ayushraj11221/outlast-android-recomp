@@ -31,6 +31,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include <atomic>
+static std::atomic<uint64_t> g_real_presents{0};
+extern "C" uint64_t outlast_real_presents() { return g_real_presents.load(std::memory_order_relaxed); }
+
 namespace outlast::vkr {
 namespace {
 
@@ -2298,6 +2302,7 @@ struct Renderer {
         frame_open = false;
         prev_present = src;
         ++frame_no;
+        g_real_presents.fetch_add(1, std::memory_order_relaxed);
         if (g_stats.presents == 1 || g_stats.presents % 60 == 0) log_stats();
         return ok;
     }

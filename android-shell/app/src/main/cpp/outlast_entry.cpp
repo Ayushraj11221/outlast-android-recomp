@@ -75,6 +75,8 @@ extern "C" void outlast_dump_thread_apis() noexcept;
 extern "C" void outlast_dump_thread_stacks() noexcept;
 extern "C" uint32_t outlast_current_tid() noexcept;
 
+extern "C" uint64_t outlast_real_presents();
+
 namespace {
 
 std::atomic<bool> g_running{false};
@@ -1535,8 +1537,20 @@ Java_com_outlast_recomp_MainActivity_nativeGetTelemetry(JNIEnv* env, jobject thi
         drv = g_active_driver;
         milestone = g_boot_milestone;
     }
-    const uint64_t frames = g_frame_count.load(std::memory_order_relaxed);
-    const uint32_t fps = g_fps.load(std::memory_order_relaxed);
+    const uint64_t frames = outlast_real_presents();
+    static uint64_t last_f = 0;
+    static auto last_t = std::chrono::steady_clock::now();
+    static uint32_t shown_fps = 0;
+    {
+        const auto nowt = std::chrono::steady_clock::now();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(nowt - last_t).count();
+        if (ms >= 1000) {
+            shown_fps = static_cast<uint32_t>(((frames - last_f) * 1000ULL) / static_cast<uint64_t>(ms));
+            last_f = frames;
+            last_t = nowt;
+        }
+    }
+    const uint32_t fps = shown_fps;
     if (g_has_crash.load(std::memory_order_acquire)) {
         return env->NewStringUTF(g_crash_hud);
     }
