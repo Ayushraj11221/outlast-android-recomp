@@ -940,6 +940,18 @@ void res_unlock_rect(CPUContext* ctx) noexcept {
     unlock_common(ctx, static_cast<uint32_t>(ctx->rdx));
 }
 
+// IDirect3DSurface9::UnlockRect() takes no arguments.
+void res_surface_unlock_rect(CPUContext* ctx) noexcept {
+    bump(14);
+    unlock_common(ctx, 0);
+}
+
+// IDirect3DCubeTexture9::UnlockRect(FaceType, Level): level is the 2nd argument.
+void res_cube_unlock_rect(CPUContext* ctx) noexcept {
+    bump(20);
+    unlock_common(ctx, static_cast<uint32_t>(ctx->r8));
+}
+
 // Box lock: D3DBOX = { Left, Top, Right, Bottom, Front, Back } (24 bytes).
 // D3DLOCKED_BOX = { INT RowPitch; INT SlicePitch; void* pBits } = 16 bytes.
 void lock_box_common(CPUContext* ctx, uint32_t level, uint64_t box_out, uint64_t box_va) noexcept {
@@ -1238,7 +1250,7 @@ const Vtable* vtable_for(VtKind kind) noexcept {
         v.m[17] = res_method<&res_get_level_desc>();
         v.m[18] = res_method<&res_cube_get_surface>();
         v.m[19] = res_method<&res_cube_lock_rect>();
-        v.m[20] = res_method<&res_unlock_rect>();
+        v.m[20] = res_method<&res_cube_unlock_rect>();
         v.m[21] = res_method<&res_add_dirty_rect>();
         return v;
     }();
@@ -1269,7 +1281,7 @@ const Vtable* vtable_for(VtKind kind) noexcept {
         v.m[11] = res_method<&res_surface_get_container>();
         v.m[12] = res_method<&res_surface_get_desc>();
         v.m[13] = res_method<&res_surface_lock_rect>();
-        v.m[14] = res_method<&res_unlock_rect>();
+        v.m[14] = res_method<&res_surface_unlock_rect>();
         v.m[15] = res_method<&res_get_dc>();
         v.m[16] = res_method<&res_release_dc>();
         return v;
