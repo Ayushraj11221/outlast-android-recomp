@@ -1275,38 +1275,41 @@ struct Renderer {
         }
         std::vector<VkBufferImageCopy> regions;
         uint64_t off = 0;
-        for (uint32_t l = 0; l < im.levels; ++l) {
-            const uint8_t* src = d3d9res::level_data(va, 0, l);
-            const uint32_t pitch = d3d9res::level_pitch(va, 0, l);
-            const uint32_t lw = std::max(1u, im.w >> l), lh = std::max(1u, im.h >> l);
-            const uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
-            uint8_t* dst = static_cast<uint8_t*>(st.map) + off;
-            if (src != nullptr && pitch >= bw * v.block_bytes) {
-                for (uint32_t by = 0; by < bh; ++by) {
-                    for (uint32_t bx = 0; bx < bw; ++bx) {
-                        uint8_t px[16][4];
-                        decode_bc_block(src + static_cast<uint64_t>(by) * pitch + bx * v.block_bytes,
-                                        im.d3d_format, px);
-                        for (uint32_t py = 0; py < 4; ++py) {
-                            const uint32_t y = by * 4 + py;
-                            if (y >= lh) break;
-                            for (uint32_t pxx = 0; pxx < 4; ++pxx) {
-                                const uint32_t x = bx * 4 + pxx;
-                                if (x >= lw) break;
-                                std::memcpy(dst + (static_cast<uint64_t>(y) * lw + x) * 4, px[py * 4 + pxx], 4);
+        const uint32_t faces = im.layers;
+        for (uint32_t f = 0; f < faces; ++f) {
+            for (uint32_t l = 0; l < im.levels; ++l) {
+                const uint8_t* src = d3d9res::level_data(va, f, l);
+                const uint32_t pitch = d3d9res::level_pitch(va, f, l);
+                const uint32_t lw = std::max(1u, im.w >> l), lh = std::max(1u, im.h >> l);
+                const uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
+                uint8_t* dst = static_cast<uint8_t*>(st.map) + off;
+                if (src != nullptr && pitch >= bw * v.block_bytes) {
+                    for (uint32_t by = 0; by < bh; ++by) {
+                        for (uint32_t bx = 0; bx < bw; ++bx) {
+                            uint8_t px[16][4];
+                            decode_bc_block(src + static_cast<uint64_t>(by) * pitch + bx * v.block_bytes,
+                                            im.d3d_format, px);
+                            for (uint32_t py = 0; py < 4; ++py) {
+                                const uint32_t y = by * 4 + py;
+                                if (y >= lh) break;
+                                for (uint32_t pxx = 0; pxx < 4; ++pxx) {
+                                    const uint32_t x = bx * 4 + pxx;
+                                    if (x >= lw) break;
+                                    std::memcpy(dst + (static_cast<uint64_t>(y) * lw + x) * 4, px[py * 4 + pxx], 4);
+                                }
                             }
                         }
                     }
+                } else {
+                    std::memset(dst, 0, static_cast<uint64_t>(lw) * lh * 4);
                 }
-            } else {
-                std::memset(dst, 0, static_cast<uint64_t>(lw) * lh * 4);
+                VkBufferImageCopy c{};
+                c.bufferOffset = off;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1};
+                c.imageExtent = {lw, lh, 1};
+                regions.push_back(c);
+                off += (static_cast<uint64_t>(lw) * lh * 4 + 15) & ~15ull;
             }
-            VkBufferImageCopy c{};
-            c.bufferOffset = off;
-            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
-            c.imageExtent = {lw, lh, 1};
-            regions.push_back(c);
-            off += (static_cast<uint64_t>(lw) * lh * 4 + 15) & ~15ull;
         }
         barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyBufferToImage(fs->cb_up, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1321,8 +1324,10 @@ struct Renderer {
     void upload_texture(GpuImage& im, uint64_t va, const d3d9res::ResourceView& v) {
         if (im.decode_bc) {
             uint64_t total = 0;
-            for (uint32_t l = 0; l < im.levels; ++l) {
-                total += (static_cast<uint64_t>(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4 + 15) & ~15ull;
+            for (uint32_t f = 0; f < im.layers; ++f) {
+                for (uint32_t l = 0; l < im.levels; ++l) {
+                    total += (static_cast<uint64_t>(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4 + 15) & ~15ull;
+                }
             }
             if (total == 0 || total > (512ull << 20)) return;
             upload_bc_decoded(im, va, v, total);
@@ -1364,7 +1369,7 @@ struct Renderer {
                 }
                 VkBufferImageCopy c{};
                 c.bufferOffset = off;
-                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1};
+                c.imageSubresource = {im.aspect, l, f, 1};
                 c.imageExtent = {std::max(1u, im.w >> l), std::max(1u, im.h >> l), std::max(1u, depth0 >> l)};
                 regions.push_back(c);
                 off += (lvl_bytes + 15) & ~15ull;
