@@ -505,6 +505,21 @@ void device_set_viewport(CPUContext* ctx) noexcept {
     ctx->rax = kS_OK;
 }
 
+void device_reset_viewport(uint32_t width, uint32_t height) noexcept {
+    apply_state([&](StateData& s) {
+        s.viewport[0] = 0;
+        s.viewport[1] = 0;
+        s.viewport[2] = width;
+        s.viewport[3] = height;
+        s.viewport_min_z = 0.0f;
+        s.viewport_max_z = 1.0f;
+        s.scissor[0] = 0;
+        s.scissor[1] = 0;
+        s.scissor[2] = static_cast<int32_t>(width);
+        s.scissor[3] = static_cast<int32_t>(height);
+    });
+}
+
 void device_get_viewport(CPUContext* ctx) noexcept {
     note_slot(48);
     if (ctx->rdx == 0) {

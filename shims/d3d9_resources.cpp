@@ -9,6 +9,7 @@
 
 #include "d3d9_resources.h"
 
+#include "d3d9_state.h"
 #include "shim_registry.h"
 
 #include <atomic>
@@ -1060,8 +1061,8 @@ void res_buffer_lock(CPUContext* ctx) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
-    const uint64_t offset = ctx->rdx;
-    uint64_t size = ctx->r8;
+    const uint64_t offset = static_cast<uint32_t>(ctx->rdx);
+    uint64_t size = static_cast<uint32_t>(ctx->r8);
     if (offset >= r->data_size) {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
@@ -1971,6 +1972,12 @@ void set_render_target(CPUContext* ctx) noexcept {
         return;
     }
     g_rt[index].store(ctx->r8, std::memory_order_release);
+    if (index == 0 && ctx->r8 != 0) {
+        Resource* r = find(ctx->r8);
+        if (r != nullptr && r->width > 0 && r->height > 0) {
+            d3d9::device_reset_viewport(r->width, r->height);
+        }
+    }
     ctx->rax = kS_OK;
 }
 

@@ -2024,7 +2024,7 @@ struct Renderer {
         frame_drew = true;
         if (++rt_draws[color] == 1) used_colors.push_back(color);
         VkCommandBuffer cb = fs->cb_main;
-        if (frame_no == 100 && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
+        if ((frame_no == 30 || frame_no == 100) && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
             ++trace_lines;
             char line[640];
             int o = std::snprintf(line, sizeof(line),

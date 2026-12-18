@@ -172,6 +172,9 @@ bool device_draw_state(DrawDeviceState* out) noexcept;
 void device_copy_constants(bool pixel, uint32_t float_count, float* f_out, int32_t* i_out,
                            uint32_t* b_out) noexcept;
 
+// Resets viewport and scissor to (0, 0, width, height, 0.0f, 1.0f), as D3D9 does on SetRenderTarget(0, rt).
+void device_reset_viewport(uint32_t width, uint32_t height) noexcept;
+
 // ---- IDirect3DStateBlock9 methods ----------------------------------------
 void state_block_get_device(CPUContext* ctx) noexcept;  // 3
 void state_block_capture(CPUContext* ctx) noexcept;     // 4
