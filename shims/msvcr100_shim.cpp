@@ -16,6 +16,7 @@
 #include <cwchar>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -39,6 +40,18 @@ inline float arg_xmm1_f32(const CPUContext* ctx) noexcept {
 }
 
 void stub_zero(CPUContext* ctx) noexcept { ctx->rax = 0; }
+
+// Named "return 0" stub: counts calls and logs on calls 1, 2, 4, 8, ... (see STUBS.md).
+const char* const* g_stub_names = nullptr;
+std::atomic<uint32_t> g_stub_hits[128];
+template <size_t I>
+void stub_zero_named(CPUContext* ctx) noexcept {
+    ctx->rax = 0;
+    const uint32_t n = g_stub_hits[I].fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((n & (n - 1)) == 0) {
+        trace_shim_msg("STUB HIT", std::string(g_stub_names ? g_stub_names[I] : "?") + " x" + std::to_string(n));
+    }
+}
 
 // ---- Real number parsing / small CRT helpers (these used to be "return 0" stubs, which broke every ini value) ----
 // Wide text is converted to ASCII one-to-one so end-pointer offsets stay valid.
@@ -1337,7 +1350,7 @@ void register_msvcr100_shims() {
     register_shim("MSVCR100.DLL", "_vscwprintf", &crt_vscwprintf);
 
     // Remaining MSVCR100 & MSVCP100 symbols registered as clean stubs
-    static constexpr const char* kStubZeroSyms[] = {
+    static const char* const kStubZeroSyms[] = {
         "??0exception@std@@QEAA@AEBQEBD@Z", "?what@exception@std@@UEBAPEBDXZ",
         "??1exception@std@@UEAA@XZ", "??0exception@std@@QEAA@AEBV01@@Z",
         "_beginthreadex", "_endthreadex", "_itoa_s",
@@ -1360,9 +1373,13 @@ void register_msvcr100_shims() {
         "longjmp", "_setjmp", "_wmkdir",
         "swscanf", "fprintf"
     };
-    for (const char* sym : kStubZeroSyms) {
-        register_shim("MSVCR100.DLL", sym, &stub_zero);
-    }
+    // Each stub counts its calls and logs "[STUB HIT] name xN" on calls 1, 2, 4, 8, ... so a run shows
+    // which of these "return 0" CRT functions the game really uses (those are the ones to implement).
+    g_stub_names = kStubZeroSyms;
+    constexpr size_t kNumStubs = sizeof(kStubZeroSyms) / sizeof(kStubZeroSyms[0]);
+    [&]<size_t... I>(std::index_sequence<I...>) {
+        (register_shim("MSVCR100.DLL", kStubZeroSyms[I], &stub_zero_named<I>), ...);
+    }(std::make_index_sequence<kNumStubs>{});
     register_shim("MSVCR100.DLL", "_CxxThrowException", &CxxThrowException);
     register_shim("MSVCR100.DLL", "_wtoi", &crt_wtoi);
     register_shim("MSVCR100.DLL", "_wtoi64", &crt_wtoi64);

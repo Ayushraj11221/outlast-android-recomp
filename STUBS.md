@@ -144,3 +144,8 @@ SIGSEGV at sub_140b60090+0x7d0 (fault 0x3474044b0). Function uses AK::IAkStreamM
 - Done: jump-table scan no longer stops at out-of-function entries; LOCK-prefix serialised via global spinlock; guest paths collapse `..`; XInput registered (ordinals 2-5) so touch/gamepad state reaches the game; PulseEvent waits 2 ms before reset.
 - Audit items C1-C4 (D3D9 arg slots) are WRONG: it forgot `this` in rcx, existing code is right.
 - Still open: message queue (GetMessageW), unknown handle -> WAIT_FAILED, COM refcounts atomic, Steam shim registration, EH phase 2, D3D9 draw calls.
+
+## 2026-12-19: status check
+- Real now: sync objects, SSE, EH phase 2 (flag), D3D9 on Vulkan + SM3 shader translator, XInput/touch, cubemaps, lock prefix (global spinlock, correct but serialised).
+- Still stubs: PhysX (fake), audio/Wwise/Bink, Steam, network, and the ~55 MSVCR100 "return 0" names in `kStubZeroSyms` (sscanf/swscanf, fread/fwrite/fclose/fgets, _setjmp/longjmp, getenv, _wstat64, _beginthreadex ...).
+- Those CRT stubs now log `[STUB HIT] name xN` (calls 1,2,4,8,...). Implement the ones that show up in a real run first.
