@@ -614,15 +614,25 @@ extern "C" void outlast_report_dispatch_miss(uint64_t target_va, uint64_t ret_va
     }
 }
 
+// Per-call bookkeeping (shared atomics, clock reads) costs a lot when many threads call
+// Win32 APIs thousands of times per frame, so it only runs when /sdcard/Outlast/diag.txt exists.
+static bool iat_diag() noexcept {
+    static const bool on = (access("/sdcard/Outlast/diag.txt", F_OK) == 0);
+    return on;
+}
+
 extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
-    g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
+    const bool diag = iat_diag();
+    if (diag) g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
     outlast::LiftedFunc orig = nullptr;
     if (stub_idx < kMaxIatStubs) {
-        g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
-        note_thread_api(outlast_current_tid(), static_cast<uint32_t>(stub_idx));
-        g_iat_counts[stub_idx].fetch_add(1, std::memory_order_relaxed);
-        const uint64_t rseq = g_iat_ring_seq.fetch_add(1, std::memory_order_relaxed);
-        g_iat_ring[rseq & (kIatRingSize - 1)].store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        if (diag) {
+            g_last_iat_idx.store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+            note_thread_api(outlast_current_tid(), static_cast<uint32_t>(stub_idx));
+            g_iat_counts[stub_idx].fetch_add(1, std::memory_order_relaxed);
+            const uint64_t rseq = g_iat_ring_seq.fetch_add(1, std::memory_order_relaxed);
+            g_iat_ring[rseq & (kIatRingSize - 1)].store(static_cast<uint32_t>(stub_idx), std::memory_order_relaxed);
+        }
         orig = g_iat_orig_fn[stub_idx];
         uint8_t expected = 0;
         if (g_iat_logged[stub_idx].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
@@ -1371,7 +1381,7 @@ extern "C" void Game_TickFrame(double delta_seconds) {
         {
             static uint64_t s_prev_calls = 0;
             static int s_same = 0;
-            s_same = (calls == s_prev_calls) ? s_same + 1 : 0;
+            s_same = (!iat_diag() || calls != s_prev_calls) ? 0 : s_same + 1;
             s_prev_calls = calls;
             if (s_same == 3 || s_same == 30) {
                 outlast::CPUContext* mc = g_main_ctx.load(std::memory_order_acquire);
