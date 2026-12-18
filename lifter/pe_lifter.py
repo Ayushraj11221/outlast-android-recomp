@@ -1391,7 +1391,7 @@ def lift_function(
     eh_catches: Optional[List[dict]] = None,
 ) -> str:
     if func_va in OVERRIDES:
-        return (f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{\n"
+        return (f"void {func_symbol(func_va)}(outlast::CPUContext* __restrict ctx) {{\n"
                 f"    // override (lifter/overrides.json): function skipped, returns {OVERRIDES[func_va]}\n"
                 f"    ctx->rax = {OVERRIDES[func_va]}ULL;\n    ctx->rsp += 8;\n}}")
     insns = list(md.disasm(code, func_va))
@@ -1436,7 +1436,7 @@ def lift_function(
             resume_labels.append(r)
             local_labels.add(r)
 
-    lines = [f"void {func_symbol(func_va)}(outlast::CPUContext* ctx) {{"]
+    lines = [f"void {func_symbol(func_va)}(outlast::CPUContext* __restrict ctx) {{"]
     if eh:
         lines.append("    uint64_t _eh_resume = 0;")
         lines.append("    for (;;) {")
