@@ -621,7 +621,13 @@ static bool iat_diag() noexcept {
     return on;
 }
 
+static thread_local uint32_t t_last_api = 0xFFFFFFFFu;  // per-thread, no sharing: read by the profiler's signal handler
+extern "C" const char* outlast_tls_api_name() noexcept {
+    return (t_last_api < kMaxIatStubs) ? g_iat_names[t_last_api] : "none";
+}
+
 extern "C" void outlast_trace_iat(outlast::CPUContext* c, uint64_t stub_idx) noexcept {
+    t_last_api = static_cast<uint32_t>(stub_idx);
     const bool diag = iat_diag();
     if (diag) g_total_iat_calls.fetch_add(1, std::memory_order_relaxed);
     outlast::LiftedFunc orig = nullptr;

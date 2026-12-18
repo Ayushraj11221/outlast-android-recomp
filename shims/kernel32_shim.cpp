@@ -1715,8 +1715,11 @@ static std::unordered_map<uint32_t, ThreadReg> g_thr_reg;
 // Sample where each guest thread is executing right now (native PC -> lifted function name) so a
 // spinning thread can be named. SIGUSR2 handler only stores PC/LR; symbol lookup happens afterwards.
 static std::atomic<uint64_t> g_samp_pc{0}, g_samp_lr{0};
+static std::atomic<const char*> g_samp_api{nullptr};
+extern "C" const char* outlast_tls_api_name() noexcept;
 static void sample_sig(int, siginfo_t*, void* uc_) {
     auto* uc = static_cast<ucontext_t*>(uc_);
+    g_samp_api.store(outlast_tls_api_name(), std::memory_order_relaxed);
 #if defined(__aarch64__)
     g_samp_lr.store(uc->uc_mcontext.regs[30], std::memory_order_relaxed);
     g_samp_pc.store(uc->uc_mcontext.pc, std::memory_order_release);
@@ -1785,7 +1788,7 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
             const auto el = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
             std::string line = std::string(tag) + " t=" + std::to_string(el) + "s samples=" + std::to_string(total);
             trace_shim_msg("PROFILE", line);
-            for (size_t i = 0; i < v.size() && i < 22; ++i) {
+            for (size_t i = 0; i < v.size() && i < 34; ++i) {
                 trace_shim_msg("PROFILE", std::to_string(v[i].second * 1000 / std::max<uint64_t>(total, 1)) + "/1000 " + v[i].first);
             }
         };
@@ -1811,6 +1814,10 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
                 if (plus != std::string::npos) name.resize(plus);
                 const size_t sub = name.find("sub_");
                 if (sub != std::string::npos && name.size() >= sub + 20) name = name.substr(sub, 20);
+                if (name == "syscall" || name == "nanosleep" || name.find("futex") != std::string::npos) {
+                    const char* api = g_samp_api.load(std::memory_order_relaxed);
+                    name += std::string(" api=") + (api ? api : "?");
+                }
                 ++hist["t" + std::to_string(t.first) + " " + name];
                 ++total;
             }

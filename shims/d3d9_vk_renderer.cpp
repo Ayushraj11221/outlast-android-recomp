@@ -75,11 +75,18 @@ static bool diag_enabled() {
     return on == 1;
 }
 uint64_t g_ns_draw = 0, g_ns_clear = 0, g_ns_present = 0;
+uint64_t g_ns_gpuwait = 0, g_ns_pipe = 0, g_ns_readback = 0, g_n_pipe = 0, g_n_readback = 0, g_n_draws = 0;
 static inline uint64_t now_ns() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC, &t);
     return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
 }
+struct NsAcc {
+    uint64_t& acc;
+    uint64_t t0 = now_ns();
+    explicit NsAcc(uint64_t& a) : acc(a) {}
+    ~NsAcc() { acc += now_ns() - t0; }
+};
 
 // ---- small helpers -----------------------------------------------------------------
 uint64_t fnv(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
@@ -878,6 +885,8 @@ struct Renderer {
 
     bool readback(uint64_t va, void* dst, uint32_t dw, uint32_t dh, uint32_t pitch, uint32_t dfmt) {
         if (!ready || disabled || dst == nullptr || dw == 0 || dh == 0 || pitch == 0) return false;
+        ++g_n_readback;
+        NsAcc rb(g_ns_readback);
         d3d9res::ResourceView v;
         if (!d3d9res::lookup(va, &v)) return false;
         uint64_t key = va;
@@ -1114,6 +1123,7 @@ struct Renderer {
         if (frame_open) return true;
         fs = &slots[frame_no % kFrames];
         if (fs->submitted) {
+            NsAcc gw(g_ns_gpuwait);
             vkWaitForFences(dev, 1, &fs->fence, VK_TRUE, UINT64_MAX);
             vkResetFences(dev, 1, &fs->fence);
             fs->submitted = false;
@@ -1836,7 +1846,13 @@ struct Renderer {
         gp.pDynamicState = &dsi;
         gp.layout = pl;
         VkPipeline pipe = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(dev, pcache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) {
+        ++g_n_pipe;
+        VkResult pipe_res;
+        {
+            NsAcc pa(g_ns_pipe);
+            pipe_res = vkCreateGraphicsPipelines(dev, pcache, 1, &gp, nullptr, &pipe);
+        }
+        if (pipe_res != VK_SUCCESS) {
             logf("pipeline create failed vs=%016llx ps=%016llx", (unsigned long long)rec.vertex_shader_hash,
                  (unsigned long long)rec.pixel_shader_hash);
             pipe = VK_NULL_HANDLE;
@@ -2559,7 +2575,12 @@ struct Renderer {
         logf("PERF last60frames wall=%llums renderer: draw=%llums clear=%llums present=%llums (rest=game logic+waits)",
              (unsigned long long)(last_wall ? (nw - last_wall) / 1000000ull : 0), (unsigned long long)(g_ns_draw / 1000000ull),
              (unsigned long long)(g_ns_clear / 1000000ull), (unsigned long long)(g_ns_present / 1000000ull));
+        logf("PERF2 gpuwait=%llums pipecreate=%llums (n=%llu) readback=%llums (n=%llu) draws=%llu",
+             (unsigned long long)(g_ns_gpuwait / 1000000ull), (unsigned long long)(g_ns_pipe / 1000000ull),
+             (unsigned long long)g_n_pipe, (unsigned long long)(g_ns_readback / 1000000ull),
+             (unsigned long long)g_n_readback, (unsigned long long)g_n_draws);
         last_wall = nw; g_ns_draw = g_ns_clear = g_ns_present = 0;
+        g_ns_gpuwait = g_ns_pipe = g_ns_readback = g_n_pipe = g_n_readback = g_n_draws = 0;
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         logf("t=%llums frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu rt=%llu "
@@ -2593,6 +2614,7 @@ bool ensure_ready() {
 
 void draw_hook(const DrawRecord& rec, const uint8_t* uv, uint64_t uvb, const uint8_t* ui, uint64_t uib) {
     if (!ensure_ready()) return;
+    ++g_n_draws;
     const uint64_t t0 = now_ns();
     R().on_draw(rec, uv, uvb, ui, uib);
     g_ns_draw += now_ns() - t0;
