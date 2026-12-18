@@ -2044,6 +2044,21 @@ struct Renderer {
                     }
                 }
                 logf("%s", l2);
+                if (ph == 0x9a0bfab9u && up_v != nullptr) {
+                    char l4[1300];
+                    int w4 = std::snprintf(l4, sizeof(l4), "  composite decl:");
+                    for (uint32_t ei = 0; ei < elem_count && w4 < 400; ++ei)
+                        w4 += std::snprintf(l4 + w4, sizeof(l4) - w4, " [s%u off%u type%u use%u idx%u]", elems[ei].stream, elems[ei].offset, elems[ei].type, elems[ei].usage, elems[ei].index);
+                    w4 += std::snprintf(l4 + w4, sizeof(l4) - w4, " upbytes=%llu stride=%u verts(all floats):", static_cast<unsigned long long>(up_v_bytes), rec.up_stride);
+                    const float* vf = reinterpret_cast<const float*>(up_v);
+                    for (uint64_t k = 0; k < up_v_bytes / 4 && k < 32 && w4 < 900; ++k) w4 += std::snprintf(l4 + w4, sizeof(l4) - w4, " %.4g", vf[k]);
+                    w4 += std::snprintf(l4 + w4, sizeof(l4) - w4, " vsc:");
+                    for (uint32_t r = 0; r < 12 && w4 < 1250; ++r) {
+                        const float* f = reinterpret_cast<const float*>(fs->ring_map + vs_o) + r * 4;
+                        w4 += std::snprintf(l4 + w4, sizeof(l4) - w4, " c%u[%.4g %.4g %.4g %.4g]", r, f[0], f[1], f[2], f[3]);
+                    }
+                    logf("%s", l4);
+                }
                 if (ph == 0xc3d811e1u && (rec.bound_samplers & 1u)) {
                     d3d9res::ResourceView tv;
                     if (d3d9res::lookup(rec.textures[0].texture, &tv) && tv.data != nullptr && tv.size_bytes >= 64) {
