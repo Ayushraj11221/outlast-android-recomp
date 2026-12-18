@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <atomic>
+#include <unistd.h>
 static std::atomic<uint64_t> g_real_presents{0};
 extern "C" uint64_t outlast_real_presents() { return g_real_presents.load(std::memory_order_relaxed); }
 
@@ -1983,6 +1984,16 @@ struct Renderer {
             return;
         }
 
+        // Colour-grading LUT generator (ps c3d811e1): the game's custom 256x16 source LUT arrives
+        // mostly black here, which blacks out the whole final composite.  Force the shader's own
+        // neutral (identity) ramp: c8.x=1 (neutral weight), c9.x=0 (source texture weight).
+        // Disable by creating /sdcard/Outlast/nolutfix.txt.
+        if ((rec.pixel_shader_hash & 0xffffffffu) == 0xc3d811e1u && ps->info.max_f_const > 9 && !lut_fix_off()) {
+            float* pc = reinterpret_cast<float*>(fs->ring_map + ps_o);
+            pc[8 * 4 + 0] = 1.0f;
+            pc[9 * 4 + 0] = 0.0f;
+        }
+
         begin_rendering(color, depth);
         last_color = color;
         frame_drew = true;
@@ -2177,6 +2188,12 @@ struct Renderer {
         }
         for (uint32_t i = 0; i < 16; ++i) bind_map[i] = s2b[i];
         last_zero_binding = need_zero ? nb : -1;
+    }
+
+    bool lut_fix_off() {
+        static int off = -1;
+        if (off < 0) off = (access("/sdcard/Outlast/nolutfix.txt", F_OK) == 0) ? 1 : 0;
+        return off == 1;
     }
 
     bool upload_constants(bool pixel, uint64_t gen, const sm3::Result& info, VkDeviceSize& out_off) {
