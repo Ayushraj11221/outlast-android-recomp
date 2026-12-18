@@ -1816,6 +1816,8 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
             }
             if (now - last_dump >= std::chrono::seconds(20)) {
                 dump("running");
+                hist.clear();
+                total = 0;
                 last_dump = now;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));

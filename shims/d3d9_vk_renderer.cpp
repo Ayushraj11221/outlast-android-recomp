@@ -67,6 +67,19 @@ struct Stats {
     uint64_t pipelines = 0, shaders = 0, tex_uploads = 0, tex_bytes = 0, tex_dummy = 0,
              buf_uploads = 0, rt_created = 0;
 } g_stats;
+// Heavy one-off diagnostics (render-target dumps, per-draw traces) only run when
+// /sdcard/Outlast/diag.txt exists, so normal runs measure real performance.
+static bool diag_enabled() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/diag.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+uint64_t g_ns_draw = 0, g_ns_clear = 0, g_ns_present = 0;
+static inline uint64_t now_ns() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
+}
 
 // ---- small helpers -----------------------------------------------------------------
 uint64_t fnv(const void* data, size_t n, uint64_t h = 1469598103934665603ull) {
@@ -2024,7 +2037,7 @@ struct Renderer {
         frame_drew = true;
         if (++rt_draws[color] == 1) used_colors.push_back(color);
         VkCommandBuffer cb = fs->cb_main;
-        if ((frame_no == 30 || frame_no == 100) && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
+        if (diag_enabled() && (frame_no == 30 || frame_no == 100) && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
             ++trace_lines;
             char line[640];
             int o = std::snprintf(line, sizeof(line),
@@ -2328,7 +2341,7 @@ struct Renderer {
             return false;
         }
         VkCommandBuffer cb = fs->cb_main;
-        const bool dump = (frame_no == 100 || frame_no == 150 || frame_no == 200 || frame_no == 300 || frame_no == 500);
+        const bool dump = diag_enabled() && (frame_no == 100 || frame_no == 150 || frame_no == 200 || frame_no == 300 || frame_no == 500);
         if (dump) record_dumps(cb);
         barrier(cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2541,6 +2554,12 @@ struct Renderer {
     }
 
     void log_stats() {
+        static uint64_t last_wall = 0;
+        const uint64_t nw = now_ns();
+        logf("PERF last60frames wall=%llums renderer: draw=%llums clear=%llums present=%llums (rest=game logic+waits)",
+             (unsigned long long)(last_wall ? (nw - last_wall) / 1000000ull : 0), (unsigned long long)(g_ns_draw / 1000000ull),
+             (unsigned long long)(g_ns_clear / 1000000ull), (unsigned long long)(g_ns_present / 1000000ull));
+        last_wall = nw; g_ns_draw = g_ns_clear = g_ns_present = 0;
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         logf("t=%llums frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu rt=%llu "
@@ -2574,11 +2593,15 @@ bool ensure_ready() {
 
 void draw_hook(const DrawRecord& rec, const uint8_t* uv, uint64_t uvb, const uint8_t* ui, uint64_t uib) {
     if (!ensure_ready()) return;
+    const uint64_t t0 = now_ns();
     R().on_draw(rec, uv, uvb, ui, uib);
+    g_ns_draw += now_ns() - t0;
 }
 void clear_hook(const ClearRecord& rec) {
     if (!ensure_ready()) return;
+    const uint64_t t0 = now_ns();
     R().on_clear(rec);
+    g_ns_clear += now_ns() - t0;
 }
 
 }  // namespace
@@ -2598,7 +2621,10 @@ void install() noexcept {
 bool present() noexcept {
     Renderer& r = R();
     if (!r.ready || r.disabled) return false;
-    return r.do_present();
+    const uint64_t t0 = now_ns();
+    const bool pr = r.do_present();
+    g_ns_present += now_ns() - t0;
+    return pr;
 }
 
 bool active() noexcept { return R().ready && !R().disabled; }
