@@ -98,13 +98,20 @@ static std::vector<uint32_t> make_vs(const std::vector<sm3::IoDecl>& ps_inputs) 
 
 int main(int argc, char** argv) {
     if (argc < 5) { std::fprintf(stderr, "usage: harness ps.bin vectors.bin nvec out.txt\n"); return 2; }
-    const std::vector<uint32_t> psw = read_words(argv[1]);
+    const bool probe = std::strcmp(argv[1], "PROBE") == 0;
+    std::vector<uint32_t> psw;
+    if (probe) {  // ps_3_0: dcl_texcoord2 v0.xy ; mov oC0, v0
+        psw = {0xFFFF0300u, 31u | (2u << 24), 0x80000000u | 5u | (2u << 16), dst_tok(1, 0, 3),
+               1u | (2u << 24), dst_tok(8, 0), src_tok(1, 0), 0x0000FFFFu};
+    } else {
+        psw = read_words(argv[1]);
+    }
     const int nvec = std::atoi(argv[3]);
     sm3::Result ps;
     sm3::translate(psw.data(), psw.size(), ps);
     if (!ps.ok) { std::printf("TRANSLATE_FAIL %s\n", ps.error.c_str()); return 4; }
     if (ps.uses_vpos || ps.uses_vface) { std::printf("SKIP vpos/vface\n"); return 5; }
-    const std::vector<uint32_t> vsw = make_vs(ps.outputs);
+    const std::vector<uint32_t> vsw = std::getenv("VSFILE") ? read_words(std::getenv("VSFILE")) : make_vs(ps.outputs);
     sm3::Result vs;
     sm3::translate(vsw.data(), vsw.size(), vs);
     if (!vs.ok) { std::printf("VS_TRANSLATE_FAIL %s\n", vs.error.c_str()); return 4; }
@@ -179,15 +186,16 @@ int main(int argc, char** argv) {
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vsm; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = psm; st[1].pName = "main";
-    VkVertexInputBindingDescription vb{0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription va{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    VkVertexInputBindingDescription vb{0, std::getenv("VTXFILE") ? 32u : 16u, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription va[2] = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32_SFLOAT, 16}};
     VkPipelineVertexInputStateCreateInfo vis{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vis.vertexBindingDescriptionCount = 1; vis.pVertexBindingDescriptions = &vb;
-    vis.vertexAttributeDescriptionCount = 1; vis.pVertexAttributeDescriptions = &va;
+    vis.vertexAttributeDescriptionCount = std::getenv("VTXFILE") ? 2u : 1u; vis.pVertexAttributeDescriptions = va;
     VkPipelineInputAssemblyStateCreateInfo ias{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport vp{0, 0, 1, 1, 0, 1};
-    VkRect2D sc{{0, 0}, {1, 1}};
+    const uint32_t RT_W2 = std::getenv("RTW") ? std::atoi(std::getenv("RTW")) : 1, RT_H2 = std::getenv("RTH") ? std::atoi(std::getenv("RTH")) : 1;
+    VkViewport vp{0, 0, static_cast<float>(RT_W2), static_cast<float>(RT_H2), 0, 1};
+    VkRect2D sc{{0, 0}, {RT_W2, RT_H2}};
     VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vps.viewportCount = 1; vps.pViewports = &vp; vps.scissorCount = 1; vps.pScissors = &sc;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
@@ -209,7 +217,7 @@ int main(int argc, char** argv) {
     VkImage timg[4]; VkDeviceMemory tmem[4]; VkImageView tview[4];
     for (int i = 0; i < 4; ++i) {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R32G32B32A32_SFLOAT; ii.extent = {1, 1, 1};
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R32G32B32A32_SFLOAT; ii.extent = {RT_W2, RT_H2, 1};
         ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -226,20 +234,33 @@ int main(int argc, char** argv) {
     }
     VkImageView atts[4] = {tview[0], tview[1], tview[2], tview[3]};
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fi.renderPass = rp; fi.attachmentCount = 4; fi.pAttachments = atts; fi.width = 1; fi.height = 1; fi.layers = 1;
+    fi.renderPass = rp; fi.attachmentCount = 4; fi.pAttachments = atts; fi.width = RT_W2; fi.height = RT_H2; fi.layers = 1;
     VkFramebuffer fb;
     VK(vkCreateFramebuffer(dev, &fi, nullptr, &fb));
 
     // constant-colour sampler textures: 2D and cube (1x1, RGBA32F, uploaded through a staging buffer)
-    Buf stage = make_buf(4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buf stage = make_buf(70000, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     Buf ubo_vs = make_buf(4608, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     Buf ubo_ps = make_buf(4608, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     Buf vbuf = make_buf(48, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
     const float verts[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
     std::memcpy(vbuf.p, verts, sizeof verts);
+    const char* vtxfile = std::getenv("VTXFILE");
+    const char* vscfile = std::getenv("VSCFILE");
+    const uint32_t RT_W = std::getenv("RTW") ? std::atoi(std::getenv("RTW")) : 1;
+    const uint32_t RT_H = std::getenv("RTH") ? std::atoi(std::getenv("RTH")) : 1;
+    Buf vbuf2 = make_buf(4096, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    if (vtxfile) {
+        FILE* vf2 = std::fopen(vtxfile, "rb");
+        const size_t n2 = std::fread(vbuf2.p, 1, 1024, vf2);
+        (void)n2;
+        std::fclose(vf2);
+        const uint16_t idx[6] = {0, 1, 2, 2, 1, 3};
+        std::memcpy(static_cast<uint8_t*>(vbuf2.p) + 2048, idx, sizeof idx);
+    }
 
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    sci.magFilter = sci.minFilter = VK_FILTER_NEAREST; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VkSampler smp;
     VK(vkCreateSampler(dev, &sci, nullptr, &smp));
@@ -249,7 +270,7 @@ int main(int argc, char** argv) {
         Tex t{};
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
-        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R32G32B32A32_SFLOAT; ii.extent = {1, 1, 1};
+        ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R32G32B32A32_SFLOAT; ii.extent = {cube ? 1u : 64u, cube ? 1u : 64u, 1};
         ii.mipLevels = 1; ii.arrayLayers = cube ? 6 : 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -299,7 +320,15 @@ int main(int argc, char** argv) {
             Tex& t = pass ? tc[s] : t2[s];
             const uint32_t layers = pass ? 6 : 1;
             float col[4] = {0.20f + 0.05f * s, 0.50f, 0.30f + 0.03f * s, 0.70f};
-            std::memcpy(stage.p, col, 16);
+            if (pass == 0) {  // 2D: gradient texture R=u G=v B=0.1*s A=1 (texel centres)
+                float* g = static_cast<float*>(stage.p);
+                for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                    g[(y * 64 + x) * 4 + 0] = (x + 0.5f) / 64.0f; g[(y * 64 + x) * 4 + 1] = (y + 0.5f) / 64.0f;
+                    g[(y * 64 + x) * 4 + 2] = 0.1f * s; g[(y * 64 + x) * 4 + 3] = 1.0f;
+                }
+            } else {
+                std::memcpy(stage.p, col, 16);
+            }
             begin();
             VkImageMemoryBarrier b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             b0.image = t.img; b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b0.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -309,7 +338,7 @@ int main(int argc, char** argv) {
             for (uint32_t l = 0; l < layers; ++l) {
                 VkBufferImageCopy bc{};
                 bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l, 1};
-                bc.imageExtent = {1, 1, 1};
+                bc.imageExtent = {pass == 0 ? 64u : 1u, pass == 0 ? 64u : 1u, 1};
                 vkCmdCopyBufferToImage(cb, stage.b, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
             }
             VkImageMemoryBarrier b1 = b0;
@@ -351,7 +380,7 @@ int main(int argc, char** argv) {
     }
     vkUpdateDescriptorSets(dev, static_cast<uint32_t>(wr.size()), wr.data(), 0, nullptr);
 
-    Buf readback = make_buf(256, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Buf readback = make_buf(1 << 20, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     FILE* out = std::fopen(argv[4], "w");
     for (int v = 0; v < nvec; ++v) {
         const uint8_t* base = vecs.data() + static_cast<size_t>(v) * vec_bytes;
@@ -366,30 +395,40 @@ int main(int argc, char** argv) {
         // VS block: c[loc] = input value for that interpolant
         std::memset(ubo_vs.p, 0, 4608);
         std::memcpy(ubo_vs.p, inputs, 16 * 16);
+        if (vscfile) { FILE* cf = std::fopen(vscfile, "rb"); const size_t nn = std::fread(ubo_vs.p, 1, 4096, cf); (void)nn; std::fclose(cf); }
         begin();
         VkClearValue cv[4];
         for (auto& c : cv) { c.color.float32[0] = c.color.float32[1] = c.color.float32[2] = c.color.float32[3] = -777.0f; }
         VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = {{0, 0}, {1, 1}}; rbi.clearValueCount = 4; rbi.pClearValues = cv;
+        rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea = {{0, 0}, {RT_W2, RT_H2}}; rbi.clearValueCount = 4; rbi.pClearValues = cv;
         vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, nullptr);
         const float pc[4] = {0, 0, 0, 0};
         vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
         VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(cb, 0, 1, &vbuf.b, &off);
-        vkCmdDraw(cb, 3, 1, 0, 0);
+        if (vtxfile) {
+            vkCmdBindVertexBuffers(cb, 0, 1, &vbuf2.b, &off);
+            vkCmdBindIndexBuffer(cb, vbuf2.b, 2048, VK_INDEX_TYPE_UINT16);
+            vkCmdDrawIndexed(cb, 6, 1, 0, 0, 0);
+        } else {
+            vkCmdBindVertexBuffers(cb, 0, 1, &vbuf.b, &off);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
         vkCmdEndRenderPass(cb);
         for (int i = 0; i < 4; ++i) {
+            if (i > 0 && (RT_W2 > 1 || RT_H2 > 1)) continue;
             VkBufferImageCopy bc{};
             bc.bufferOffset = i * 16;
             bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             bc.imageExtent = {1, 1, 1};
+            if (i == 0 && (RT_W2 > 1 || RT_H2 > 1)) bc.imageExtent = {RT_W2, RT_H2, 1};
             vkCmdCopyImageToBuffer(cb, timg[i], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.b, 1, &bc);
         }
         VK(vkEndCommandBuffer(cb));
         submit_wait();
         const float* r = static_cast<const float*>(readback.p);
+        if (RT_W2 > 1 || RT_H2 > 1) { for (uint32_t i = 0; i < RT_W2 * RT_H2 * 4; ++i) std::fprintf(out, "%.6g ", r[i]); std::fprintf(out, "\n"); continue; }
         for (int i = 0; i < 16; ++i) std::fprintf(out, "%.9g ", r[i]);
         std::fprintf(out, "\n");
     }

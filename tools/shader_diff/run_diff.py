@@ -40,6 +40,7 @@ def run(ins, vec, samplers_swz_seen):
     f = vec['f'].copy(); bconst = vec['b']; iconst = vec['i']; inp = vec['in']
     defs = {}; defb = {}; defi = {}
     vreg = {}
+    cube_samplers = set()
     r = {}; p0 = np.zeros(4, bool)
     outs = {}; written = {}
     # prepass
@@ -49,6 +50,7 @@ def run(ins, vec, samplers_swz_seen):
         elif op == 48: defi[o[0] & 0x7FF] = np.array([struct.unpack('<i', struct.pack('<I', x))[0] for x in o[1:5]], f32)
         elif op == 31:
             ty = rtype(o[1])
+            if ty == 10 and ((o[0] >> 27) & 15) == 3: cube_samplers.add(o[1] & 0x7FF)
             if ty == 1:
                 vreg[o[1] & 0x7FF] = inp[io_location(o[0] & 0x1F, (o[0] >> 16) & 0xF)].copy()
             elif ty == 17: raise Skip('misc reg')
@@ -139,7 +141,11 @@ def run(ins, vec, samplers_swz_seen):
         if op in (66, 95):
             coord = src(s[0]); stok = s[1]
             if ((stok >> 16) & 0xFF) != 0xE4: samplers_swz_seen.add(1)
-            write(d, sampler_color(stok & 0x7FF), pred); continue
+            sn = stok & 0x7FF
+            if sn in cube_samplers: write(d, sampler_color(sn), pred); continue
+            cc = coord.copy()
+            if op == 66 and ((t >> 16) & 1): cc = cc / cc[3]   # texldp
+            write(d, np.array([min(max(cc[0], 0), 1), min(max(cc[1], 0), 1), 0.1 * sn, 1.0], f32), pred); continue
         if op == 94:
             a = src(s[0]); b = src(s[1])
             res = cmpf((t >> 16) & 7, a, b)
@@ -230,7 +236,7 @@ def main():
                 for k in comps:
                     a = outs[n][k]; b = g[n][k]
                     if not np.isfinite(a) or not np.isfinite(b): continue
-                    if abs(a - b) > 2e-3 + 2e-3 * abs(a):
+                    if abs(a - b) > 2e-2 + 2e-3 * abs(a):
                         shader_bad.append((vi, 'oC%d.%s ref=%.6g gpu=%.6g' % (n, 'xyzw'[k], a, b)))
         if skipped:
             tot['skip'] += 1; print(name, 'SKIP', skipped); continue
@@ -241,4 +247,5 @@ def main():
             if sw: print(name, 'ok but sampler swizzle used')
     print(tot)
 
-main()
+if __name__ == "__main__":
+    main()

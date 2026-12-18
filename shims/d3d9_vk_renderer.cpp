@@ -1544,6 +1544,40 @@ struct Renderer {
         opt.alpha_func = alpha_func;
         std::vector<uint32_t> words(v.code_size / 4);
         std::memcpy(words.data(), v.code, words.size() * 4);
+        // Debug probe: /sdcard/Outlast/probe.txt = "1" shows the composite's pixel-coordinate input as a
+        // red/green gradient, "2" shows the scene sampled at v0/size with no post-processing.
+        if (!vertex && (v.code_hash & 0xffffffffull) == 0x9a0bfab9ull) {
+            static int probe_mode = -1;
+            if (probe_mode < 0) {
+                probe_mode = 0;
+                if (FILE* pf = std::fopen("/sdcard/Outlast/probe.txt", "r")) {
+                    const int ch = std::fgetc(pf);
+                    probe_mode = (ch == '1') ? 1 : (ch == '2' ? 2 : 0);
+                    std::fclose(pf);
+                }
+            }
+            if (probe_mode != 0) {
+                auto f2u = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+                const uint32_t kDst = 0x80000000u;
+                words.clear();
+                words.push_back(0xFFFF0300u);
+                words.push_back(31u | (2u << 24)); words.push_back(0x80000000u | 5u | (2u << 16)); words.push_back(kDst | (1u << 28) | (3u << 16));   // dcl_texcoord2 v0.xy
+                if (probe_mode == 2) { words.push_back(31u | (2u << 24)); words.push_back(0x80000000u | (2u << 27)); words.push_back(kDst | 0x20000000u | 0x800u | (0xFu << 16)); }  // dcl_2d s0
+                words.push_back(81u | (5u << 24)); words.push_back(kDst | (2u << 28) | (0xFu << 16) | 0u);                                                            // def c0 = 1/1920,1/1080,0,1
+                words.push_back(f2u(1.0f / 1920.0f)); words.push_back(f2u(1.0f / 1080.0f)); words.push_back(f2u(0.0f)); words.push_back(f2u(1.0f));
+                words.push_back(81u | (5u << 24)); words.push_back(kDst | (2u << 28) | (0xFu << 16) | 1u);                                                            // def c1 = 0,0,0,1
+                words.push_back(f2u(0.0f)); words.push_back(f2u(0.0f)); words.push_back(f2u(0.0f)); words.push_back(f2u(1.0f));
+                if (probe_mode == 1) {
+                    words.push_back(5u | (3u << 24)); words.push_back(kDst | 0x800u | (3u << 16)); words.push_back(kDst | (1u << 28) | (0xE4u << 16)); words.push_back(kDst | (2u << 28) | (0xE4u << 16));   // mul oC0.xy, v0, c0
+                    words.push_back(1u | (2u << 24)); words.push_back(kDst | 0x800u | (0xCu << 16)); words.push_back(kDst | (2u << 28) | (0xE4u << 16) | 1u);                                  // mov oC0.zw, c1
+                } else {
+                    words.push_back(5u | (3u << 24)); words.push_back(kDst | (3u << 16)); words.push_back(kDst | (1u << 28) | (0xE4u << 16)); words.push_back(kDst | (2u << 28) | (0xE4u << 16));          // mul r0.xy, v0, c0
+                    words.push_back(66u | (3u << 24)); words.push_back(kDst | (0xFu << 16) | 1u); words.push_back(kDst | (0xE4u << 16)); words.push_back(kDst | 0x20000000u | 0x800u | (0xE4u << 16));     // texld r1, r0, s0
+                    words.push_back(1u | (2u << 24)); words.push_back(kDst | 0x800u | (0xFu << 16)); words.push_back(kDst | (0xE4u << 16) | 1u);                                                    // mov oC0, r1
+                }
+                words.push_back(0x0000FFFFu);
+            }
+        }
         sm3::translate(words.data(), words.size(), sm.info, opt);
         if (!sm.info.ok) {
             logf("shader translate failed %s hash=%016llx: %s", vertex ? "vs" : "ps",
