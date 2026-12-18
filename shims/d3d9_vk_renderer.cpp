@@ -2048,6 +2048,35 @@ struct Renderer {
                 o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
             }
             logf("%s", line);
+            if (color->w == 1920 && color->d3d_format == 113 && rt_draws[color] <= 8) {
+                // scene geometry probe: decl, raw vertices, VS constants, viewport
+                char lg[1500];
+                int w5 = std::snprintf(lg, sizeof(lg), "  scenegeo vs=%08x ps=%08x kind=%u prim=%u cnt=%u baseV=%d minV=%u numV=%u startI=%u vp=%d,%d %dx%d decl:",
+                                       static_cast<uint32_t>(rec.vertex_shader_hash & 0xffffffffu), static_cast<uint32_t>(rec.pixel_shader_hash & 0xffffffffu),
+                                       rec.kind, rec.primitive_type, rec.primitive_count, static_cast<int>(rec.base_vertex), rec.min_vertex, rec.num_vertices, rec.start_index,
+                                       rec.viewport_x, rec.viewport_y, rec.viewport_width, rec.viewport_height);
+                for (uint32_t ei = 0; ei < elem_count && w5 < 300; ++ei)
+                    w5 += std::snprintf(lg + w5, sizeof(lg) - w5, " [s%u o%u t%u u%u i%u]", elems[ei].stream, elems[ei].offset, elems[ei].type, elems[ei].usage, elems[ei].index);
+                const uint8_t* vd2 = nullptr;
+                uint32_t vstr2 = up ? rec.up_stride : rec.streams[0].stride;
+                if (up) vd2 = up_v;
+                else if (rec.streams[0].valid) {
+                    d3d9res::ResourceView bv2;
+                    if (d3d9res::lookup(rec.streams[0].buffer, &bv2) && bv2.data != nullptr) vd2 = bv2.data + rec.streams[0].offset;
+                }
+                if (vd2 != nullptr && vstr2 >= 4 && vstr2 <= 128) {
+                    w5 += std::snprintf(lg + w5, sizeof(lg) - w5, " stride=%u v0+v1 hex:", vstr2);
+                    const uint32_t first = up ? 0 : rec.start_vertex;
+                    for (uint32_t k = 0; k < 2u * vstr2 && w5 < 700; ++k) w5 += std::snprintf(lg + w5, sizeof(lg) - w5, "%02x", vd2[static_cast<size_t>(first) * vstr2 + k]);
+                }
+                w5 += std::snprintf(lg + w5, sizeof(lg) - w5, " vsc:");
+                const uint32_t nv = std::min<uint32_t>(vs->info.max_f_const, 12u);
+                for (uint32_t r = 0; r < nv && w5 < 1400; ++r) {
+                    const float* f = reinterpret_cast<const float*>(fs->ring_map + vs_o) + r * 4;
+                    w5 += std::snprintf(lg + w5, sizeof(lg) - w5, " c%u[%.4g %.4g %.4g %.4g]", r, f[0], f[1], f[2], f[3]);
+                }
+                logf("%s", lg);
+            }
             const uint32_t ph = static_cast<uint32_t>(rec.pixel_shader_hash & 0xffffffffu);
             if (ph == 0xc3d811e1u || ph == 0x9a0bfab9u || ph == 0xb28d34ddu || ph == 0x97da0fe9u) {
                 char l2[1300];

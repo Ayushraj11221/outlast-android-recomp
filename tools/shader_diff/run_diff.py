@@ -6,6 +6,7 @@ import struct, subprocess, sys, os, tempfile, glob
 import numpy as np
 
 f32 = np.float32
+COORD_LOG = []
 np.seterr(all='ignore')
 
 def io_location(usage, index):
@@ -140,6 +141,7 @@ def run(ins, vec, samplers_swz_seen):
         d = ops[0]; s = [ops[k] for k in range(1, len(ops))]
         if op in (66, 95):
             coord = src(s[0]); stok = s[1]
+            COORD_LOG.append((op, stok & 0x7FF, coord.copy()))
             if ((stok >> 16) & 0xFF) != 0xE4: samplers_swz_seen.add(1)
             sn = stok & 0x7FF
             if sn in cube_samplers: write(d, sampler_color(sn), pred); continue
