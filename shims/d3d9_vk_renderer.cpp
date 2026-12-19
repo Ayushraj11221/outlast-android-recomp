@@ -65,7 +65,7 @@ struct Stats {
     uint64_t skip_no_decl = 0, skip_shader = 0, skip_pipeline = 0, skip_ring = 0, skip_vb = 0,
              skip_rt = 0, skip_topology = 0;
     uint64_t pipelines = 0, shaders = 0, tex_uploads = 0, tex_bytes = 0, tex_dummy = 0,
-             buf_uploads = 0, rt_created = 0;
+             buf_uploads = 0, buf_dyn_ring = 0, rt_created = 0;
 } g_stats;
 // Heavy one-off diagnostics (render-target dumps, per-draw traces) only run when
 // /sdcard/Outlast/diag.txt exists, so normal runs measure real performance.
@@ -121,6 +121,11 @@ struct GpuBuffer {
     uint64_t last_frame = 0;
     uint64_t drawn_frame = ~0ull;
     uint32_t drawn_count = 0;
+    // Dynamic sub-allocation in the current frame's persistent mapped ring
+    // (avoids retiring & reallocating the whole VkBuffer when updated while in flight).
+    uint64_t dyn_frame = ~0ull;
+    uint32_t dyn_gen = 0xFFFFFFFFu;
+    VkDeviceSize dyn_off = 0;
 };
 
 struct GpuImage {
@@ -147,6 +152,11 @@ struct GpuImage {
     uint64_t last_frame = 0;
     uint64_t drawn_frame = ~0ull;
     uint32_t drawn_count = 0;
+    // Dynamic sub-allocation in the current frame's persistent mapped ring
+    // (avoids retiring & reallocating the whole VkBuffer when updated while in flight).
+    uint64_t dyn_frame = ~0ull;
+    uint32_t dyn_gen = 0xFFFFFFFFu;
+    VkDeviceSize dyn_off = 0;
 };
 
 struct Retired {
@@ -584,6 +594,22 @@ struct Renderer {
         int8_t zero_binding = -1;
     };
     std::unordered_map<PKey, PipeEntry, PKeyHash> pipelines;
+    // 1-entry fast path for get_pipeline (avoids unordered_map lookup on repeated state)
+    bool last_pkey_valid = false;
+    PKey last_pkey{};
+    PipeEntry last_pipe_entry{};
+    // Fast direct-mapped caches (avoid unordered_map & d3d9res::lookup in on_draw)
+    struct BufFastEntry { uint64_t va = 0; GpuBuffer* g = nullptr; };
+    struct ImgFastEntry { uint64_t va = 0; GpuImage* im = nullptr; };
+    struct ShaderFastEntry { uint64_t va = 0; uint64_t hash = 0; uint32_t alpha_func = 0; bool vertex = false; ShaderMod* sm = nullptr; };
+    BufFastEntry buf_fast[256]{};
+    ImgFastEntry img_fast[256]{};
+    ShaderFastEntry shader_cache[256]{};
+    uint64_t last_rt_va = ~0ull, last_zs_va = ~0ull;
+    uint32_t last_rt_fw = 0, last_rt_fh = 0;
+    GpuImage* last_rt_img = nullptr;
+    GpuImage* last_zs_img = nullptr;
+    uint64_t last_rt_frame = ~0ull;
     std::vector<Retired> retired;
     GpuImage bb;  // fallback target for unknown render target pointers
 
@@ -616,6 +642,12 @@ struct Renderer {
     VkBuffer bound_ib = VK_NULL_HANDLE;
     VkDeviceSize bound_ib_off = 0;
     VkIndexType bound_it = VK_INDEX_TYPE_MAX_ENUM;
+    // Descriptor push dedup state
+    bool bound_desc_valid = false;
+    VkDeviceSize bound_vs_o = ~0ull, bound_ps_o = ~0ull;
+    uint32_t bound_desc_ni = 0;
+    uint32_t bound_desc_bindings[20] = {};
+    VkDescriptorImageInfo bound_desc_ii[20] = {};
     void reset_cmd_state() noexcept {
         bound_pipeline = VK_NULL_HANDLE;
         bound_vp_valid = false;
@@ -627,6 +659,9 @@ struct Renderer {
         bound_ib = VK_NULL_HANDLE;
         bound_ib_off = 0;
         bound_it = VK_INDEX_TYPE_MAX_ENUM;
+        bound_desc_valid = false;
+        bound_vs_o = bound_ps_o = ~0ull;
+        bound_desc_ni = 0;
     }
 
     // constants cache
@@ -677,12 +712,16 @@ struct Renderer {
             retired.push_back({frame_no, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, b.buf, b.mem});
         }
         b = GpuBuffer{};
+        for (auto& e : buf_fast) if (e.g == &b) e.va = 0, e.g = nullptr;
     }
     void retire_image(GpuImage& im) {
         if (im.img != VK_NULL_HANDLE || im.mem != VK_NULL_HANDLE) {
             retired.push_back({frame_no, im.img, im.view, im.att_view, VK_NULL_HANDLE, im.mem, im.view_srgb});
         }
         im = GpuImage{};
+        for (auto& e : img_fast) if (e.im == &im) e.va = 0, e.im = nullptr;
+        if (last_rt_img == &im) { last_rt_va = ~0ull; last_rt_img = nullptr; }
+        if (last_zs_img == &im) { last_zs_va = ~0ull; last_zs_img = nullptr; }
     }
     void collect_retired() {
         size_t w = 0;
@@ -1186,6 +1225,9 @@ struct Renderer {
         if (vkBeginCommandBuffer(fs->cb_main, &bi) != VK_SUCCESS) return false;
         ring_off = 0;
         vs_gen = ps_gen = ~0ull;
+        last_rt_va = last_zs_va = ~0ull;
+        last_rt_img = last_zs_img = nullptr;
+        last_rt_frame = frame_no;
         reset_cmd_state();
         rendering = false;
         cur_color = cur_depth = nullptr;
@@ -1214,11 +1256,21 @@ struct Renderer {
     }
 
     // ---- buffers ---------------------------------------------------------------------------------------
-    // Returns the VkBuffer holding the resource's current contents, or null.
-    VkBuffer get_buffer(uint64_t va, VkBufferUsageFlags usage) {
+    // Returns the VkBuffer and base offset holding the resource's current contents, or null.
+    // Dynamic buffers updated while still in flight sub-allocate from the persistent frame ring
+    // instead of retiring and reallocating a whole VkBuffer.
+    VkBuffer get_buffer(uint64_t va, VkBufferUsageFlags usage, VkDeviceSize& out_off) {
+        out_off = 0;
         d3d9res::ResourceView v;
         if (!d3d9res::lookup(va, &v) || v.data == nullptr || v.size_bytes == 0) return VK_NULL_HANDLE;
-        GpuBuffer& g = buffers[va];
+        BufFastEntry& bfe = buf_fast[((va >> 4) ^ (va >> 12)) & 255];
+        GpuBuffer* gp = (bfe.va == va) ? bfe.g : nullptr;
+        if (gp == nullptr) {
+            gp = &buffers[va];
+            bfe.va = va;
+            bfe.g = gp;
+        }
+        GpuBuffer& g = *gp;
         const uint32_t gen = v.dirty_generation;
         if (g.buf != VK_NULL_HANDLE && g.size == v.size_bytes && g.gen == gen) {
             g.last_frame = frame_no;
@@ -1228,8 +1280,26 @@ struct Renderer {
             std::memcpy(g.map, v.data, v.size_bytes);  // GPU is done with it: update in place
             g.gen = gen;
             g.last_frame = frame_no;
+            g.dyn_frame = ~0ull;
             ++g_stats.buf_uploads;
             return g.buf;
+        }
+        // In-flight dynamic update: reuse this frame's ring slice if gen matches, else sub-allocate.
+        if (g.size == v.size_bytes && g.buf != VK_NULL_HANDLE) {
+            if (g.dyn_frame == frame_no && g.dyn_gen == gen) {
+                out_off = g.dyn_off;
+                return fs->ring;
+            }
+            const VkDeviceSize ro = ring_alloc(v.size_bytes, 16);
+            if (ro != ~0ull) {
+                std::memcpy(fs->ring_map + ro, v.data, v.size_bytes);
+                g.dyn_frame = frame_no;
+                g.dyn_gen = gen;
+                g.dyn_off = ro;
+                out_off = ro;
+                ++g_stats.buf_dyn_ring;
+                return fs->ring;
+            }
         }
         retire_buffer(g);
         if (!make_buffer(v.size_bytes, usage, g, true)) {
@@ -1239,6 +1309,7 @@ struct Renderer {
         std::memcpy(g.map, v.data, v.size_bytes);
         g.gen = gen;
         g.last_frame = frame_no;
+        g.dyn_frame = ~0ull;
         ++g_stats.buf_uploads;
         return g.buf;
     }
@@ -1444,7 +1515,14 @@ struct Renderer {
         const bool isvol = v.kind == d3d9res::Kind::VolumeTexture;
         if (!(is2d || iscube || isvol)) return dummy;
         if ((want_dim == 2 && !is2d) || (want_dim == 3 && !iscube) || (want_dim == 4 && !isvol)) return dummy;
-        GpuImage& im = images[va];
+        ImgFastEntry& ife = img_fast[((va >> 4) ^ (va >> 12)) & 255];
+        GpuImage* imp = (ife.va == va) ? ife.im : nullptr;
+        if (imp == nullptr) {
+            imp = &images[va];
+            ife.va = va;
+            ife.im = imp;
+        }
+        GpuImage& im = *imp;
         const bool stale = im.img == VK_NULL_HANDLE || im.w != std::max(v.width, 1u) || im.h != std::max(v.height, 1u) ||
                            im.d3d_format != v.format || im.kind != static_cast<uint32_t>(v.kind);
         if (stale) {
@@ -1475,6 +1553,14 @@ struct Renderer {
 
     // Render target / depth image for a surface pointer. Unknown pointers use `bb`.
     GpuImage* get_target(uint64_t surf_va, bool depth, uint32_t fallback_w, uint32_t fallback_h) {
+        if (!depth && last_rt_frame == frame_no && last_rt_va == surf_va && last_rt_img != nullptr &&
+            last_rt_img->img != VK_NULL_HANDLE && (surf_va != 0 || (fallback_w == last_rt_fw && fallback_h == last_rt_fh))) {
+            return last_rt_img;
+        }
+        if (depth && last_rt_frame == frame_no && last_zs_va == surf_va && last_zs_img != nullptr &&
+            last_zs_img->img != VK_NULL_HANDLE) {
+            return last_zs_img;
+        }
         d3d9res::ResourceView v;
         if (surf_va == 0 || !d3d9res::lookup(surf_va, &v)) {
             if (depth) return nullptr;
@@ -1530,6 +1616,17 @@ struct Renderer {
             im.cpu_gen = cg;
         }
         im.last_frame = frame_no;
+        if (!depth) {
+            last_rt_va = surf_va;
+            last_rt_fw = fallback_w;
+            last_rt_fh = fallback_h;
+            last_rt_img = &im;
+            last_rt_frame = frame_no;
+        } else {
+            last_zs_va = surf_va;
+            last_zs_img = &im;
+            last_rt_frame = frame_no;
+        }
         return &im;
     }
 
@@ -1609,12 +1706,23 @@ struct Renderer {
     }
 
     // ---- shaders / pipelines ------------------------------------------------------------------------------------
-    ShaderMod* get_shader(uint64_t shader_va, bool vertex, uint32_t alpha_func) {
+    ShaderMod* get_shader(uint64_t shader_va, bool vertex, uint32_t alpha_func, uint64_t known_hash = 0) {
+        if (__builtin_expect(known_hash != 0, 1)) {
+            ShaderFastEntry& se = shader_cache[((shader_va >> 4) ^ (alpha_func * 17u) ^ (vertex ? 131u : 0u)) & 255];
+            if (__builtin_expect(se.va == shader_va && se.hash == known_hash && se.alpha_func == alpha_func &&
+                                 se.vertex == vertex && se.sm != nullptr, 1)) {
+                return se.sm->ok ? se.sm : nullptr;
+            }
+        }
         d3d9res::ResourceView v;
         if (!d3d9res::lookup(shader_va, &v) || v.code == nullptr || v.code_size < 8) return nullptr;
         const uint64_t key = v.code_hash ^ (static_cast<uint64_t>(alpha_func) << 56) ^ (vertex ? 0x5555ull : 0xAAAAull);
         auto it = shaders.find(key);
-        if (it != shaders.end()) return it->second.ok ? &it->second : nullptr;
+        if (it != shaders.end()) {
+            ShaderFastEntry& se = shader_cache[((shader_va >> 4) ^ (alpha_func * 17u) ^ (vertex ? 131u : 0u)) & 255];
+            se = {shader_va, v.code_hash, alpha_func, vertex, &it->second};
+            return it->second.ok ? &it->second : nullptr;
+        }
         ShaderMod& sm = shaders[key];
         sm3::Options opt;
         opt.alpha_func = alpha_func;
@@ -1696,6 +1804,13 @@ struct Renderer {
     }
 
     struct Elem { uint32_t stream, offset, type, usage, index; };
+    struct DeclCacheEntry {
+        uint64_t va = 0;
+        uint64_t hash = 0;
+        uint32_t count = 0;
+        Elem elems[32]{};
+    };
+    DeclCacheEntry decl_cache[256]{};
 
     static VkPrimitiveTopology topo(uint32_t t) {
         switch (t) {
@@ -1778,9 +1893,17 @@ struct Renderer {
             k.spass = rec.rs.stencil_pass;
             k.sfunc = rec.rs.stencil_func;
         }
+        if (last_pkey_valid && std::memcmp(&k, &last_pkey, sizeof(k)) == 0) {
+            for (uint32_t i = 0; i < 16; ++i) bind_map[i] = last_pipe_entry.bind_map[i];
+            last_zero_binding = last_pipe_entry.zero_binding;
+            return last_pipe_entry.pipe;
+        }
         auto it = pipelines.find(k);
         if (it != pipelines.end()) {
             const PipeEntry& pe = it->second;
+            last_pkey = k;
+            last_pipe_entry = pe;
+            last_pkey_valid = true;
             for (uint32_t i = 0; i < 16; ++i) bind_map[i] = pe.bind_map[i];
             last_zero_binding = pe.zero_binding;
             return pe.pipe;
@@ -2016,26 +2139,37 @@ struct Renderer {
         const uint32_t vcount = vertex_count(topology_d3d, rec.primitive_count);
         if (vcount == 0) return;
 
-        d3d9res::ResourceView dv;
-        if (!rec.decl_valid || !d3d9res::lookup(rec.vertex_declaration, &dv) || dv.code == nullptr) {
-            ++g_stats.skip_no_decl;
-            return;
-        }
-        Elem elems[32];
+        DeclCacheEntry& de = decl_cache[(rec.vertex_declaration >> 4) & 255];
+        const Elem* elems = nullptr;
         uint32_t elem_count = 0;
-        for (uint64_t i = 0; i + 8 <= dv.code_size; i += 8) {
-            const uint8_t* e = dv.code + i;
-            uint16_t stream, offset;
-            std::memcpy(&stream, e, 2);
-            std::memcpy(&offset, e + 2, 2);
-            if (stream == 0xFF) break;
-            if (elem_count >= 32) break;
-            elems[elem_count++] = {stream, offset, e[4], e[6], e[7]};
+        if (__builtin_expect(rec.decl_valid && de.va == rec.vertex_declaration &&
+                             de.hash == rec.vertex_declaration_hash && rec.vertex_declaration_hash != 0, 1)) {
+            elems = de.elems;
+            elem_count = de.count;
+        } else {
+            d3d9res::ResourceView dv;
+            if (!rec.decl_valid || !d3d9res::lookup(rec.vertex_declaration, &dv) || dv.code == nullptr) {
+                ++g_stats.skip_no_decl;
+                return;
+            }
+            for (uint64_t i = 0; i + 8 <= dv.code_size; i += 8) {
+                const uint8_t* e = dv.code + i;
+                uint16_t stream, offset;
+                std::memcpy(&stream, e, 2);
+                std::memcpy(&offset, e + 2, 2);
+                if (stream == 0xFF) break;
+                if (elem_count >= 32) break;
+                de.elems[elem_count++] = {stream, offset, e[4], e[6], e[7]};
+            }
+            de.va = rec.vertex_declaration;
+            de.hash = rec.vertex_declaration_hash;
+            de.count = elem_count;
+            elems = de.elems;
         }
 
         const uint32_t alpha_func = rec.rs.alpha_test_enable ? rec.rs.alpha_func : 0;
-        ShaderMod* vs = get_shader(rec.vertex_shader, true, 0);
-        ShaderMod* ps = get_shader(rec.pixel_shader, false, alpha_func);
+        ShaderMod* vs = get_shader(rec.vertex_shader, true, 0, rec.vertex_shader_hash);
+        ShaderMod* ps = get_shader(rec.pixel_shader, false, alpha_func, rec.pixel_shader_hash);
         if (vs == nullptr || ps == nullptr) { ++g_stats.skip_shader; return; }
 
         // render target / depth
@@ -2050,7 +2184,7 @@ struct Renderer {
             if (s.reg >= 16) continue;
             GpuImage* t = get_texture(rec.bound_samplers & (1u << s.reg) ? rec.textures[s.reg].texture : 0, s.dim);
             tex[s.reg] = t;
-            if (t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (__builtin_expect(t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0)) {
                 end_rendering();  // barriers are illegal inside a rendering pass
                 flush_clear(t);
                 barrier(fs->cb_main, *t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -2088,14 +2222,15 @@ struct Renderer {
                 if (e.stream >= 16 || vb[e.stream] != VK_NULL_HANDLE) continue;
                 const d3d9rec::VertexStreamRecord& s = rec.streams[e.stream];
                 if (!s.valid) { ++g_stats.skip_vb; return; }
-                vb[e.stream] = get_buffer(s.buffer, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                VkDeviceSize boff = 0;
+                vb[e.stream] = get_buffer(s.buffer, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, boff);
                 if (vb[e.stream] == VK_NULL_HANDLE) { ++g_stats.skip_vb; return; }
-                vb_off[e.stream] = s.offset;
+                vb_off[e.stream] = boff + s.offset;
                 strides[e.stream] = s.stride;
             }
             if (indexed) {
                 if (!rec.index_buffer_valid) { ++g_stats.skip_vb; return; }
-                ib = get_buffer(rec.index_buffer, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+                ib = get_buffer(rec.index_buffer, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, ib_off);
                 if (ib == VK_NULL_HANDLE) { ++g_stats.skip_vb; return; }
             }
         }
@@ -2123,7 +2258,7 @@ struct Renderer {
             ++color->drawn_count;
         }
         VkCommandBuffer cb = fs->cb_main;
-        if (diag_enabled() && (frame_no == 30 || frame_no == 100) && color->w != 768 && color->drawn_count <= 30 && trace_lines < 900) {
+        if (__builtin_expect(diag_enabled(), 0) && (frame_no == 30 || frame_no == 100) && color->w != 768 && color->drawn_count <= 30 && trace_lines < 900) {
             ++trace_lines;
             char line[640];
             int o = std::snprintf(line, sizeof(line),
@@ -2307,62 +2442,70 @@ struct Renderer {
             bound_vb_off[last_zero_binding] = 0;
         }
 
-        // descriptors
-        std::array<VkWriteDescriptorSet, 2 + 16 + 4> wr;
-        VkDescriptorBufferInfo bi[2];
+        // descriptors (skip push when UBO offsets and all bound image/sampler descriptors match the previous draw)
         VkDescriptorImageInfo ii[20];
-        uint32_t nw = 0, ni = 0;
-        bi[0] = {fs->ring, vs_o, kUboBlockBytes};
-        bi[1] = {fs->ring, ps_o, kUboBlockBytes};
-        for (uint32_t i = 0; i < 2; ++i) {
-            VkWriteDescriptorSet& w = wr[nw++];
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.pNext = nullptr;
-            w.dstSet = VK_NULL_HANDLE;
-            w.dstBinding = i;
-            w.dstArrayElement = 0;
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            w.pImageInfo = nullptr;
-            w.pBufferInfo = &bi[i];
-            w.pTexelBufferView = nullptr;
-        }
+        uint32_t dbind[20];
+        uint32_t ni = 0;
         for (const sm3::SamplerDecl& s : ps->info.samplers) {
             if (s.reg >= 16) continue;
             GpuImage* t = tex[s.reg];
+            dbind[ni] = 2 + s.reg;
             ii[ni] = {get_sampler(rec.samplers[s.reg]), (rec.samplers[s.reg].srgb && t->view_srgb) ? t->view_srgb : t->view,
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet& w = wr[nw++];
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.pNext = nullptr;
-            w.dstSet = VK_NULL_HANDLE;
-            w.dstBinding = 2 + s.reg;
-            w.dstArrayElement = 0;
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = &ii[ni];
-            w.pBufferInfo = nullptr;
-            w.pTexelBufferView = nullptr;
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             ++ni;
         }
         for (const sm3::SamplerDecl& s : vs->info.samplers) {
             if (s.reg >= 4 || ni >= 20) continue;
             GpuImage* t = (s.dim == 3) ? &dummycube : (s.dim == 4 ? &dummy3d : &dummy2d);
+            dbind[ni] = 18 + s.reg;
             ii[ni] = {default_sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet& w = wr[nw++];
-            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.pNext = nullptr;
-            w.dstSet = VK_NULL_HANDLE;
-            w.dstBinding = 18 + s.reg;
-            w.dstArrayElement = 0;
-            w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            w.pImageInfo = &ii[ni];
-            w.pBufferInfo = nullptr;
-            w.pTexelBufferView = nullptr;
             ++ni;
         }
-        cmd_push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, nw, wr.data());
+        const bool same_desc = bound_desc_valid && bound_vs_o == vs_o && bound_ps_o == ps_o && bound_desc_ni == ni &&
+                               (ni == 0 || (std::memcmp(bound_desc_bindings, dbind, ni * sizeof(uint32_t)) == 0 &&
+                                            std::memcmp(bound_desc_ii, ii, ni * sizeof(VkDescriptorImageInfo)) == 0));
+        if (!same_desc) {
+            std::array<VkWriteDescriptorSet, 2 + 16 + 4> wr;
+            VkDescriptorBufferInfo bi[2];
+            uint32_t nw = 0;
+            bi[0] = {fs->ring, vs_o, kUboBlockBytes};
+            bi[1] = {fs->ring, ps_o, kUboBlockBytes};
+            for (uint32_t i = 0; i < 2; ++i) {
+                VkWriteDescriptorSet& w = wr[nw++];
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.pNext = nullptr;
+                w.dstSet = VK_NULL_HANDLE;
+                w.dstBinding = i;
+                w.dstArrayElement = 0;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                w.pImageInfo = nullptr;
+                w.pBufferInfo = &bi[i];
+                w.pTexelBufferView = nullptr;
+            }
+            for (uint32_t k = 0; k < ni; ++k) {
+                VkWriteDescriptorSet& w = wr[nw++];
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.pNext = nullptr;
+                w.dstSet = VK_NULL_HANDLE;
+                w.dstBinding = dbind[k];
+                w.dstArrayElement = 0;
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &ii[k];
+                w.pBufferInfo = nullptr;
+                w.pTexelBufferView = nullptr;
+            }
+            cmd_push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, nw, wr.data());
+            bound_desc_valid = true;
+            bound_vs_o = vs_o;
+            bound_ps_o = ps_o;
+            bound_desc_ni = ni;
+            if (ni > 0) {
+                std::memcpy(bound_desc_bindings, dbind, ni * sizeof(uint32_t));
+                std::memcpy(bound_desc_ii, ii, ni * sizeof(VkDescriptorImageInfo));
+            }
+        }
 
         // draw
         if (indexed) {
@@ -2697,21 +2840,22 @@ struct Renderer {
         logf("PERF last60frames wall=%llums renderer: draw=%llums clear=%llums present=%llums (rest=game logic+waits)",
              (unsigned long long)(last_wall ? (nw - last_wall) / 1000000ull : 0), (unsigned long long)(g_ns_draw / 1000000ull),
              (unsigned long long)(g_ns_clear / 1000000ull), (unsigned long long)(g_ns_present / 1000000ull));
-        logf("PERF2 gpuwait=%llums pipecreate=%llums (n=%llu) readback=%llums (n=%llu) draws=%llu",
+        const double draw_us = g_n_draws ? (static_cast<double>(g_ns_draw) / 1000.0 / static_cast<double>(g_n_draws)) : 0.0;
+        logf("PERF2 gpuwait=%llums pipecreate=%llums (n=%llu) readback=%llums (n=%llu) draws=%llu draw_us=%.2f",
              (unsigned long long)(g_ns_gpuwait / 1000000ull), (unsigned long long)(g_ns_pipe / 1000000ull),
              (unsigned long long)g_n_pipe, (unsigned long long)(g_ns_readback / 1000000ull),
-             (unsigned long long)g_n_readback, (unsigned long long)g_n_draws);
+             (unsigned long long)g_n_readback, (unsigned long long)g_n_draws, draw_us);
         last_wall = nw; g_ns_draw = g_ns_clear = g_ns_present = 0;
         g_ns_gpuwait = g_ns_pipe = g_ns_readback = g_n_pipe = g_n_readback = g_n_draws = 0;
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC, &ts);
-        logf("t=%llums frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu rt=%llu "
+        logf("t=%llums frame=%llu draws=%llu clears=%llu pipes=%llu shaders=%llu texUp=%llu (%lluMB) bufUp=%llu dynRing=%llu rt=%llu "
              "skip{decl=%llu shader=%llu pipe=%llu ring=%llu vb=%llu rt=%llu topo=%llu} texDummy=%llu",
              (unsigned long long)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull),
              (unsigned long long)frame_no, (unsigned long long)g_stats.draws, (unsigned long long)g_stats.clears,
              (unsigned long long)g_stats.pipelines, (unsigned long long)g_stats.shaders,
              (unsigned long long)g_stats.tex_uploads, (unsigned long long)(g_stats.tex_bytes >> 20),
-             (unsigned long long)g_stats.buf_uploads, (unsigned long long)g_stats.rt_created,
+             (unsigned long long)g_stats.buf_uploads, (unsigned long long)g_stats.buf_dyn_ring, (unsigned long long)g_stats.rt_created,
              (unsigned long long)g_stats.skip_no_decl, (unsigned long long)g_stats.skip_shader,
              (unsigned long long)g_stats.skip_pipeline, (unsigned long long)g_stats.skip_ring,
              (unsigned long long)g_stats.skip_vb, (unsigned long long)g_stats.skip_rt,

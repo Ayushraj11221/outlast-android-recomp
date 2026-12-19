@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace outlast::shims::d3d9rec {
 namespace {
@@ -328,10 +329,23 @@ void saturating_add(uint32_t& target, uint64_t value) noexcept {
 std::atomic<DrawHook> g_draw_hook{nullptr};
 std::atomic<ClearHook> g_clear_hook{nullptr};
 
+static bool rec_diag_enabled() noexcept {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        on = (::access("/sdcard/Outlast/diag.txt", F_OK) == 0) ? 1 : 0;
+    }
+    return on == 1;
+}
+
 void commit(DrawRecord* rec, const uint8_t* vtx, uint64_t vtx_bytes, const uint8_t* idx,
             uint64_t idx_bytes) noexcept {
     if (DrawHook hook = g_draw_hook.load(std::memory_order_acquire)) {
         hook(*rec, vtx, vtx_bytes, idx, idx_bytes);
+        // When the Vulkan renderer consumes draws synchronously, skip the per-draw
+        // mutex lock, DrawRecord copy, and UP arena copy unless diag.txt is enabled.
+        if (__builtin_expect(!rec_diag_enabled(), 1)) {
+            return;
+        }
     }
     RecorderState& r = rec_state();
     std::lock_guard<std::mutex> guard(r.lock);
