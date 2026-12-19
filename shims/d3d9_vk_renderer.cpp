@@ -119,6 +119,8 @@ struct GpuBuffer {
     VkDeviceSize size = 0;
     uint32_t gen = 0xFFFFFFFFu;
     uint64_t last_frame = 0;
+    uint64_t drawn_frame = ~0ull;
+    uint32_t drawn_count = 0;
 };
 
 struct GpuImage {
@@ -143,6 +145,8 @@ struct GpuImage {
     float pc_z = 1.0f;
     uint32_t pc_s = 0;
     uint64_t last_frame = 0;
+    uint64_t drawn_frame = ~0ull;
+    uint32_t drawn_count = 0;
 };
 
 struct Retired {
@@ -175,7 +179,14 @@ struct PKeyHash {
     size_t operator()(const PKey& k) const noexcept {
         uint64_t h = 1469598103934665603ull;
         const uint8_t* p = reinterpret_cast<const uint8_t*>(&k);
-        for (size_t i = 0; i < sizeof(PKey); ++i) {
+        size_t i = 0;
+        for (; i + 8 <= sizeof(PKey); i += 8) {
+            uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            h ^= w;
+            h *= 1099511628211ull;
+        }
+        for (; i < sizeof(PKey); ++i) {
             h ^= p[i];
             h *= 1099511628211ull;
         }
@@ -567,7 +578,12 @@ struct Renderer {
     std::unordered_map<uint64_t, GpuImage> images;  // by texture / surface key
     std::unordered_map<uint64_t, VkSampler> samplers;
     std::unordered_map<uint64_t, ShaderMod> shaders;  // key: hash ^ variant
-    std::unordered_map<PKey, VkPipeline, PKeyHash> pipelines;
+    struct PipeEntry {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        std::array<int8_t, 16> bind_map{};
+        int8_t zero_binding = -1;
+    };
+    std::unordered_map<PKey, PipeEntry, PKeyHash> pipelines;
     std::vector<Retired> retired;
     GpuImage bb;  // fallback target for unknown render target pointers
 
@@ -585,9 +601,33 @@ struct Renderer {
     uint32_t trace_lines = 0;
     uint32_t max_draw = 0;
     std::vector<DumpItem> dumps;
-    std::unordered_map<GpuImage*, uint32_t> rt_draws;
     bool frame_drew = false;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
+    bool bound_vp_valid = false;
+    VkViewport bound_vp{};
+    bool bound_sc_valid = false;
+    VkRect2D bound_sc{};
+    bool bound_pc_valid = false;
+    float bound_pc[4] = {};
+    bool bound_stencil_valid = false;
+    uint32_t bound_sref = 0, bound_smask = 0, bound_swmask = 0;
+    std::array<VkBuffer, kMaxBindings> bound_vb{};
+    std::array<VkDeviceSize, kMaxBindings> bound_vb_off{};
+    VkBuffer bound_ib = VK_NULL_HANDLE;
+    VkDeviceSize bound_ib_off = 0;
+    VkIndexType bound_it = VK_INDEX_TYPE_MAX_ENUM;
+    void reset_cmd_state() noexcept {
+        bound_pipeline = VK_NULL_HANDLE;
+        bound_vp_valid = false;
+        bound_sc_valid = false;
+        bound_pc_valid = false;
+        bound_stencil_valid = false;
+        bound_vb.fill(VK_NULL_HANDLE);
+        bound_vb_off.fill(0);
+        bound_ib = VK_NULL_HANDLE;
+        bound_ib_off = 0;
+        bound_it = VK_INDEX_TYPE_MAX_ENUM;
+    }
 
     // constants cache
     uint64_t vs_gen = ~0ull, ps_gen = ~0ull;
@@ -1146,7 +1186,7 @@ struct Renderer {
         if (vkBeginCommandBuffer(fs->cb_main, &bi) != VK_SUCCESS) return false;
         ring_off = 0;
         vs_gen = ps_gen = ~0ull;
-        bound_pipeline = VK_NULL_HANDLE;
+        reset_cmd_state();
         rendering = false;
         cur_color = cur_depth = nullptr;
         last_color = nullptr;
@@ -1162,7 +1202,6 @@ struct Renderer {
         }
         frame_drew = false;
         used_colors.clear();
-        rt_draws.clear();
         frame_open = true;
         return true;
     }
@@ -1494,7 +1533,7 @@ struct Renderer {
         if (!rendering) return;
         cmd_end_rendering(fs->cb_main);
         rendering = false;
-        bound_pipeline = VK_NULL_HANDLE;
+        reset_cmd_state();
     }
 
     void begin_rendering(GpuImage* color, GpuImage* depth) {
@@ -1735,7 +1774,12 @@ struct Renderer {
             k.sfunc = rec.rs.stencil_func;
         }
         auto it = pipelines.find(k);
-        if (it != pipelines.end()) return it->second;
+        if (it != pipelines.end()) {
+            const PipeEntry& pe = it->second;
+            for (uint32_t i = 0; i < 16; ++i) bind_map[i] = pe.bind_map[i];
+            last_zero_binding = pe.zero_binding;
+            return pe.pipe;
+        }
 
         // vertex input: map shader input registers to declaration elements
         std::array<VkVertexInputBindingDescription, kMaxBindings> binds{};
@@ -1868,7 +1912,15 @@ struct Renderer {
         } else {
             ++g_stats.pipelines;
         }
-        pipelines.emplace(k, pipe);
+        PipeEntry pe;
+        pe.pipe = pipe;
+        pe.zero_binding = need_zero ? static_cast<int8_t>(nb - 1) : static_cast<int8_t>(-1);
+        for (uint32_t i = 0; i < 16; ++i) {
+            pe.bind_map[i] = static_cast<int8_t>(stream_to_binding[i]);
+            bind_map[i] = stream_to_binding[i];
+        }
+        last_zero_binding = pe.zero_binding;
+        pipelines.emplace(k, pe);
         return pipe;
     }
 
@@ -2043,11 +2095,9 @@ struct Renderer {
             }
         }
 
-        // pipeline
+        // pipeline (also populates bind_map and last_zero_binding)
         VkPipeline pipe = get_pipeline(rec, vs, ps, elems, elem_count, strides, color, depth, topology_d3d);
         if (pipe == VK_NULL_HANDLE) { ++g_stats.skip_pipeline; return; }
-        // Recompute the binding map for cached pipelines too.
-        compute_binding_map(vs, elems, elem_count);
 
         // constants (before the pass starts so ring allocations cannot fail mid-pass)
         VkDeviceSize vs_o = 0, ps_o = 0;
@@ -2060,14 +2110,20 @@ struct Renderer {
         begin_rendering(color, depth);
         last_color = color;
         frame_drew = true;
-        if (++rt_draws[color] == 1) used_colors.push_back(color);
+        if (color->drawn_frame != frame_no) {
+            color->drawn_frame = frame_no;
+            color->drawn_count = 1;
+            used_colors.push_back(color);
+        } else {
+            ++color->drawn_count;
+        }
         VkCommandBuffer cb = fs->cb_main;
-        if (diag_enabled() && (frame_no == 30 || frame_no == 100) && color->w != 768 && rt_draws[color] <= 30 && trace_lines < 900) {
+        if (diag_enabled() && (frame_no == 30 || frame_no == 100) && color->w != 768 && color->drawn_count <= 30 && trace_lines < 900) {
             ++trace_lines;
             char line[640];
             int o = std::snprintf(line, sizeof(line),
                                   "d#%u tgt=%ux%u/f%u n=%u ps=%08llx vs=%08llx blend=%u/%u/%u/%u zt=%u zw=%u cw=%x tex:",
-                                  frame_draw_idx, color->w, color->h, color->d3d_format, rt_draws[color],
+                                  frame_draw_idx, color->w, color->h, color->d3d_format, color->drawn_count,
                                   (unsigned long long)(rec.pixel_shader_hash & 0xffffffffu),
                                   (unsigned long long)(rec.vertex_shader_hash & 0xffffffffu),
                                   rec.rs.alpha_blend_enable, rec.rs.src_blend, rec.rs.dest_blend, rec.rs.blend_op,
@@ -2075,9 +2131,8 @@ struct Renderer {
             for (uint32_t r = 0; r < 16 && o > 0 && o < 480; ++r) {
                 if (tex[r] == nullptr) continue;
                 const GpuImage* t = tex[r];
-                const auto di = rt_draws.find(const_cast<GpuImage*>(t));
                 o += std::snprintf(line + o, sizeof(line) - o, " s%u=%ux%u/f%u%s", r, t->w, t->h, t->d3d_format,
-                                   di != rt_draws.end() ? "/RT" : "");
+                                   t->drawn_frame == frame_no ? "/RT" : "");
             }
             const uint32_t nreg = std::min<uint32_t>(ps->info.max_f_const, 6u);
             if (o > 0 && o < 520) o += std::snprintf(line + o, sizeof(line) - o, " c:");
@@ -2192,7 +2247,11 @@ struct Renderer {
         float vw = static_cast<float>(rec.viewport_width), vh = static_cast<float>(rec.viewport_height);
         if (vw <= 0 || vh <= 0) { vw = static_cast<float>(color->w); vh = static_cast<float>(color->h); }
         VkViewport vp{vx, vy + vh, vw, -vh, rec.viewport_min_z, rec.viewport_max_z};
-        vkCmdSetViewport(cb, 0, 1, &vp);
+        if (!bound_vp_valid || std::memcmp(&bound_vp, &vp, sizeof(vp)) != 0) {
+            vkCmdSetViewport(cb, 0, 1, &vp);
+            bound_vp = vp;
+            bound_vp_valid = true;
+        }
         VkRect2D sc{{0, 0}, {color->w, color->h}};
         if (rec.rs.scissor_test_enable) {
             const int32_t x0 = std::clamp(rec.scissor[0], 0, static_cast<int32_t>(color->w));
@@ -2201,66 +2260,101 @@ struct Renderer {
             const int32_t y1 = std::clamp(rec.scissor[3], y0, static_cast<int32_t>(color->h));
             sc = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
         }
-        vkCmdSetScissor(cb, 0, 1, &sc);
-        if (rec.rs.stencil_enable) {
+        if (!bound_sc_valid || std::memcmp(&bound_sc, &sc, sizeof(sc)) != 0) {
+            vkCmdSetScissor(cb, 0, 1, &sc);
+            bound_sc = sc;
+            bound_sc_valid = true;
+        }
+        if (rec.rs.stencil_enable && (!bound_stencil_valid || bound_sref != rec.rs.stencil_ref ||
+                                      bound_smask != rec.rs.stencil_mask || bound_swmask != rec.rs.stencil_write_mask)) {
             vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, rec.rs.stencil_ref);
             vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, rec.rs.stencil_mask);
             vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, rec.rs.stencil_write_mask);
+            bound_sref = rec.rs.stencil_ref;
+            bound_smask = rec.rs.stencil_mask;
+            bound_swmask = rec.rs.stencil_write_mask;
+            bound_stencil_valid = true;
         }
 
         // push constants: half pixel (1/vp) and alpha ref
         float pc[4] = {1.0f / vw, 1.0f / vh, static_cast<float>(rec.rs.alpha_ref & 0xFF) / 255.0f, 0.0f};
-        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+        if (!bound_pc_valid || std::memcmp(bound_pc, pc, sizeof(pc)) != 0) {
+            vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, pc);
+            std::memcpy(bound_pc, pc, sizeof(pc));
+            bound_pc_valid = true;
+        }
 
         // vertex buffers
         for (uint32_t s = 0; s < 16; ++s) {
-            if (bind_map[s] < 0 || vb[s] == VK_NULL_HANDLE) continue;
+            const int b = bind_map[s];
+            if (b < 0 || vb[s] == VK_NULL_HANDLE) continue;
             const VkDeviceSize o = vb_off[s];
-            vkCmdBindVertexBuffers(cb, static_cast<uint32_t>(bind_map[s]), 1, &vb[s], &o);
+            if (bound_vb[b] != vb[s] || bound_vb_off[b] != o) {
+                vkCmdBindVertexBuffers(cb, static_cast<uint32_t>(b), 1, &vb[s], &o);
+                bound_vb[b] = vb[s];
+                bound_vb_off[b] = o;
+            }
         }
-        if (last_zero_binding >= 0) {
+        if (last_zero_binding >= 0 && (bound_vb[last_zero_binding] != zero_buf.buf || bound_vb_off[last_zero_binding] != 0)) {
             const VkDeviceSize z = 0;
             vkCmdBindVertexBuffers(cb, static_cast<uint32_t>(last_zero_binding), 1, &zero_buf.buf, &z);
+            bound_vb[last_zero_binding] = zero_buf.buf;
+            bound_vb_off[last_zero_binding] = 0;
         }
 
         // descriptors
-        std::array<VkWriteDescriptorSet, 2 + 16 + 4> wr{};
+        std::array<VkWriteDescriptorSet, 2 + 16 + 4> wr;
         VkDescriptorBufferInfo bi[2];
         VkDescriptorImageInfo ii[20];
         uint32_t nw = 0, ni = 0;
         bi[0] = {fs->ring, vs_o, kUboBlockBytes};
         bi[1] = {fs->ring, ps_o, kUboBlockBytes};
         for (uint32_t i = 0; i < 2; ++i) {
-            wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            wr[nw].dstBinding = i;
-            wr[nw].descriptorCount = 1;
-            wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            wr[nw].pBufferInfo = &bi[i];
-            ++nw;
+            VkWriteDescriptorSet& w = wr[nw++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.pNext = nullptr;
+            w.dstSet = VK_NULL_HANDLE;
+            w.dstBinding = i;
+            w.dstArrayElement = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            w.pImageInfo = nullptr;
+            w.pBufferInfo = &bi[i];
+            w.pTexelBufferView = nullptr;
         }
         for (const sm3::SamplerDecl& s : ps->info.samplers) {
             if (s.reg >= 16) continue;
             GpuImage* t = tex[s.reg];
             ii[ni] = {get_sampler(rec.samplers[s.reg]), (rec.samplers[s.reg].srgb && t->view_srgb) ? t->view_srgb : t->view,
                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            wr[nw].dstBinding = 2 + s.reg;
-            wr[nw].descriptorCount = 1;
-            wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            wr[nw].pImageInfo = &ii[ni];
-            ++nw;
+            VkWriteDescriptorSet& w = wr[nw++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.pNext = nullptr;
+            w.dstSet = VK_NULL_HANDLE;
+            w.dstBinding = 2 + s.reg;
+            w.dstArrayElement = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &ii[ni];
+            w.pBufferInfo = nullptr;
+            w.pTexelBufferView = nullptr;
             ++ni;
         }
         for (const sm3::SamplerDecl& s : vs->info.samplers) {
             if (s.reg >= 4 || ni >= 20) continue;
             GpuImage* t = (s.dim == 3) ? &dummycube : (s.dim == 4 ? &dummy3d : &dummy2d);
             ii[ni] = {default_sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            wr[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            wr[nw].dstBinding = 18 + s.reg;
-            wr[nw].descriptorCount = 1;
-            wr[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            wr[nw].pImageInfo = &ii[ni];
-            ++nw;
+            VkWriteDescriptorSet& w = wr[nw++];
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.pNext = nullptr;
+            w.dstSet = VK_NULL_HANDLE;
+            w.dstBinding = 18 + s.reg;
+            w.dstArrayElement = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.pImageInfo = &ii[ni];
+            w.pBufferInfo = nullptr;
+            w.pTexelBufferView = nullptr;
             ++ni;
         }
         cmd_push_desc(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, nw, wr.data());
@@ -2272,7 +2366,12 @@ struct Renderer {
                                         : rec.index_buffer_format) == 102
                                        ? VK_INDEX_TYPE_UINT32
                                        : VK_INDEX_TYPE_UINT16;
-            vkCmdBindIndexBuffer(cb, ib, ib_off, it);
+            if (bound_ib != ib || bound_ib_off != ib_off || bound_it != it) {
+                vkCmdBindIndexBuffer(cb, ib, ib_off, it);
+                bound_ib = ib;
+                bound_ib_off = ib_off;
+                bound_it = it;
+            }
             vkCmdDrawIndexed(cb, vcount, 1, up ? 0 : rec.start_index,
                              up ? 0 : static_cast<int32_t>(rec.base_vertex), 0);
         } else {
@@ -2353,7 +2452,7 @@ struct Renderer {
             if (d3d9res::lookup(rt0, &rv) && rv.container != 0) key = rv.container;
             auto it = images.find(key);
             if (it != images.end() && it->second.img != VK_NULL_HANDLE && !it->second.depth &&
-                rt_draws.find(&it->second) != rt_draws.end()) {
+                it->second.drawn_frame == frame_no) {
                 src = &it->second;
             }
         }
@@ -2450,7 +2549,7 @@ struct Renderer {
             d.fmt = im->fmt;
             d.d3dfmt = im->d3d_format;
             d.img = im;
-            d.draws = rt_draws[im];
+            d.draws = (im->drawn_frame == frame_no) ? im->drawn_count : 0;
             d.presented = (im == presented_img);
             if (!make_buffer(static_cast<VkDeviceSize>(d.w) * d.h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT, d.buf, true)) {
                 retire_buffer(d.buf);
