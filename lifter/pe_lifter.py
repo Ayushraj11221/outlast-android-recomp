@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import struct
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -182,6 +183,15 @@ def format_mem_ea(insn, op) -> str:
     return " + ".join(parts) if parts else "0ULL"
 
 
+def is_stack_mem(insn, op) -> bool:
+    if op.type != X86_OP_MEM:
+        return False
+    mem = op.mem
+    if mem.segment != 0 or mem.index != 0 or mem.base == 0:
+        return False
+    return insn.reg_name(mem.base) == "rsp"
+
+
 def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
     if op.type == X86_OP_REG:
         r = read_reg(insn.reg_name(op.reg))
@@ -194,6 +204,8 @@ def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
     if op.type == X86_OP_MEM:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
         ea = format_mem_ea(insn, op)
+        if is_stack_mem(insn, op):
+            return f"outlast::stack_read<{ctype}>({ea})"
         return f"outlast::mem_read<{ctype}>({ea})"
     return None
 
@@ -204,6 +216,8 @@ def write_op(insn, op, expr: str) -> Optional[str]:
     if op.type == X86_OP_MEM:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
         ea = format_mem_ea(insn, op)
+        if is_stack_mem(insn, op):
+            return f"outlast::stack_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
         return f"outlast::mem_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
     return None
 
@@ -1452,7 +1466,8 @@ def lift_function(
         lines.append("        outlast::eh_unknown_resume(_eh_r, ctx);")
         lines.append("        return;")
         lines.append("    }")
-    for i in insns:
+    flag_modes = _compute_flag_modes(insns, local_labels, cases)
+    for _idx, i in enumerate(insns):
         if i.address in cases:
             expr = read_op(i, i.operands[0])
             if expr is not None:
@@ -1465,6 +1480,7 @@ def lift_function(
                 lines.append("      } }")
                 continue
         lifted = lift_instruction(i, func_lo, func_end, known_funcs, local_labels)
+        lifted = _apply_flag_mode(lifted, flag_modes[_idx])
         if len(i.bytes) and 0xF0 in bytes(i.bytes[:4]) and i.mnemonic not in ("jmp", "call", "ret"):
             # LOCK prefix: serialise through one global spinlock (labels stay outside the lock)
             lbl = [l for l in lifted if l.endswith(":") and l.startswith("L_")]
@@ -1491,6 +1507,76 @@ def lift_function(
         lines.append("    }")
     lines.append("}")
     return "\n".join(lines)
+
+
+_FLAG_OVERWRITE_ALL = {
+    "add", "sub", "cmp", "test", "and", "or", "xor", "neg",
+    "adc", "sbb",
+}
+_FLAG_READ_PARITY = {
+    "jp", "jnp", "jpe", "jpo",
+    "setp", "setnp", "setpe", "setpo",
+    "cmovp", "cmovnp", "cmovpe", "cmovpo",
+    "lahf", "pushf", "pushfq", "pushfd",
+}
+_FLAG_UPDATE_RE = re.compile(r"ctx->update_flags_(add|sub|logic|inc|dec|adc|sbb)\(")
+
+
+def _compute_flag_modes(insns, local_labels, cases) -> List[str]:
+    """Conservative backward liveness pass: returns 'none', 'nopf', or 'full' per insn."""
+    n = len(insns)
+    modes = ["full"] * n
+    flags_live = True
+    pf_live = True
+    for idx in range(n - 1, -1, -1):
+        ins = insns[idx]
+        mnem = ins.mnemonic
+        if ins.address in cases:
+            flags_live = True
+            pf_live = True
+            modes[idx] = "full"
+            continue
+        if mnem in ("call", "ret", "retn", "retf"):
+            # Win64 ABI defines RFLAGS status flags as volatile across calls/returns.
+            flags_live = False
+            pf_live = False
+            modes[idx] = "none"
+        elif mnem == "jmp" or mnem.startswith("loop") or (mnem.startswith("j") and mnem != "jmp"):
+            flags_live = True
+            pf_live = True
+            modes[idx] = "full"
+        else:
+            if not flags_live:
+                modes[idx] = "none"
+            elif not pf_live:
+                modes[idx] = "nopf"
+            else:
+                modes[idx] = "full"
+            if mnem in _FLAG_OVERWRITE_ALL:
+                flags_live = False
+                pf_live = False
+            if mnem in ("adc", "sbb", "rcl", "rcr") or mnem.startswith(("cmov", "set")):
+                flags_live = True
+            if mnem in _FLAG_READ_PARITY:
+                flags_live = True
+                pf_live = True
+        if ins.address in local_labels:
+            flags_live = True
+            pf_live = True
+    return modes
+
+
+def _apply_flag_mode(lines: List[str], mode: str) -> List[str]:
+    if mode == "full":
+        return lines
+    out: List[str] = []
+    for l in lines:
+        if _FLAG_UPDATE_RE.search(l):
+            if mode == "none":
+                continue
+            l = _FLAG_UPDATE_RE.sub(r"ctx->update_flags_\1_nopf(", l)
+        out.append(l)
+    return out
 
 
 def build_va_reader(pe: "pefile.PE"):
