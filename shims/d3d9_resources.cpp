@@ -133,6 +133,7 @@ FormatInfo format_info(uint32_t format) noexcept {
         case 80:   // D16
         case 81:   // L16
         case 111:  // R16F
+        case 0x36314644u:  // 'DF16'
             return {2, 1, 1};
         // 3 bytes per pixel
         case 20:  // R8G8B8
@@ -171,6 +172,8 @@ FormatInfo format_info(uint32_t format) noexcept {
         case 112:          // G16R16F
         case 114:          // R32F
         case 0x5A544E49u:  // 'INTZ'
+        case 0x34324644u:  // 'DF24'
+        case 0x5A574152u:  // 'RAWZ'
             return {4, 1, 1};
         default:
             break;
