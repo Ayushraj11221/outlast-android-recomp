@@ -109,6 +109,9 @@ jobs:
           fi
 
       - name: Run full binary lift (127,889 functions, shard-size 200)
+        env:
+          OUTLAST_FAST_STACK: "1"
+          OUTLAST_FAST_RODATA: "1"
         run: |
           python3 lifter/pe_lifter.py \
             --pe binaries/OLGame.exe \
