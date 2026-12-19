@@ -175,6 +175,74 @@ struct alignas(64) CPUContext {
         of = static_cast<uint8_t>((((a ^ 1ULL) & (a ^ res)) >> shift) & 1U);
         pf = calc_pf(res);
     }
+
+    // No-parity variants used when PF is provably dead in the current basic block.
+    inline void update_flags_sub_nopf(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; b &= mask; res &= mask;
+        cf = (a < b) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_add_nopf(uint64_t a, uint64_t b, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; b &= mask; res &= mask;
+        cf = (res < a) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_logic_nopf(uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        res &= mask;
+        cf = 0; of = 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+    }
+
+    inline void update_flags_inc_nopf(uint64_t a, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; res &= mask;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ 1ULL)) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_dec_nopf(uint64_t a, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; res &= mask;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ 1ULL) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_adc_nopf(uint64_t a, uint64_t b, uint64_t c, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; b &= mask; res &= mask;
+        cf = (c ? (res <= a) : (res < a)) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((~(a ^ b)) & (a ^ res)) >> shift) & 1U);
+    }
+
+    inline void update_flags_sbb_nopf(uint64_t a, uint64_t b, uint64_t c, uint64_t res, unsigned bits) noexcept {
+        const uint64_t mask = width_mask(bits);
+        const unsigned shift = bits - 1U;
+        a &= mask; b &= mask; res &= mask;
+        cf = (c ? (a <= b) : (a < b)) ? 1 : 0;
+        zf = (res == 0) ? 1 : 0;
+        sf = static_cast<uint8_t>((res >> shift) & 1U);
+        of = static_cast<uint8_t>((((a ^ b) & (a ^ res)) >> shift) & 1U);
+    }
 };
 
 // Flat virtual memory base mapping OLGame.exe sections starting at OL_IMAGE_BASE (0x140000000).
@@ -209,8 +277,9 @@ inline void shutdown_virtual_memory() noexcept {
 // Addresses within [OL_IMAGE_BASE, OL_IMAGE_BASE + g_mem_span) map into g_mem_base;
 // native heap/stack/shim pointers pass through directly.
 inline uint8_t* mem_translate(uint64_t va) noexcept {
-    if (__builtin_expect(va >= OL_IMAGE_BASE && va < OL_IMAGE_BASE + g_mem_span, 1)) {
-        return g_mem_base + (va - OL_IMAGE_BASE);
+    const uint64_t off = va - OL_IMAGE_BASE;
+    if (__builtin_expect(off < g_mem_span, 1)) {
+        return g_mem_base + off;
     }
     if (__builtin_expect(va < 0x2000ULL, 0)) {
         uint8_t* teb = (g_tls_teb_base != nullptr) ? g_tls_teb_base : g_teb_base;
@@ -219,6 +288,20 @@ inline uint8_t* mem_translate(uint64_t va) noexcept {
         }
     }
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+}
+
+// Fast direct accessors for thread-local stack memory ([rsp+disp]):
+// native stack pointers never require mem_translate or TSO acquire/release barriers.
+template <typename T>
+inline T stack_read(uint64_t va) noexcept {
+    T val{};
+    std::memcpy(&val, reinterpret_cast<const void*>(static_cast<uintptr_t>(va)), sizeof(T));
+    return val;
+}
+
+template <typename T>
+inline void stack_write(uint64_t va, const T& val) noexcept {
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), &val, sizeof(T));
 }
 
 // x86 is TSO (stores/loads are not reordered with their own kind); ARM64 is weakly
@@ -311,20 +394,17 @@ public:
     }
 
     inline LiftedFunc lookup(uint64_t va) const noexcept {
-        if (va == 0) {
+        if (__builtin_expect(va == 0, 0)) {
             return nullptr;
         }
-        size_t idx = hash_va(va) & kIndexMask;
-        for (size_t probe = 0; probe < kTableCapacity; ++probe) {
-            const Slot& s = slots_[(idx + probe) & kIndexMask];
-            if (s.va == va) {
-                return s.fn;
-            }
-            if (s.va == 0) {
-                return nullptr;
-            }
+        static constexpr size_t kL1Cap = 1024;
+        static constexpr size_t kL1Mask = kL1Cap - 1;
+        thread_local Slot t_l1[kL1Cap]{};
+        Slot& c = t_l1[((va >> 2) ^ (va >> 12)) & kL1Mask];
+        if (__builtin_expect(c.va == va, 1)) {
+            return c.fn;
         }
-        return nullptr;
+        return lookup_slow(va, c);
     }
 
     // Not noexcept: with --eh a called lifted function may throw GuestException.
@@ -337,6 +417,21 @@ public:
     }
 
 private:
+    __attribute__((noinline)) LiftedFunc lookup_slow(uint64_t va, Slot& l1) const noexcept {
+        size_t idx = hash_va(va) & kIndexMask;
+        for (size_t probe = 0; probe < kTableCapacity; ++probe) {
+            const Slot& s = slots_[(idx + probe) & kIndexMask];
+            if (s.va == va) {
+                l1 = s;
+                return s.fn;
+            }
+            if (s.va == 0) {
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
     static inline size_t hash_va(uint64_t x) noexcept {
         x ^= x >> 33;
         x *= 0xff51afd7ed558ccdULL;
@@ -368,10 +463,7 @@ inline void x86_lock_release() noexcept { g_x86_lock.clear(std::memory_order_rel
 bool probe_hit(uint64_t addr) noexcept;
 void probe(uint64_t addr, CPUContext* ctx, std::initializer_list<uint64_t> mem_addrs) noexcept;
 
-inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
-    if (g_func_table.dispatch(target_va, ctx)) {
-        return true;
-    }
+__attribute__((noinline)) inline bool dispatch_indirect_call_miss(uint64_t target_va, CPUContext* ctx) {
     if (outlast_report_dispatch_miss) {
         outlast_report_dispatch_miss(target_va,
                                      (ctx != nullptr && ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp) : 0ULL,
@@ -382,6 +474,13 @@ inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
         ctx->rsp += 8;
     }
     return false;
+}
+
+inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
+    if (__builtin_expect(g_func_table.dispatch(target_va, ctx), 1)) {
+        return true;
+    }
+    return dispatch_indirect_call_miss(target_va, ctx);
 }
 
 }  // namespace outlast
