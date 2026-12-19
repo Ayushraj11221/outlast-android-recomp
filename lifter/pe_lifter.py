@@ -1560,6 +1560,8 @@ def _compute_flag_modes(insns, local_labels, cases) -> List[str]:
             if mnem in _FLAG_READ_PARITY:
                 flags_live = True
                 pf_live = True
+            if mnem in ("cmc", "adcx", "adox") or mnem.startswith("fcmov"):
+                flags_live = True  # these read CF (and OF) without being in the lists above
         if ins.address in local_labels:
             flags_live = True
             pf_live = True
@@ -1572,7 +1574,13 @@ def _apply_flag_mode(lines: List[str], mode: str) -> List[str]:
     out: List[str] = []
     for l in lines:
         if _FLAG_UPDATE_RE.search(l):
-            if mode == "none":
+            # repe/repne scas/cmps update ZF and then read it in the same loop line to decide when to
+            # stop, so that update must never be dropped (only its parity part may be).
+            reads_flags_itself = re.search(r"ctx->(zf|cf|sf|of|pf)\b", l) is not None
+            if mode == "none" and not reads_flags_itself:
+                continue
+            if "ctx->pf" in l:
+                out.append(l)
                 continue
             l = _FLAG_UPDATE_RE.sub(r"ctx->update_flags_\1_nopf(", l)
         out.append(l)
