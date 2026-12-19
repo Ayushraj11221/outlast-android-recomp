@@ -397,14 +397,7 @@ public:
         if (__builtin_expect(va == 0, 0)) {
             return nullptr;
         }
-        static constexpr size_t kL1Cap = 1024;
-        static constexpr size_t kL1Mask = kL1Cap - 1;
-        thread_local Slot t_l1[kL1Cap]{};
-        Slot& c = t_l1[((va >> 2) ^ (va >> 12)) & kL1Mask];
-        if (__builtin_expect(c.va == va, 1)) {
-            return c.fn;
-        }
-        return lookup_slow(va, c);
+        return lookup_slow(va);
     }
 
     // Not noexcept: with --eh a called lifted function may throw GuestException.
@@ -417,12 +410,11 @@ public:
     }
 
 private:
-    __attribute__((noinline)) LiftedFunc lookup_slow(uint64_t va, Slot& l1) const noexcept {
+    __attribute__((noinline)) LiftedFunc lookup_slow(uint64_t va) const noexcept {
         size_t idx = hash_va(va) & kIndexMask;
         for (size_t probe = 0; probe < kTableCapacity; ++probe) {
             const Slot& s = slots_[(idx + probe) & kIndexMask];
             if (s.va == va) {
-                l1 = s;
                 return s.fn;
             }
             if (s.va == 0) {

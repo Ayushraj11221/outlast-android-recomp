@@ -183,7 +183,14 @@ def format_mem_ea(insn, op) -> str:
     return " + ".join(parts) if parts else "0ULL"
 
 
+# Experimental lifter optimisations: OFF by default (they broke boot in 39ec293).
+_FAST_STACK = os.environ.get("OUTLAST_FAST_STACK") == "1"
+_FAST_FLAGS = os.environ.get("OUTLAST_FAST_FLAGS") == "1"
+
+
 def is_stack_mem(insn, op) -> bool:
+    if not _FAST_STACK:
+        return False
     if op.type != X86_OP_MEM:
         return False
     mem = op.mem
@@ -1480,7 +1487,8 @@ def lift_function(
                 lines.append("      } }")
                 continue
         lifted = lift_instruction(i, func_lo, func_end, known_funcs, local_labels)
-        lifted = _apply_flag_mode(lifted, flag_modes[_idx])
+        if _FAST_FLAGS:
+            lifted = _apply_flag_mode(lifted, flag_modes[_idx])
         if len(i.bytes) and 0xF0 in bytes(i.bytes[:4]) and i.mnemonic not in ("jmp", "call", "ret"):
             # LOCK prefix: serialise through one global spinlock (labels stay outside the lock)
             lbl = [l for l in lifted if l.endswith(":") and l.startswith("L_")]
