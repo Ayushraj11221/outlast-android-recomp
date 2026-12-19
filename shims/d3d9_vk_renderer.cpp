@@ -1029,6 +1029,15 @@ struct Renderer {
         std::memset(zero_buf.map, 0, 256);
         default_sampler = get_sampler(d3d9rec::SamplerRecord{3, 3, 3, 2, 2, 2, 1});
         if (!make_dummies()) return fail("dummies");
+        {   // which D3D9 vertex element types the GPU can really fetch (USCALED/SSCALED are optional in Vulkan)
+            std::string bad;
+            for (uint32_t t = 0; t <= 16; ++t) {
+                VkFormatProperties p{};
+                vkGetPhysicalDeviceFormatProperties(phys, decl_format(t), &p);
+                if ((p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0) bad += " type" + std::to_string(t);
+            }
+            logf("vertex formats NOT supported for fetch:%s", bad.empty() ? " none" : bad.c_str());
+        }
         ready = true;
         logf("renderer ready (ring=%lluMB, uboAlign=%llu)", (unsigned long long)(kRingSize >> 20),
              (unsigned long long)ubo_align);
@@ -2077,7 +2086,16 @@ struct Renderer {
                 o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
             }
             logf("%s", line);
-            if (color->w == 1920 && color->d3d_format == 113 && rt_draws[color] <= 8) {
+            bool sg_log = false;
+            if (color->w == 1920 && color->d3d_format == 113) {
+                // first 3 draws of every distinct vertex shader per traced frame (cap 60 lines)
+                static std::unordered_map<uint32_t, int> sg_seen;
+                static uint64_t sg_frame = ~0ull;
+                static int sg_total = 0;
+                if (sg_frame != frame_no) { sg_seen.clear(); sg_total = 0; sg_frame = frame_no; }
+                if (sg_total < 60 && ++sg_seen[static_cast<uint32_t>(rec.vertex_shader_hash)] <= 3) { sg_log = true; ++sg_total; }
+            }
+            if (sg_log) {
                 // scene geometry probe: decl, raw vertices, VS constants, viewport
                 char lg[1500];
                 int w5 = std::snprintf(lg, sizeof(lg), "  scenegeo vs=%08x ps=%08x kind=%u prim=%u cnt=%u baseV=%d minV=%u numV=%u startI=%u vp=%d,%d %dx%d decl:",

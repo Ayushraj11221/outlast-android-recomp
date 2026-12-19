@@ -1738,6 +1738,19 @@ static std::string sym_of(uint64_t a) {
     }
     return b;
 }
+// Profiler naming: lifted/shim symbols by name, unresolved addresses grouped by library (or "anon") so
+// driver code without symbols collapses into one line instead of thousands of 1-sample addresses.
+static std::string prof_name(uint64_t a) {
+    Dl_info di{};
+    if (a > 1 && ::dladdr(reinterpret_cast<void*>(a), &di)) {
+        if (di.dli_sname) return di.dli_sname;
+        if (di.dli_fname) {
+            const char* b = std::strrchr(di.dli_fname, '/');
+            return std::string("[lib ") + (b ? b + 1 : di.dli_fname) + "]";
+        }
+    }
+    return "[anon]";
+}
 extern "C" void outlast_sample_thread_pcs() noexcept {
     struct sigaction sa{};
     sa.sa_sigaction = sample_sig;
@@ -1809,14 +1822,19 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
                     std::this_thread::sleep_for(std::chrono::microseconds(100));
                 const uint64_t pc = g_samp_pc.load(std::memory_order_acquire);
                 if (pc == 0) continue;
-                std::string name = sym_of(pc);
-                const size_t plus = name.find('+');
-                if (plus != std::string::npos) name.resize(plus);
+                std::string name = prof_name(pc);
                 const size_t sub = name.find("sub_");
                 if (sub != std::string::npos && name.size() >= sub + 20) name = name.substr(sub, 20);
                 if (name == "syscall" || name == "nanosleep" || name.find("futex") != std::string::npos) {
                     const char* api = g_samp_api.load(std::memory_order_relaxed);
                     name += std::string(" api=") + (api ? api : "?");
+                }
+                {   // per-thread category totals: lifted game code / our shims+renderer / libraries / anon
+                    const char* cat = (name.compare(0, 7, "syscall") == 0 || name.compare(0, 9, "nanosleep") == 0) ? "waiting"
+                                      : (name.compare(0, 4, "sub_") == 0) ? "lifted"
+                                      : (name.find("outlast") != std::string::npos || name.find("d3d9") != std::string::npos) ? "shim"
+                                      : (name[0] == '[') ? name.c_str() : "libc/other";
+                    ++hist["t" + std::to_string(t.first) + " CATEGORY " + cat];
                 }
                 ++hist["t" + std::to_string(t.first) + " " + name];
                 ++total;
