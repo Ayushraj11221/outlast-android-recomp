@@ -275,7 +275,7 @@ struct LookupCacheEntry {
     Resource* r = nullptr;
     uint64_t epoch = 0;
 };
-thread_local LookupCacheEntry g_lookup_cache[64];
+thread_local LookupCacheEntry g_lookup_cache[1024];
 
 const Vtable* vtable_for(VtKind kind) noexcept;
 
@@ -303,7 +303,7 @@ Resource* find(uint64_t va) noexcept {
         return nullptr;
     }
     const uint64_t epoch = g_registry_epoch.load(std::memory_order_acquire);
-    LookupCacheEntry& ce = g_lookup_cache[(va >> 4) & 63];
+    LookupCacheEntry& ce = g_lookup_cache[((va >> 4) ^ (va >> 14)) & 1023];
     if (ce.va == va && ce.epoch == epoch) {
         return ce.r;
     }
