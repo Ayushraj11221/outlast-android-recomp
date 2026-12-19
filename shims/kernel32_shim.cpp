@@ -1796,11 +1796,22 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
         const auto t0 = std::chrono::steady_clock::now();
         auto last_dump = t0;
         auto dump = [&](const char* tag) {
-            std::vector<std::pair<std::string, uint64_t>> v(hist.begin(), hist.end());
+            // Idle threads would fill the whole top list: fold every waiting sample into one total and
+            // print only the interesting (running) entries.
+            uint64_t waiting = 0;
+            std::vector<std::pair<std::string, uint64_t>> v;
+            for (auto& kv : hist) {
+                const bool is_wait = kv.first.find("syscall") != std::string::npos ||
+                                     kv.first.find("nanosleep") != std::string::npos ||
+                                     kv.first.find("CATEGORY waiting") != std::string::npos;
+                if (kv.first.find("CATEGORY waiting") != std::string::npos) waiting += kv.second;
+                if (!is_wait) v.push_back(kv);
+            }
             std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second > y.second; });
             const auto el = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
             std::string line = std::string(tag) + " t=" + std::to_string(el) + "s samples=" + std::to_string(total);
             trace_shim_msg("PROFILE", line);
+            trace_shim_msg("PROFILE", "all threads waiting/sleeping: " + std::to_string(waiting * 1000 / std::max<uint64_t>(total, 1)) + "/1000");
             for (size_t i = 0; i < v.size() && i < 34; ++i) {
                 trace_shim_msg("PROFILE", std::to_string(v[i].second * 1000 / std::max<uint64_t>(total, 1)) + "/1000 " + v[i].first);
             }
