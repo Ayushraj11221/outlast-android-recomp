@@ -186,12 +186,68 @@ def format_mem_ea(insn, op) -> str:
 # Experimental lifter optimisations: OFF by default (they broke boot in 39ec293).
 _FAST_STACK = os.environ.get("OUTLAST_FAST_STACK") == "1"
 _FAST_FLAGS = os.environ.get("OUTLAST_FAST_FLAGS") == "1"
+_FAST_RODATA = os.environ.get("OUTLAST_FAST_RODATA") == "1"
+
+# Read-only PE section ranges (start_va, end_va) populated by collect_ro_ranges().
+_RO_RANGES: List[Tuple[int, int]] = []
+_IMAGE_BASE: int = 0x140000000
+
+
+def collect_ro_ranges(pe: "pefile.PE") -> List[Tuple[int, int]]:
+    """Collect read-only PE section ranges (IMAGE_SCN_MEM_WRITE == 0), excluding the IAT."""
+    global _RO_RANGES, _IMAGE_BASE
+    base = pe.OPTIONAL_HEADER.ImageBase
+    _IMAGE_BASE = base
+    image_scn_mem_write = 0x80000000
+    # Exclude IAT directory (index 12) so patched import slots are never treated as immutable.
+    iat_lo = iat_hi = 0
+    if len(pe.OPTIONAL_HEADER.DATA_DIRECTORY) > 12:
+        iat = pe.OPTIONAL_HEADER.DATA_DIRECTORY[12]
+        if iat.VirtualAddress and iat.Size:
+            iat_lo = base + iat.VirtualAddress
+            iat_hi = iat_lo + iat.Size
+    ranges: List[Tuple[int, int]] = []
+    for s in pe.sections:
+        if (s.Characteristics & image_scn_mem_write) != 0:
+            continue
+        name = s.Name.rstrip(b"\0")
+        if name not in (b".text", b".rdata"):
+            continue
+        lo = base + s.VirtualAddress
+        hi = lo + s.Misc_VirtualSize
+        if iat_lo < hi and iat_hi > lo:
+            if lo < iat_lo:
+                ranges.append((lo, iat_lo))
+            if iat_hi < hi:
+                ranges.append((iat_hi, hi))
+        else:
+            ranges.append((lo, hi))
+    _RO_RANGES = ranges
+    return ranges
+
+
+def rodata_img_offset(insn, op) -> Optional[int]:
+    """Return constant offset from g_mem_base if op is a RIP-relative read from a RO PE section."""
+    if not _FAST_RODATA or not _RO_RANGES or op.type != X86_OP_MEM:
+        return None
+    mem = op.mem
+    if mem.segment != 0 or mem.base != X86_REG_RIP or mem.index != 0:
+        return None
+    sz = op.size if op.size in (1, 2, 4, 8, 16) else 8
+    target = insn.address + insn.size + mem.disp
+    end = target + sz
+    for lo, hi in _RO_RANGES:
+        if lo <= target and end <= hi:
+            return target - _IMAGE_BASE
+    return None
 
 
 def is_stack_mem(insn, op) -> bool:
     if not _FAST_STACK:
         return False
     if op.type != X86_OP_MEM:
+        return False
+    if insn.bytes and 0xF0 in bytes(insn.bytes[:4]):
         return False
     mem = op.mem
     if mem.segment != 0 or mem.index != 0 or mem.base == 0:
@@ -210,6 +266,9 @@ def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
         return f"0x{val:x}ULL"
     if op.type == X86_OP_MEM:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
+        ro_off = rodata_img_offset(insn, op)
+        if ro_off is not None:
+            return f"outlast::mem_read_img_ro<{ctype}>(0x{ro_off:x}ULL)"
         ea = format_mem_ea(insn, op)
         if is_stack_mem(insn, op):
             return f"outlast::stack_read<{ctype}>({ea})"
@@ -1673,6 +1732,9 @@ def run_lifter(
 
     pe = pefile.PE(pe_path, fast_load=True)
     read_va = build_va_reader(pe)
+    collect_ro_ranges(pe)
+    if _FAST_RODATA:
+        print(f"OUTLAST_FAST_RODATA=1: {len(_RO_RANGES)} read-only section ranges")
 
     raw_funcs = symbols.get("functions", [])
     parsed_funcs: List[Tuple[int, int]] = []

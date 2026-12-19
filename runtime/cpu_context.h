@@ -304,6 +304,27 @@ inline void stack_write(uint64_t va, const T& val) noexcept {
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), &val, sizeof(T));
 }
 
+// Fast direct loader for compile-time-proven read-only PE sections (.text, .rdata):
+// constant offset within g_mem_base, immutable after image load, so no mem_translate
+// range check, no alignment branch, and no acquire barrier are needed.
+template <typename T>
+inline T mem_read_img_ro(uint64_t img_offset) noexcept {
+    T val{};
+    std::memcpy(&val, g_mem_base + img_offset, sizeof(T));
+    return val;
+}
+
+// Optional full memory barrier for experimental OUTLAST_TSO=0 + OUTLAST_TSO_SYNC_FENCE=1 testing.
+#ifndef OUTLAST_TSO_SYNC_FENCE
+#define OUTLAST_TSO_SYNC_FENCE 0
+#endif
+
+inline void tso_sync_fence() noexcept {
+#if OUTLAST_TSO_SYNC_FENCE
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
 // x86 is TSO (stores/loads are not reordered with their own kind); ARM64 is weakly
 // ordered. UE3's lock-free queues rely on TSO, so guest data accesses use acquire loads
 // and release stores when naturally aligned (x86 guarantees atomicity there too).
