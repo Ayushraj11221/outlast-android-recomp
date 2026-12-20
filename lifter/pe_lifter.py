@@ -187,15 +187,21 @@ def format_mem_ea(insn, op) -> str:
 _FAST_STACK = os.environ.get("OUTLAST_FAST_STACK") == "1"
 _FAST_FLAGS = os.environ.get("OUTLAST_FAST_FLAGS") == "1"
 _FAST_RODATA = os.environ.get("OUTLAST_FAST_RODATA") == "1"
+_FAST_TSO = os.environ.get("OUTLAST_FAST_TSO") == "1"
+_LOCAL_REGS = os.environ.get("OUTLAST_LOCAL_REGS") == "1"
 
 # Read-only PE section ranges (start_va, end_va) populated by collect_ro_ranges().
 _RO_RANGES: List[Tuple[int, int]] = []
+# Mapped PE image section ranges (start_va, end_va) for compile-time aligned RIP-relative globals.
+_IMG_RW_RANGES: List[Tuple[int, int]] = []
 _IMAGE_BASE: int = 0x140000000
+_CUR_INSN_PLAIN_MEM: bool = False
 
 
 def collect_ro_ranges(pe: "pefile.PE") -> List[Tuple[int, int]]:
-    """Collect read-only PE section ranges (IMAGE_SCN_MEM_WRITE == 0), excluding the IAT."""
-    global _RO_RANGES, _IMAGE_BASE
+    """Collect read-only PE section ranges (IMAGE_SCN_MEM_WRITE == 0), excluding the IAT,
+    plus writable PE section ranges for compile-time-aligned RIP-relative global access."""
+    global _RO_RANGES, _IMG_RW_RANGES, _IMAGE_BASE
     base = pe.OPTIONAL_HEADER.ImageBase
     _IMAGE_BASE = base
     image_scn_mem_write = 0x80000000
@@ -207,14 +213,16 @@ def collect_ro_ranges(pe: "pefile.PE") -> List[Tuple[int, int]]:
             iat_lo = base + iat.VirtualAddress
             iat_hi = iat_lo + iat.Size
     ranges: List[Tuple[int, int]] = []
+    rw_ranges: List[Tuple[int, int]] = []
     for s in pe.sections:
-        if (s.Characteristics & image_scn_mem_write) != 0:
-            continue
         name = s.Name.rstrip(b"\0")
-        if name not in (b".text", b".rdata"):
-            continue
         lo = base + s.VirtualAddress
         hi = lo + s.Misc_VirtualSize
+        if (s.Characteristics & image_scn_mem_write) != 0:
+            rw_ranges.append((lo, hi))
+            continue
+        if name not in (b".text", b".rdata"):
+            continue
         if iat_lo < hi and iat_hi > lo:
             if lo < iat_lo:
                 ranges.append((lo, iat_lo))
@@ -223,7 +231,29 @@ def collect_ro_ranges(pe: "pefile.PE") -> List[Tuple[int, int]]:
         else:
             ranges.append((lo, hi))
     _RO_RANGES = ranges
+    _IMG_RW_RANGES = rw_ranges
     return ranges
+
+
+def img_rw_aligned_offset(insn, op) -> Optional[int]:
+    """Return constant offset from g_mem_base if op is a naturally aligned RIP-relative
+    access inside a writable PE section (.data/.bss) within the mapped image span."""
+    if not _FAST_RODATA or not _IMG_RW_RANGES or op.type != X86_OP_MEM:
+        return None
+    mem = op.mem
+    if mem.segment != 0 or mem.base != X86_REG_RIP or mem.index != 0:
+        return None
+    sz = op.size if op.size in (1, 2, 4, 8) else 0
+    if sz == 0:
+        return None
+    target = insn.address + insn.size + mem.disp
+    if (target & (sz - 1)) != 0:
+        return None
+    end = target + sz
+    for lo, hi in _IMG_RW_RANGES:
+        if lo <= target and end <= hi:
+            return target - _IMAGE_BASE
+    return None
 
 
 def rodata_img_offset(insn, op) -> Optional[int]:
@@ -242,12 +272,19 @@ def rodata_img_offset(insn, op) -> Optional[int]:
     return None
 
 
+def _has_lock_prefix(insn) -> bool:
+    """True iff instruction actually has an x86 LOCK prefix (0xF0).
+    Uses Capstone's decoded prefix[0] instead of scanning raw bytes[:4],
+    which falsely matched ModR/M/disp byte 0xF0 (e.g. cmp esi, eax = 3b f0)."""
+    return (len(insn.prefix) > 0 and insn.prefix[0] == 0xF0) or insn.mnemonic.startswith("lock ")
+
+
 def is_stack_mem(insn, op) -> bool:
     if not _FAST_STACK:
         return False
     if op.type != X86_OP_MEM:
         return False
-    if insn.bytes and 0xF0 in bytes(insn.bytes[:4]):
+    if _has_lock_prefix(insn):
         return False
     mem = op.mem
     if mem.segment != 0 or mem.index != 0 or mem.base == 0:
@@ -269,9 +306,14 @@ def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
         ro_off = rodata_img_offset(insn, op)
         if ro_off is not None:
             return f"outlast::mem_read_img_ro<{ctype}>(0x{ro_off:x}ULL)"
+        rw_off = img_rw_aligned_offset(insn, op)
+        if rw_off is not None:
+            return f"outlast::mem_read_img_rw_aligned<{ctype}>(0x{rw_off:x}ULL)"
         ea = format_mem_ea(insn, op)
         if is_stack_mem(insn, op):
             return f"outlast::stack_read<{ctype}>({ea})"
+        if _CUR_INSN_PLAIN_MEM:
+            return f"outlast::mem_read_plain<{ctype}>({ea})"
         return f"outlast::mem_read<{ctype}>({ea})"
     return None
 
@@ -281,9 +323,14 @@ def write_op(insn, op, expr: str) -> Optional[str]:
         return write_reg(insn.reg_name(op.reg), expr)
     if op.type == X86_OP_MEM:
         ctype = SIZE_TO_CTYPE.get(op.size, "uint64_t")
+        rw_off = img_rw_aligned_offset(insn, op)
+        if rw_off is not None:
+            return f"outlast::mem_write_img_rw_aligned<{ctype}>(0x{rw_off:x}ULL, static_cast<{ctype}>({expr}));"
         ea = format_mem_ea(insn, op)
         if is_stack_mem(insn, op):
             return f"outlast::stack_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
+        if _CUR_INSN_PLAIN_MEM:
+            return f"outlast::mem_write_plain<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
         return f"outlast::mem_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
     return None
 
@@ -784,11 +831,13 @@ def lift_instruction(
     if mnem == "push" and len(ops) == 1:
         val = read_op(insn, ops[0], 8)
         if val is not None:
-            out.append(f"    {{ const uint64_t _pv = static_cast<uint64_t>({val}); ctx->rsp -= 8; outlast::mem_write_plain<uint64_t>(ctx->rsp, _pv); }}")
+            wr_fn = "stack_write" if _FAST_STACK else "mem_write_plain"
+            out.append(f"    {{ const uint64_t _pv = static_cast<uint64_t>({val}); ctx->rsp -= 8; outlast::{wr_fn}<uint64_t>(ctx->rsp, _pv); }}")
             return out
 
     if mnem == "pop" and len(ops) == 1:
-        dst = write_op(insn, ops[0], "outlast::mem_read_plain<uint64_t>(ctx->rsp)")
+        rd_fn = "stack_read" if _FAST_STACK else "mem_read_plain"
+        dst = write_op(insn, ops[0], f"outlast::{rd_fn}<uint64_t>(ctx->rsp)")
         if dst is not None:
             out.append(f"    {dst}")
             if not (ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) == "rsp"):
@@ -1130,10 +1179,11 @@ def lift_instruction(
 
     if mnem == "call" and len(ops) == 1:
         ret_va = insn.address + insn.size
+        wr_fn = "stack_write" if _FAST_STACK else "mem_write_plain"
         if ops[0].type == X86_OP_IMM:
             target = ops[0].imm & 0xFFFFFFFFFFFFFFFF
             out.append("    ctx->rsp -= 8;")
-            out.append(f"    outlast::mem_write_plain<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL);")
+            out.append(f"    outlast::{wr_fn}<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL);")
             if target in known_funcs:
                 out.append(f"    {func_symbol(target)}(ctx);")
             else:
@@ -1141,7 +1191,7 @@ def lift_instruction(
             return out
         target_expr = read_op(insn, ops[0])
         if target_expr is not None:
-            out.append(f"    {{ const uint64_t _target = static_cast<uint64_t>({target_expr}); ctx->rsp -= 8; outlast::mem_write_plain<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL); outlast::dispatch_indirect_call(_target, ctx); }}")
+            out.append(f"    {{ const uint64_t _target = static_cast<uint64_t>({target_expr}); ctx->rsp -= 8; outlast::{wr_fn}<uint64_t>(ctx->rsp, 0x{ret_va:x}ULL); outlast::dispatch_indirect_call(_target, ctx); }}")
             return out
 
     if mnem == "jmp" and len(ops) == 1:
@@ -1459,6 +1509,154 @@ def load_probes() -> Dict[int, list]:
 PROBES: Dict[int, list] = load_probes()
 
 
+_SYNC_MNEMS = {"pause", "mfence", "sfence", "lfence", "cmpxchg", "cmpxchg16b", "xadd"}
+
+
+def _compute_sync_profile(insns, local_labels, cases) -> Tuple[bool, Set[int]]:
+    """Return (is_sync_func, spin_insn_addrs).
+    Mirrors project-biohazard-aot's compute_sync_profile: functions with LOCK/atomic/fence/
+    pause/XCHG-mem keep ordered TSO accesses; otherwise only tight self-looping spin-wait
+    blocks polling memory without stores/calls keep ordered accesses."""
+    for ins in insns:
+        mnem = ins.mnemonic
+        if _has_lock_prefix(ins):
+            return True, set()
+        if mnem in _SYNC_MNEMS:
+            return True, set()
+        if mnem == "xchg" and any(op.type == X86_OP_MEM for op in ins.operands):
+            return True, set()
+
+    # Detect small self-looping spin-wait blocks (<= 12 insns, backward branch, no store/call).
+    spin_addrs: Set[int] = set()
+    n = len(insns)
+    i = 0
+    while i < n:
+        # Block starts at index 0, local_labels, or right after a branch/ret.
+        blk: List = []
+        j = i
+        has_store_or_call = False
+        is_spin = False
+        while j < n:
+            ins = insns[j]
+            if j != i and ins.address in local_labels:
+                break
+            blk.append(ins)
+            mnem = ins.mnemonic
+            if len(blk) > 12 or ins.address in cases:
+                has_store_or_call = True
+                break
+            if mnem in ("call", "ret", "retn", "retf"):
+                has_store_or_call = True
+                break
+            if mnem == "jmp" or mnem in JCC_COND_MAP or mnem.startswith("loop"):
+                if len(ins.operands) == 1 and ins.operands[0].type == X86_OP_IMM:
+                    t = ins.operands[0].imm & 0xFFFFFFFFFFFFFFFF
+                    if blk[0].address <= t <= ins.address:
+                        is_spin = True
+                j += 1
+                break
+            if mnem not in ("cmp", "test", "bt") and len(ins.operands) >= 1 and ins.operands[0].type == X86_OP_MEM:
+                has_store_or_call = True
+            j += 1
+        if is_spin and not has_store_or_call:
+            for ins in blk:
+                spin_addrs.add(ins.address)
+        i = max(j, i + 1)
+    return False, spin_addrs
+
+
+_GPR_NAMES = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+              "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+_GPR_RE = re.compile(r"\bctx->(" + "|".join(_GPR_NAMES) + r")\b")
+_GPR_WRITE_RE = re.compile(r"\bctx->(" + "|".join(_GPR_NAMES) + r")\s*(?:=|\+=|-=|&=|\|=|\^=|\+\+|--)")
+_GPR_PRE_INCDEC_RE = re.compile(r"(?:\+\+|--)\s*ctx->(" + "|".join(_GPR_NAMES) + r")\b")
+_CALL_LINE_RE = re.compile(
+    r"\b(?:sub_[0-9a-f]{16}\s*\(|dispatch_indirect_call\s*\(|outlast::probe\s*\(|outlast_trace_assert_state\s*\(|outlast::eh_unknown_resume\s*\()"
+)
+
+
+def _apply_local_regs(lines: List[str]) -> List[str]:
+    """Promote guest GPRs to local uint64_t variables within a function, loading at entry
+    and flushing/reloading only at call/return/indirect-dispatch/probe boundaries."""
+    used: List[str] = []
+    used_set: Set[str] = set()
+    written_set: Set[str] = set()
+    for l in lines:
+        for m in _GPR_RE.finditer(l):
+            r = m.group(1)
+            if r not in used_set:
+                used_set.add(r)
+                used.append(r)
+        for m in _GPR_WRITE_RE.finditer(l):
+            written_set.add(m.group(1))
+        for m in _GPR_PRE_INCDEC_RE.finditer(l):
+            written_set.add(m.group(1))
+    if not used:
+        return lines
+
+    written = [r for r in used if r in written_set]
+    flush_stmt = " ".join(f"ctx->{r} = _r_{r};" for r in written)
+    reload_stmt = " ".join(f"_r_{r} = ctx->{r};" for r in used)
+    load_header = [f"    uint64_t _r_{r} = ctx->{r};" for r in used]
+
+    out: List[str] = [lines[0]] + load_header
+    for l in lines[1:-1]:
+        # Re-read inside rewritten line
+        rl = _GPR_RE.sub(r"_r_\1", l)
+        s = rl.strip()
+        is_call = _CALL_LINE_RE.search(l) is not None
+        is_ret = s == "return;"
+        is_cond_call = is_call and s.startswith("if (")
+        is_block_call = is_call and s.startswith("{ ") and s.endswith(" }")
+        is_default_case = is_call and s.startswith("default:")
+
+        if is_ret:
+            if flush_stmt:
+                out.append(f"    {flush_stmt}")
+            out.append(rl)
+        elif is_default_case:
+            # default: outlast::dispatch_indirect_call(_t, ctx); return;
+            rest = s[len("default:"):].strip()
+            out.append(f"      default: {{ {flush_stmt} {rest} }}")
+        elif is_cond_call:
+            # if (cond) { call(ctx); return; }
+            m = re.match(r"^(\s*if\s*\(.*\)\s*\{\s*)(.*?)(\s*\}\s*)$", rl)
+            if m:
+                out.append(f"{m.group(1)}{flush_stmt} {m.group(2)}{m.group(3)}")
+            else:
+                if flush_stmt:
+                    out.append(f"    {flush_stmt}")
+                out.append(rl)
+                if reload_stmt and "return;" not in s:
+                    out.append(f"    {reload_stmt}")
+        elif is_block_call:
+            # { const uint64_t _target = ...; _r_rsp -= 8; stack_write(...); dispatch_indirect_call(...); }
+            # Flush right before the call inside the block, reload right after.
+            m = re.search(r"(outlast::(?:dispatch_indirect_call|probe)\([^;]*;\s*|sub_[0-9a-f]{16}\([^;]*;\s*)", rl)
+            if m:
+                pre = rl[:m.start()]
+                call_part = m.group(1)
+                post = rl[m.end():]
+                after = f"{reload_stmt} " if (reload_stmt and "return;" not in rl) else ""
+                out.append(f"{pre}{flush_stmt} {call_part}{after}{post}")
+            else:
+                if flush_stmt:
+                    out.append(f"    {flush_stmt}")
+                out.append(rl)
+                if reload_stmt and "return;" not in s:
+                    out.append(f"    {reload_stmt}")
+        elif is_call:
+            if flush_stmt:
+                out.append(f"    {flush_stmt}")
+            out.append(rl)
+            if reload_stmt and "return;" not in s:
+                out.append(f"    {reload_stmt}")
+        else:
+            out.append(rl)
+    out.append(lines[-1])
+    return out
+
+
 def lift_function(
     md: "Cs",
     code: bytes,
@@ -1533,7 +1731,13 @@ def lift_function(
         lines.append("        return;")
         lines.append("    }")
     flag_modes = _compute_flag_modes(insns, local_labels, cases)
+    if _FAST_TSO:
+        is_sync_func, spin_addrs = _compute_sync_profile(insns, local_labels, cases)
+    else:
+        is_sync_func, spin_addrs = True, set()
+    global _CUR_INSN_PLAIN_MEM
     for _idx, i in enumerate(insns):
+        _CUR_INSN_PLAIN_MEM = (not is_sync_func) and (i.address not in spin_addrs)
         if i.address in cases:
             expr = read_op(i, i.operands[0])
             if expr is not None:
@@ -1548,7 +1752,7 @@ def lift_function(
         lifted = lift_instruction(i, func_lo, func_end, known_funcs, local_labels)
         if _FAST_FLAGS:
             lifted = _apply_flag_mode(lifted, flag_modes[_idx])
-        if len(i.bytes) and 0xF0 in bytes(i.bytes[:4]) and i.mnemonic not in ("jmp", "call", "ret"):
+        if _has_lock_prefix(i) and i.mnemonic not in ("jmp", "call", "ret"):
             # LOCK prefix: serialise through one global spinlock (labels stay outside the lock)
             lbl = [l for l in lifted if l.endswith(":") and l.startswith("L_")]
             rest = [l for l in lifted if l not in lbl]
@@ -1562,6 +1766,7 @@ def lift_function(
                 k += 1
             lifted = lifted[:k] + probe + lifted[k:]
         lines.extend(lifted)
+    _CUR_INSN_PLAIN_MEM = False
     if eh:
         cond = " || ".join(f"(_eh_e.catch_funclet_va == 0x{c['funclet']:x}ULL)" for c in eh)
         lines.append("    } catch (outlast::GuestException& _eh_e) {")
@@ -1573,6 +1778,8 @@ def lift_function(
         lines.append("    return;")
         lines.append("    }")
     lines.append("}")
+    if _LOCAL_REGS and not eh:
+        lines = _apply_local_regs(lines)
     return "\n".join(lines)
 
 
@@ -1801,7 +2008,7 @@ def run_lifter(
     with open(decls_path, "w", encoding="utf-8") as df:
         df.write("#pragma once\n#include \"../../runtime/cpu_context.h\"\n\n")
         for va, _ in parsed_funcs:
-            df.write(f"void {func_symbol(va)}(outlast::CPUContext* ctx);\n")
+            df.write(f"__attribute__((visibility(\"hidden\"))) void {func_symbol(va)}(outlast::CPUContext* ctx);\n")
 
     shard_count = 0
     for start in range(0, len(parsed_funcs), shard_size):

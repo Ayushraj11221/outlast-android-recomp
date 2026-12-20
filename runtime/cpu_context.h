@@ -62,6 +62,14 @@ struct alignas(64) CPUContext {
 
     XMMReg xmm[16]{};
 
+    // Per-context L1 direct-mapped indirect-call cache (no thread_local / emulated TLS).
+    struct CallCacheEntry {
+        uint64_t va = 0;
+        void (*fn)(CPUContext*) = nullptr;
+    };
+    static constexpr size_t kCallCacheSize = 256;  // 4 KiB, fits in L1D
+    CallCacheEntry call_cache[kCallCacheSize]{};
+
     inline void update_flags_sub64(uint64_t a, uint64_t b, uint64_t res) noexcept {
         cf = (a < b) ? 1 : 0;
         zf = (res == 0) ? 1 : 0;
@@ -273,6 +281,16 @@ inline void shutdown_virtual_memory() noexcept {
     }
 }
 
+// Out-of-line TEB lookup so thread_local g_tls_teb_base (__emutls_get_address on API 28)
+// is never inlined into hot memory translation paths or forcing caller-saved spills.
+__attribute__((noinline, cold)) inline uint8_t* mem_translate_teb_slow(uint64_t va) noexcept {
+    uint8_t* teb = (g_tls_teb_base != nullptr) ? g_tls_teb_base : g_teb_base;
+    if (teb != nullptr) {
+        return teb + va;
+    }
+    return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+}
+
 // Translates a guest virtual address into a host pointer.
 // Addresses within [OL_IMAGE_BASE, OL_IMAGE_BASE + g_mem_span) map into g_mem_base;
 // native heap/stack/shim pointers pass through directly.
@@ -282,10 +300,7 @@ inline uint8_t* mem_translate(uint64_t va) noexcept {
         return g_mem_base + off;
     }
     if (__builtin_expect(va < 0x2000ULL, 0)) {
-        uint8_t* teb = (g_tls_teb_base != nullptr) ? g_tls_teb_base : g_teb_base;
-        if (teb != nullptr) {
-            return teb + va;
-        }
+        return mem_translate_teb_slow(va);
     }
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
 }
@@ -312,6 +327,40 @@ inline T mem_read_img_ro(uint64_t img_offset) noexcept {
     T val{};
     std::memcpy(&val, g_mem_base + img_offset, sizeof(T));
     return val;
+}
+
+// Fast direct accessors for RIP-relative writable PE image globals (.data, .bss) whose
+// alignment is proven at compile time: skips mem_translate range check & runtime alignment branch.
+template <typename T>
+inline T mem_read_img_rw_aligned(uint64_t img_offset) noexcept {
+    uint8_t* p = g_mem_base + img_offset;
+#if OUTLAST_TSO
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        using U = typename tso_uint<sizeof(T)>::type;
+        const U u = __atomic_load_n(reinterpret_cast<const U*>(p), __ATOMIC_ACQUIRE);
+        T val{};
+        std::memcpy(&val, &u, sizeof(T));
+        return val;
+    }
+#endif
+    T val{};
+    std::memcpy(&val, p, sizeof(T));
+    return val;
+}
+
+template <typename T>
+inline void mem_write_img_rw_aligned(uint64_t img_offset, const T& val) noexcept {
+    uint8_t* p = g_mem_base + img_offset;
+#if OUTLAST_TSO
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        using U = typename tso_uint<sizeof(T)>::type;
+        U u;
+        std::memcpy(&u, &val, sizeof(T));
+        __atomic_store_n(reinterpret_cast<U*>(p), u, __ATOMIC_RELEASE);
+        return;
+    }
+#endif
+    std::memcpy(p, &val, sizeof(T));
 }
 
 // Optional full memory barrier for experimental OUTLAST_TSO=0 + OUTLAST_TSO_SYNC_FENCE=1 testing.
@@ -489,7 +538,29 @@ __attribute__((noinline)) inline bool dispatch_indirect_call_miss(uint64_t targe
     return false;
 }
 
+// Per-CPUContext L1 direct-mapped call cache (no thread_local / emulated TLS).
+#ifndef OUTLAST_CALL_CACHE
+#define OUTLAST_CALL_CACHE 1
+#endif
+
 inline bool dispatch_indirect_call(uint64_t target_va, CPUContext* ctx) {
+#if OUTLAST_CALL_CACHE
+    if (__builtin_expect(ctx != nullptr && target_va != 0, 1)) {
+        const size_t slot = ((target_va >> 4) ^ (target_va >> 12)) & (CPUContext::kCallCacheSize - 1);
+        auto& entry = ctx->call_cache[slot];
+        if (__builtin_expect(entry.va == target_va && entry.fn != nullptr, 1)) {
+            entry.fn(ctx);
+            return true;
+        }
+        if (LiftedFunc fn = g_func_table.lookup(target_va)) {
+            entry.va = target_va;
+            entry.fn = fn;
+            fn(ctx);
+            return true;
+        }
+        return dispatch_indirect_call_miss(target_va, ctx);
+    }
+#endif
     if (__builtin_expect(g_func_table.dispatch(target_va, ctx), 1)) {
         return true;
     }
