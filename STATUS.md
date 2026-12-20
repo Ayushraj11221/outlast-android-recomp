@@ -1,3 +1,18 @@
+# CURRENT STATE (updated 2026-12-20) - READ THIS FIRST
+
+Project: static recompilation of Outlast (UE3, x86-64 PE) to C++ for Android ARM64 (Snapdragon 7s Gen 3, Adreno 810). Goal: 60 fps.
+Pipeline: lifter/pe_lifter.py lifts OLGame.exe (~128k functions) to C++ shards, runtime/cpu_context.h is the CPU/memory model, shims/ reimplement Win32, CRT and D3D9 (recorded in d3d9_recorder.cpp, rendered with Vulkan in d3d9_vk_renderer.cpp, SM3->SPIR-V in sm3_spirv.cpp). CI builds the APK (.github/workflows/phase5-apk-build.yml); a lifter/ or cpu_context.h change forces a 30-40 min rebuild, shim-only changes take about 5 min.
+
+Done: black screen fixed (fill mode, viewport reset, cubemaps), fake fps counter removed, per-Win32-call bookkeeping gated behind /sdcard/Outlast/diag.txt, shards built -O2 with restrict ctx, TSO (acquire/release) emulation kept ON for correctness, D3D9 draw path caches (gemini-perf5), fast stack and read-only-section accesses enabled in CI (OUTLAST_FAST_STACK=1, OUTLAST_FAST_RODATA=1; they boot fine).
+Known bad/untested: OUTLAST_FAST_FLAGS=1 (dead flag elimination) and a thread_local L1 indirect-call cache (removed, emulated TLS on API 28 is slow) were in a build that crashed at boot (log w49); the real cause is not proven. Flags stay OFF until validated.
+
+Performance (logs /sdcard/Download/w48.txt, w51.txt): about 7 fps in heavy scenes (about 3500 draws per frame, about 136 ms per frame), 14-17 fps in light scenes. The render thread (t1021) is 98 percent busy, the main thread waits on it. About 35 ms per frame is our shim and Vulkan draw code, about 100 ms is flat lifted game code. GPU wait is about 2 ms, so it is not the GPU. The generated code is about 18 ARM instructions per x86 instruction; target 3-5.
+Remaining graphics bug: the picture is streaky and smeared, first bad render target not yet found (diag run needed).
+
+Rules: never touch or commit game files, keys or the /sdcard/Outlast folder (read only). Agents push only to named branches, never main. Logs are text only. Other notes: STUBS.md (stubbed Win32/CRT functions), HANDOFF.md, CLEANUP.md.
+
+---
+
 # Outlast Android Static Recompilation — Project Status
 
 ---
