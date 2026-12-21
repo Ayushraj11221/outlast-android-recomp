@@ -1,4 +1,4 @@
-name: Phase 5 - Full Recomp APK Build (FAST-D relaxed TSO call cache on)
+name: Phase 5 - Full Recomp APK Build (FAST-D everything on incl flag drop)
 
 on:
   workflow_dispatch:
@@ -75,6 +75,7 @@ jobs:
           OUTLAST_FAST_STACK: "1"
           OUTLAST_FAST_RODATA: "1"
           OUTLAST_FAST_TSO: "1"
+          OUTLAST_FAST_FLAGS: "1"
         run: |
           python3 lifter/pe_lifter.py \
             --pe binaries/OLGame.exe \
