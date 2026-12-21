@@ -1,4 +1,4 @@
-name: Phase 5 - Full Recomp APK Build (FAST)
+name: Phase 5 - Full Recomp APK Build (FAST-A: no flag drop)
 
 on:
   workflow_dispatch:
@@ -74,7 +74,6 @@ jobs:
         env:
           OUTLAST_FAST_STACK: "1"
           OUTLAST_FAST_RODATA: "1"
-          OUTLAST_FAST_FLAGS: "1"
           OUTLAST_FAST_TSO: "1"
         run: |
           python3 lifter/pe_lifter.py \
@@ -269,15 +268,15 @@ jobs:
         working-directory: android-shell
         run: gradle assembleDebug --no-daemon
 
-      - name: Package Outlast-Android-Recomp-FAST.apk
+      - name: Package Outlast-Android-Recomp-FASTA.apk
         run: |
           mkdir -p build/apk
-          cp android-shell/app/build/outputs/apk/debug/app-debug.apk build/apk/Outlast-Android-Recomp-FAST.apk
-          ls -lh build/apk/Outlast-Android-Recomp-FAST.apk
+          cp android-shell/app/build/outputs/apk/debug/app-debug.apk build/apk/Outlast-Android-Recomp-FASTA.apk
+          ls -lh build/apk/Outlast-Android-Recomp-FASTA.apk
 
-      - name: Upload Outlast-Android-Recomp-FAST.apk
+      - name: Upload Outlast-Android-Recomp-FASTA.apk
         uses: actions/upload-artifact@v4
         with:
-          name: Outlast-Android-Recomp-FAST.apk
-          path: build/apk/Outlast-Android-Recomp-FAST.apk
+          name: Outlast-Android-Recomp-FASTA.apk
+          path: build/apk/Outlast-Android-Recomp-FASTA.apk
           if-no-files-found: error
