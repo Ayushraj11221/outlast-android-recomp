@@ -1851,7 +1851,12 @@ def _apply_flag_mode(lines: List[str], mode: str) -> List[str]:
             # repe/repne scas/cmps update ZF and then read it in the same loop line to decide when to
             # stop, so that update must never be dropped (only its parity part may be).
             reads_flags_itself = re.search(r"ctx->(zf|cf|sf|of|pf)\b", l) is not None
-            if mode == "none" and not reads_flags_itself:
+            # Only a STANDALONE update statement may be deleted. Compound lines (e.g. xadd emits
+            # "{ ... store ...; ctx->update_flags_add(...); }" on one line) also do real work such as
+            # the memory write, so deleting them removed 75 of 175 lock xadd instructions (refcount
+            # corruption -> boot crash). For those only the parity part may be dropped.
+            standalone = re.fullmatch(r"\s*ctx->update_flags_\w+\([^;]*\);\s*", l) is not None
+            if mode == "none" and not reads_flags_itself and standalone:
                 continue
             if "ctx->pf" in l:
                 out.append(l)
