@@ -313,7 +313,7 @@ def read_op(insn, op, imm_size: Optional[int] = None) -> Optional[str]:
         if is_stack_mem(insn, op):
             return f"outlast::stack_read<{ctype}>({ea})"
         if _CUR_INSN_PLAIN_MEM:
-            return f"outlast::mem_read_plain<{ctype}>({ea})"
+            return f"outlast::mem_read_relaxed<{ctype}>({ea})"
         return f"outlast::mem_read<{ctype}>({ea})"
     return None
 
@@ -330,7 +330,7 @@ def write_op(insn, op, expr: str) -> Optional[str]:
         if is_stack_mem(insn, op):
             return f"outlast::stack_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
         if _CUR_INSN_PLAIN_MEM:
-            return f"outlast::mem_write_plain<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
+            return f"outlast::mem_write_relaxed<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
         return f"outlast::mem_write<{ctype}>({ea}, static_cast<{ctype}>({expr}));"
     return None
 

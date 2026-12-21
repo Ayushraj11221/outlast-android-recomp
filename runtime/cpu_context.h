@@ -401,6 +401,39 @@ inline void mem_write_plain(uint64_t va, const T& val) noexcept {
     std::memcpy(mem_translate(va), &val, sizeof(T));
 }
 
+// Relaxed accesses for FAST_TSO functions: no acquire/release barriers, but a relaxed atomic
+// load/store can never be hoisted out of a polling loop or merged by the compiler (plain memcpy
+// could, which turns a spin-wait on another thread's flag into an infinite loop).
+template <typename T>
+inline T mem_read_relaxed(uint64_t va) noexcept {
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        uint8_t* p = mem_translate(va);
+        if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
+            using U = typename tso_uint<sizeof(T)>::type;
+            const U u = __atomic_load_n(reinterpret_cast<const U*>(p), __ATOMIC_RELAXED);
+            T val{};
+            std::memcpy(&val, &u, sizeof(T));
+            return val;
+        }
+    }
+    return mem_read_plain<T>(va);
+}
+
+template <typename T>
+inline void mem_write_relaxed(uint64_t va, const T& val) noexcept {
+    if constexpr (sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8) {
+        uint8_t* p = mem_translate(va);
+        if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
+            using U = typename tso_uint<sizeof(T)>::type;
+            U u;
+            std::memcpy(&u, &val, sizeof(T));
+            __atomic_store_n(reinterpret_cast<U*>(p), u, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    mem_write_plain<T>(va, val);
+}
+
 template <typename T>
 inline T mem_read(uint64_t va) noexcept {
 #if OUTLAST_TSO
