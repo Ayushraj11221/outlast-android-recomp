@@ -1,4 +1,4 @@
-name: Phase 5 - Full Recomp APK Build (FAST-B: flag drop, no call cache)
+name: Phase 5 - Full Recomp APK Build (FAST-B flag drop no call cache)
 
 on:
   workflow_dispatch:
