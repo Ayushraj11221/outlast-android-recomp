@@ -1,4 +1,4 @@
-name: Phase 5 - Full Recomp APK Build (SAFE)
+name: Phase 5 - Full Recomp APK Build
 
 on:
   workflow_dispatch:
@@ -112,6 +112,7 @@ jobs:
         env:
           OUTLAST_FAST_STACK: "1"
           OUTLAST_FAST_RODATA: "1"
+          OUTLAST_FAST_TSO: "1"
         run: |
           python3 lifter/pe_lifter.py \
             --pe binaries/OLGame.exe \
