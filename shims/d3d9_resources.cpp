@@ -248,6 +248,7 @@ struct Resource {
     uint32_t priority = 0;
     uint32_t autogen = 2;      // D3DTEXF_LINEAR
     bool locked = false;
+    bool locked_readonly = false;
     std::atomic<uint32_t> dirty{0};
     std::atomic<uint32_t> cpu_gen{0};  // bumped by CPU writes to storage (re-upload hint)
     Resource* container = nullptr;
@@ -492,12 +493,14 @@ bool copy_rows(const Resource& src, uint64_t soff, uint64_t spitch, const Resour
 }
 
 uint32_t dirty_bump(Resource& r) noexcept {
-    r.cpu_gen.fetch_add(1, std::memory_order_relaxed);
     const uint32_t d = r.dirty.fetch_add(1, std::memory_order_relaxed) + 1;
     if (r.container != nullptr) {
-        // Surface shares texel memory with its texture: keep the texture in sync.
+        // Surface shares texel memory with its texture: use the container as the
+        // single cpu_gen source of truth so get_texture and get_target agree.
         r.container->cpu_gen.fetch_add(1, std::memory_order_relaxed);
         r.container->dirty.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        r.cpu_gen.fetch_add(1, std::memory_order_relaxed);
     }
     return d;
 }
@@ -899,6 +902,7 @@ void lock_rect_common(CPUContext* ctx, uint32_t face, uint32_t level, uint64_t r
     {
         std::lock_guard<std::mutex> lock(r->mtx);
         r->locked = true;
+        r->locked_readonly = (flags & 0x10u) != 0;  // D3DLOCK_READONLY
     }
     // D3DLOCKED_RECT = { INT Pitch; (4 pad); void* pBits } = 16 bytes.
     mem_write<int32_t>(rect_out + 0, static_cast<int32_t>(L.pitch));
@@ -931,11 +935,14 @@ void unlock_common(CPUContext* ctx, uint32_t level) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
+    bool readonly = false;
     {
         std::lock_guard<std::mutex> lock(r->mtx);
+        readonly = r->locked_readonly;
         r->locked = false;
+        r->locked_readonly = false;
     }
-    dirty_bump(*r);
+    if (!readonly) dirty_bump(*r);
     ctx->rax = kS_OK;
 }
 

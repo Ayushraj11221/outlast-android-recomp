@@ -750,20 +750,20 @@ struct Renderer {
 
     FormatMap map_format(uint32_t f) const {
         FormatMap m;
-        const VkComponentSwizzle I = VK_COMPONENT_SWIZZLE_IDENTITY, R = VK_COMPONENT_SWIZZLE_R,
-                                 G = VK_COMPONENT_SWIZZLE_G, ONE = VK_COMPONENT_SWIZZLE_ONE,
-                                 ZERO = VK_COMPONENT_SWIZZLE_ZERO;
+        const VkComponentSwizzle R = VK_COMPONENT_SWIZZLE_R, G = VK_COMPONENT_SWIZZLE_G,
+                                 ONE = VK_COMPONENT_SWIZZLE_ONE, ZERO = VK_COMPONENT_SWIZZLE_ZERO;
         switch (f) {
             case 21: m.fmt = VK_FORMAT_B8G8R8A8_UNORM; break;
             case 22: m.fmt = VK_FORMAT_B8G8R8A8_UNORM; m.swz.a = ONE; break;
-            case 32: case 33: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; break;  // 33 = X8B8G8R8
+            case 32: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; break;
+            case 33: m.fmt = VK_FORMAT_R8G8B8A8_UNORM; m.swz.a = ONE; break;  // X8B8G8R8
             case 23: m.fmt = VK_FORMAT_R5G6B5_UNORM_PACK16; break;
             case 25: m.fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16; break;
             case 24: m.fmt = VK_FORMAT_A1R5G5B5_UNORM_PACK16; m.swz.a = ONE; break;
-            case 26: m.fmt = VK_FORMAT_B4G4R4A4_UNORM_PACK16; m.swz = {G, R, I, I};
-                     // A4R4G4B4 packs as A|R|G|B high->low; B4G4R4A4 packs B|G|R|A, so remap:
-                     m.swz = {VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
-                              VK_COMPONENT_SWIZZLE_R};
+            case 26: m.fmt = VK_FORMAT_B4G4R4A4_UNORM_PACK16;
+                     // A4R4G4B4 packs A|R|G|B high->low; B4G4R4A4 packs B|G|R|A.
+                     // Vulkan (R,G,B,A) yields D3D (G,R,A,B), so remap back to (R,G,B,A):
+                     m.swz = {G, R, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B};
                      break;
             case 28: m.fmt = VK_FORMAT_R8_UNORM; m.swz = {ZERO, ZERO, ZERO, R}; break;
             case 50: m.fmt = VK_FORMAT_R8_UNORM; m.swz = {R, R, R, ONE}; break;
@@ -1349,12 +1349,13 @@ struct Renderer {
     // Decode one 4x4 block of DXT1/2/3/5 to 16 RGBA pixels (row-major).
     void decode_bc_block(const uint8_t* s, uint32_t d3dfmt, uint8_t px[16][4]) {
         const bool dxt1 = (d3dfmt == kFourccDxt1);
-        const uint16_t c0 = static_cast<uint16_t>(s[8] | (s[9] << 8));
-        const uint16_t c1 = static_cast<uint16_t>(s[10] | (s[11] << 8));
+        const uint8_t* c = dxt1 ? s : (s + 8);
+        const uint16_t c0 = static_cast<uint16_t>(c[0] | (c[1] << 8));
+        const uint16_t c1 = static_cast<uint16_t>(c[2] | (c[3] << 8));
         uint8_t pal[4][4];
         bc_palette(c0, c1, dxt1, pal);
-        const uint32_t bits = static_cast<uint32_t>(s[12]) | (static_cast<uint32_t>(s[13]) << 8) |
-                              (static_cast<uint32_t>(s[14]) << 16) | (static_cast<uint32_t>(s[15]) << 24);
+        const uint32_t bits = static_cast<uint32_t>(c[4]) | (static_cast<uint32_t>(c[5]) << 8) |
+                              (static_cast<uint32_t>(c[6]) << 16) | (static_cast<uint32_t>(c[7]) << 24);
         uint8_t alpha[16];
         if (d3dfmt == kFourccDxt5) {
             const uint8_t a0 = s[0], a1 = s[1];
@@ -1523,7 +1524,17 @@ struct Renderer {
             ife.im = imp;
         }
         GpuImage& im = *imp;
+        const bool is_rt_tex = (v.usage & 0x3) != 0;  // render target / depth stencil
+        const uint32_t want_d = isvol ? std::max(v.depth, 1u) : 1u;
+        uint32_t want_levels = v.levels ? v.levels : 1;
+        {
+            const uint32_t maxdim = std::max(v.width, std::max(v.height, want_d));
+            uint32_t full = 1;
+            while ((maxdim >> full) > 0) ++full;
+            want_levels = std::min(want_levels, full);
+        }
         const bool stale = im.img == VK_NULL_HANDLE || im.w != std::max(v.width, 1u) || im.h != std::max(v.height, 1u) ||
+                           im.d != want_d || (!is_rt_tex && im.levels != want_levels) ||
                            im.d3d_format != v.format || im.kind != static_cast<uint32_t>(v.kind);
         if (stale) {
             retire_image(im);
@@ -1533,7 +1544,6 @@ struct Renderer {
                 return dummy;
             }
         }
-        const bool is_rt_tex = (v.usage & 0x3) != 0;  // render target / depth stencil
         if (!is_rt_tex) {
             if (im.gen != v.dirty_generation) {
                 upload_texture(im, va, v);
@@ -1609,11 +1619,10 @@ struct Renderer {
             }
             ++g_stats.rt_created;
         }
-        const uint32_t cg = v.cpu_generation + owner.cpu_generation;
-        if (im.cpu_gen != cg) {
+        if (!depth && im.cpu_gen != owner.cpu_generation) {
             upload_texture(im, key, owner);
             im.gen = owner.dirty_generation;
-            im.cpu_gen = cg;
+            im.cpu_gen = owner.cpu_generation;
         }
         im.last_frame = frame_no;
         if (!depth) {
@@ -2184,9 +2193,10 @@ struct Renderer {
             if (s.reg >= 16) continue;
             GpuImage* t = get_texture(rec.bound_samplers & (1u << s.reg) ? rec.textures[s.reg].texture : 0, s.dim);
             tex[s.reg] = t;
-            if (__builtin_expect(t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0)) {
+            const bool need_clear = t->pc_color || t->pc_depth || t->pc_stencil;
+            if (__builtin_expect(need_clear || t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0)) {
                 end_rendering();  // barriers are illegal inside a rendering pass
-                flush_clear(t);
+                if (need_clear) flush_clear(t);
                 barrier(fs->cb_main, *t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
         }

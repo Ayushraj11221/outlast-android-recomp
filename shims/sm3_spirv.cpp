@@ -679,7 +679,8 @@ struct Translator {
                     Dst d = parse_dst(t, p, body_end);
                     const uint32_t a = comp(src(t, p, body_end), t_f, 0);
                     const uint32_t c = comp(src(t, p, body_end), t_f, 0);
-                    write_dst(d, splat(ext1(t_f, G_Pow, {ext1(t_f, G_FAbs, {a}), c})), pred_tok);
+                    const uint32_t base = ext1(t_f, G_FMax, {ext1(t_f, G_FAbs, {a}), cf(1e-6f)});
+                    write_dst(d, splat(ext1(t_f, G_Pow, {base, c})), pred_tok);
                     break;
                 }
                 case D_FRC: case D_ABS: {
@@ -901,14 +902,18 @@ struct Translator {
 
 uint32_t io_location(uint32_t usage, uint32_t index) noexcept {
     switch (usage) {
-        case kTexCoord: return index < 8 ? index : 7;
-        case kColor: return 8 + (index < 2 ? index : 1);
-        case kFog: return 10;
-        case kNormal: return 11;
-        case kTangent: return 12;
-        case kBinormal: return 13;
-        case kPSize: return 14;
-        default: return 15;
+        case kTexCoord:
+            if (index < 10) return index;                     // 0..9
+            return 16 + std::min<uint32_t>(index - 10, 5u);   // 16..21
+        case kColor:
+            if (index < 2) return 10 + index;                 // 10..11
+            return 22 + std::min<uint32_t>(index - 2, 1u);    // 22..23
+        case kFog: return 12;
+        case kNormal: return 13;
+        case kTangent: return 14;
+        case kBinormal: return 15;
+        case kPSize: return 24;
+        default: return 25 + ((usage + index) & 3u);          // 25..28
     }
 }
 
