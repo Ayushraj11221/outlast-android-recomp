@@ -221,6 +221,11 @@ enum VtKind : uint32_t {
     kVtCount
 };
 
+uint32_t next_content_version() noexcept {
+    static std::atomic<uint32_t> v{1};
+    return v.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct Resource {
     // Offset 0 must be the vtable pointer: the guest reads [object + 0].
     const Vtable* vtbl = nullptr;
@@ -249,7 +254,10 @@ struct Resource {
     uint32_t autogen = 2;      // D3DTEXF_LINEAR
     bool locked = false;
     bool locked_readonly = false;
-    std::atomic<uint32_t> dirty{0};
+    // Content version, unique across all resources and all time. The renderer caches GPU
+    // copies by object address; freed addresses are reused, so a per-object counter made a
+    // new buffer/texture look identical to the dead one and it drew the old contents.
+    std::atomic<uint32_t> dirty{next_content_version()};
     std::atomic<uint32_t> cpu_gen{0};  // bumped by CPU writes to storage (re-upload hint)
     Resource* container = nullptr;
     std::vector<uint8_t> code;  // shader bytecode or declaration elements
@@ -493,12 +501,13 @@ bool copy_rows(const Resource& src, uint64_t soff, uint64_t spitch, const Resour
 }
 
 uint32_t dirty_bump(Resource& r) noexcept {
-    const uint32_t d = r.dirty.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t d = next_content_version();
+    r.dirty.store(d, std::memory_order_relaxed);
     if (r.container != nullptr) {
         // Surface shares texel memory with its texture: use the container as the
         // single cpu_gen source of truth so get_texture and get_target agree.
         r.container->cpu_gen.fetch_add(1, std::memory_order_relaxed);
-        r.container->dirty.fetch_add(1, std::memory_order_relaxed);
+        r.container->dirty.store(next_content_version(), std::memory_order_relaxed);
     } else {
         r.cpu_gen.fetch_add(1, std::memory_order_relaxed);
     }

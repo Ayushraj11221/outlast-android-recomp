@@ -837,8 +837,8 @@ void test_threads() {
     res::lookup(a, &va);
     res::lookup(b, &vb);
     check(va.data[0] == 0x11 && vb.data[0] == 0x22, "each thread wrote its own buffer");
-    check(res::dirty_generation(a) == 200 && res::dirty_generation(b) == 200,
-          "dirty generation counted every unlock");
+    check(res::dirty_generation(a) != res::dirty_generation(b),
+          "dirty generations are unique per resource");
 }
 
 void test_invalid_creates() {

@@ -3,6 +3,7 @@
 #include "win64_abi.h"
 
 #include <algorithm>
+#include <unistd.h>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -972,6 +973,16 @@ void write_wide_buf(CPUContext* ctx, WCHAR* dst, size_t cap, size_t count,
     put_formatted<WCHAR>(ctx, dst, cap, count, wide.data(), len, secure);
 }
 
+// The game formats thousands of strings; writing each one to logcat and the trace file
+// costs frame time. Keep problem messages, and everything when diag.txt exists.
+void trace_printf(const char* tag, const std::string& msg) noexcept {
+    static const bool all = access("/sdcard/Outlast/diag.txt", F_OK) == 0;
+    if (all || msg.find("rror") != std::string::npos || msg.find("arning") != std::string::npos ||
+        msg.find("ail") != std::string::npos || msg.find("Missing") != std::string::npos) {
+        trace_shim_msg(tag, msg);
+    }
+}
+
 void crt_vsnprintf_s(CPUContext* ctx) noexcept {
     char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
     const size_t cap = static_cast<size_t>(ctx->rdx);
@@ -979,7 +990,7 @@ void crt_vsnprintf_s(CPUContext* ctx) noexcept {
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r9));
     const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
     const std::string formatted = format_win64_va(fmt, false, va_addr);
-    trace_shim_msg("_vsnprintf_s", formatted);
+    trace_printf("_vsnprintf_s", formatted);
     write_narrow_buf(ctx, dst, cap, count, formatted, true);
 }
 
@@ -991,7 +1002,7 @@ void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
     const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, va_addr);
-    trace_shim_msg("_vsnwprintf_s", formatted);
+    trace_printf("_vsnwprintf_s", formatted);
     write_wide_buf(ctx, dst, cap, count, formatted, true);
 }
 
@@ -1000,7 +1011,7 @@ void crt_vsnprintf(CPUContext* ctx) noexcept {
     const size_t count = static_cast<size_t>(ctx->rdx);
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
     const std::string formatted = format_win64_va(fmt, false, ctx->r9);
-    trace_shim_msg("_vsnprintf", formatted);
+    trace_printf("_vsnprintf", formatted);
     write_narrow_buf(ctx, dst, count, count, formatted, false);
 }
 
@@ -1010,7 +1021,7 @@ void crt_vsnwprintf(CPUContext* ctx) noexcept {
     const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r8));
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->r9);
-    trace_shim_msg("_vsnwprintf", formatted);
+    trace_printf("_vsnwprintf", formatted);
     write_wide_buf(ctx, dst, count, count, formatted, false);
 }
 
@@ -1021,7 +1032,7 @@ void crt_swprintf_s(CPUContext* ctx) noexcept {
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, {ctx->r9});
-    trace_shim_msg("swprintf_s", formatted);
+    trace_printf("swprintf_s", formatted);
     write_wide_buf(ctx, dst, cap, cap, formatted, true);
 }
 
@@ -1033,7 +1044,7 @@ void crt_snwprintf_s(CPUContext* ctx) noexcept {
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va);
-    trace_shim_msg("_snwprintf_s", formatted);
+    trace_printf("_snwprintf_s", formatted);
     write_wide_buf(ctx, dst, cap, count, formatted, true);
 }
 
