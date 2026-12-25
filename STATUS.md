@@ -1,20 +1,42 @@
-# UPDATE 2026-12-25 evening (Claude)
+# CURRENT STATE (2026-12-25 17:05 IST, Claude) - READ THIS FIRST
 
-- In-game now works (menu UI and HUD still invisible; input works).
-- Fixed on main: renderer cached GPU copies by resource address, and new resources reusing an address drew old contents (suspected cause of shattered geometry and wrong textures). Not yet verified on device.
-- printf trace lines are now logged only for errors/warnings unless `diag.txt` exists.
-- Device-specific tuning lives on `perf/sd7s-gen3` only (armv8.4-a, tune cortex-a720). Do not merge into main: main stays universal.
-- Still open: missing Scaleform UI/HUD, night-vision black blotches and lighting, CPU cost of lifted code (render thread).
-- Skipped from the outside performance notes: matching preTransform to currentTransform (would bring back the rotated display).
+## Goal and setup
+Static recompilation of Outlast (UE3 + Scaleform, D3D9 SM3, x86-64) to Android ARM64. Device: Snapdragon 7s Gen 3 / Adreno 810, goal 60 fps. The user works from a phone only: batch fixes into as few test rounds as possible, keep messages short.
+- `main` = universal build. `perf/sd7s-gen3` = device-specific tuning only (armv8.4-a, tune cortex-a720); do not merge it.
+- CI: `.github/workflows/phase5-apk-build.yml`. Shim-only change ~5 min; lifter/ or cpu_context.h change ~40 min. Compiled shards are reused only within the same branch.
+- Log on device: `/sdcard/Outlast/iat_trace.log` (PERF lines appear in logcat). Switches in `/sdcard/Outlast/`: `diag.txt`, `noshadow.txt`, `maxdraw.txt`, `probe.txt`.
+- Game files live only on the phone and in the private bins repo. Never commit them.
 
-# UPDATE 2026-12-25 (Claude) - read before the section below
+## What works (verified on device by the user)
+- Boot, 3D rendering upright and full 16:9 (rotation fix 2a9ff04, DXT1/format/clear fixes 19cff18).
+- Menu background scene. Pressing A starts the game; in-game camera and controls work (menu is running but invisible).
+- In-game 8-46 fps depending on the scene (menu scene ~7-8 before).
 
-- `fix/d3d9-renderer-bugs` is merged into `main`.
-- Fixed in `shims/msvcr100_shim.cpp`: the printf family returned the truncated length instead of -1, so UE3 never grew its buffer and long strings were silently cut (the `.ini` truncation). Width/precision/flags were also ignored, and `sprintf` dropped its second argument. Not yet verified on device; hoped to fix the missing menu.
-- The game had already saved truncated config files under `/sdcard/Outlast/Users/Outlast/Documents/My Games/Outlast/OLGame/Config`. Move that folder aside before testing so it regenerates.
-- FPS test switch: an empty `/sdcard/Outlast/noshadow.txt` drops the shadow-depth draws (renderer only).
+## What is broken
+1. No 2D UI at all: main menu, logo, HUD, notes screen (the notes scene shows only its blurred background).
+2. Surfaces show angular triangle-shaped patterns (doors, arch, car, interiors), purple noise on door glass, black blotches in night vision. Pavement looked right at the start and bad after night vision / later. Silhouettes of arches and wheels look right, so it may be UVs/tangents/lighting more than positions. Not diagnosed.
+3. Performance: CPU bound, mostly lifted code on the render thread.
 
-# CURRENT STATE (updated 2026-12-25) - READ THIS FIRST
+## Changes on main today and their real effect
+- printf family returns -1 on truncation (was cutting every long FString, which broke generated .ini files). Game reached gameplay in builds around this change; which change mattered is not proven. Width/precision and sprintf arguments fixed too.
+- Render size read from ResX/ResY in the game's ini files (fallback 1280x720).
+- Unique content version per resource (address reuse could match stale GPU copies). The user reports the build with it changed NOTHING visible, so it is NOT the cause of the corruption. Real bug by code reading, fix kept.
+- printf trace lines only for errors/warnings unless diag.txt. No reported speed change.
+- `noshadow.txt` switch added; no result reported yet.
+
+## Findings (code reading unless said otherwise)
+Missing in `shims/d3d9_vk_renderer.cpp`:
+- Depth bias / slope-scale bias: not applied at all (UE3 uses it for shadows).
+- Two-sided stencil (CCW stencil states): not applied (used by light/shadow volumes).
+- Separate alpha blend and sRGB write: not applied (sRGB sampling IS implemented).
+- SetStreamSourceFreq (instancing) is recorded in d3d9_state.cpp but the renderer always draws 1 instance.
+- Vertex shader texture fetches get black dummy textures.
+UI:
+- rt0 gets only the composite draw in menu frame dumps: no Scaleform draws reach the backbuffer.
+- Scaleform loads all its views (MainMenuView, PauseMenuView, LoadGameView...). Only font warning: "Times New Roman" in the credits.
+- [MISSED CALL] target=0 sites (0x140b2ae90, 0x140b81b85, 0x140bf7dc2, 0x140ae4c29...) are not per-frame and none was tied to UI drawing. 0x140bf7d70 is D3D9Drv code; 0x140802209/0x1407f37e6 are PhysX init.
+
+# Earlier state (2026-12-25 morning, Gemini)
 
 **Branch:** `fix/d3d9-renderer-bugs` (based on `main` `b93bed6`). **CI builds succeeded** for both commits (`51640318371` for `19cff18`, `51707601947` for `2a9ff04`; shim-only fast rebuild ~3.5–5.5 min).
 
