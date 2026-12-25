@@ -200,18 +200,18 @@ int main() {
         d3d::device_get_viewport(&c);
         check(c.rax == kS_OK && g_guest->get<uint32_t>(kBufA + 0) == 0 &&
                   g_guest->get<uint32_t>(kBufA + 4) == 0 &&
-                  g_guest->get<uint32_t>(kBufA + 8) == 1920 &&
-                  g_guest->get<uint32_t>(kBufA + 12) == 1080 &&
+                  g_guest->get<uint32_t>(kBufA + 8) == 1280 &&
+                  g_guest->get<uint32_t>(kBufA + 12) == 720 &&
                   g_guest->get<float>(kBufA + 16) == 0.0f &&
                   g_guest->get<float>(kBufA + 20) == 1.0f,
-              "viewport default 0,0,1920,1080,0,1");
+              "viewport default 0,0,1280,720,0,1");
 
         c = make_ctx();
         c.rdx = Guest::va(kBufA);
         d3d::device_get_scissor_rect(&c);
         check(g_guest->get<int32_t>(kBufA + 0) == 0 && g_guest->get<int32_t>(kBufA + 4) == 0 &&
-                  g_guest->get<int32_t>(kBufA + 8) == 1920 && g_guest->get<int32_t>(kBufA + 12) == 1080,
-              "scissor default 0,0,1920,1080");
+                  g_guest->get<int32_t>(kBufA + 8) == 1280 && g_guest->get<int32_t>(kBufA + 12) == 720,
+              "scissor default 0,0,1280,720");
 
         c = make_ctx();
         d3d::device_get_available_texture_mem(&c);
@@ -237,11 +237,11 @@ int main() {
         c.r8 = Guest::va(kBufA);
         c.rdx = 0;  // iSwapChain
         d3d::device_get_display_mode(&c);
-        check(c.rax == kS_OK && g_guest->get<uint32_t>(kBufA + 0) == 1920 &&
-                  g_guest->get<uint32_t>(kBufA + 4) == 1080 &&
+        check(c.rax == kS_OK && g_guest->get<uint32_t>(kBufA + 0) == 1280 &&
+                  g_guest->get<uint32_t>(kBufA + 4) == 720 &&
                   g_guest->get<uint32_t>(kBufA + 8) == 60 &&
                   g_guest->get<uint32_t>(kBufA + 12) == 22,
-              "GetDisplayMode = 1920x1080@60 X8R8G8B8");
+              "GetDisplayMode = 1280x720@60 X8R8G8B8");
     }
 
     // ---- 2. set/get round trips ----------------------------------------

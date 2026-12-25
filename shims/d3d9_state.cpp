@@ -191,14 +191,14 @@ DeviceState::DeviceState() noexcept {
     }
     data.viewport[0] = 0;
     data.viewport[1] = 0;
-    data.viewport[2] = 1920;
-    data.viewport[3] = 1080;
+    data.viewport[2] = outlast::shims::kRenderWidth;
+    data.viewport[3] = outlast::shims::kRenderHeight;
     data.viewport_min_z = 0.0f;
     data.viewport_max_z = 1.0f;
     data.scissor[0] = 0;
     data.scissor[1] = 0;
-    data.scissor[2] = 1920;
-    data.scissor[3] = 1080;
+    data.scissor[2] = outlast::shims::kRenderWidth;
+    data.scissor[3] = outlast::shims::kRenderHeight;
 
     // D3D9 default render states (index: D3D9 header value).
     const struct {
@@ -400,8 +400,8 @@ void device_get_display_mode(CPUContext* ctx) noexcept {
         ctx->rax = kD3DERR_INVALIDCALL;
         return;
     }
-    mem_write<uint32_t>(out + 0, 1920);  // Width
-    mem_write<uint32_t>(out + 4, 1080);  // Height
+    mem_write<uint32_t>(out + 0, outlast::shims::kRenderWidth);  // Width
+    mem_write<uint32_t>(out + 4, outlast::shims::kRenderHeight);  // Height
     mem_write<uint32_t>(out + 8, 60);    // RefreshRate
     mem_write<uint32_t>(out + 12, 22);   // D3DFMT_X8R8G8B8
     ctx->rax = kS_OK;

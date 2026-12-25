@@ -38,6 +38,10 @@ inline std::string utf16_to_utf8(const uint16_t* w, size_t max_chars = 4096) {
     return out;
 }
 
+// Size the game is told the screen is, and renders at. Present scales it to the display.
+inline constexpr uint32_t kRenderWidth = 1280;
+inline constexpr uint32_t kRenderHeight = 720;
+
 inline void trace_shim_msg(const char* tag, const std::string& msg) noexcept {
     std::string line = "[";
     line += (tag != nullptr) ? tag : "SHIM";

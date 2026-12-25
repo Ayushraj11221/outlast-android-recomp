@@ -2039,8 +2039,8 @@ void set_readback_hook(ReadbackFn fn) noexcept {
 
 uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t format) noexcept {
     static Resource* cached = nullptr;
-    if (width == 0) width = 1920;
-    if (height == 0) height = 1080;
+    if (width == 0) width = outlast::shims::kRenderWidth;
+    if (height == 0) height = outlast::shims::kRenderHeight;
     // Real GetBackBuffer AddRefs; the game Releases. Keep one permanent ref of our
     // own so the surface is never destroyed under the cached pointer.
     if (cached != nullptr && cached->width == width && cached->height == height &&

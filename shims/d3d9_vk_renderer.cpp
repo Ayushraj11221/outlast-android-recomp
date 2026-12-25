@@ -1584,8 +1584,8 @@ struct Renderer {
             if (bb.img == VK_NULL_HANDLE) {
                 d3d9res::ResourceView bv;
                 bv.format = 21;
-                bv.width = fallback_w ? fallback_w : 1920;
-                bv.height = fallback_h ? fallback_h : 1080;
+                bv.width = fallback_w ? fallback_w : outlast::shims::kRenderWidth;
+                bv.height = fallback_h ? fallback_h : outlast::shims::kRenderHeight;
                 bv.levels = 1;
                 bv.usage = 1;
                 if (!make_image(bb, bv, 3, true)) {
@@ -2300,7 +2300,7 @@ struct Renderer {
             }
             logf("%s", line);
             bool sg_log = false;
-            if (color->w == 1920 && color->d3d_format == 113) {
+            if (color->w == outlast::shims::kRenderWidth && color->d3d_format == 113) {
                 // first 3 draws of every distinct vertex shader per traced frame (cap 60 lines)
                 static std::unordered_map<uint32_t, int> sg_seen;
                 static uint64_t sg_frame = ~0ull;

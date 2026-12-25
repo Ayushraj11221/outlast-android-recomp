@@ -14,8 +14,8 @@ constexpr uint64_t kDummyHwnd = 0x10000ULL;
 constexpr uint64_t kDummyHdc = 0x20000ULL;
 constexpr uint64_t kDummyHmonitor = 0x30000ULL;
 
-std::atomic<int32_t> g_surface_width{1920};
-std::atomic<int32_t> g_surface_height{1080};
+std::atomic<int32_t> g_surface_width{outlast::shims::kRenderWidth};
+std::atomic<int32_t> g_surface_height{outlast::shims::kRenderHeight};
 std::atomic<bool> g_quit_requested{false};
 
 struct WinRect {
