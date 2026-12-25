@@ -451,7 +451,13 @@ struct Translator {
         if (d.type == R_INPUT) {
             const uint32_t loc = is_vs ? d.num : io_location(usage, index);
             const uint32_t iv = make_input_var(loc);
-            b.n(OpStore, {reg_var(R_INPUT, d.num), load4(iv)});
+            // One register can carry several semantics (dcl_texcoord0 v0.xy + dcl_texcoord1
+            // v0.zw, typical for lightmap UVs): write only the declared components.
+            const uint32_t rv = reg_var(R_INPUT, d.num);
+            uint32_t val = load4(iv);
+            for (const auto& prev : out->outputs) out->packed_inputs |= !is_vs && prev.reg == d.num;
+            if (d.mask != 0xF) val = merge_mask(load4(rv), val, t_v4, d.mask);
+            b.n(OpStore, {rv, val});
             (is_vs ? out->inputs : out->outputs).push_back({d.num, usage, index});
             return true;
         }

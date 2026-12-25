@@ -53,6 +53,7 @@ struct Result {
     std::vector<SamplerDecl> samplers;
     uint32_t color_outputs = 0;    // PS: bit n set when oC<n> is written
     bool writes_depth = false;
+    bool packed_inputs = false;  // several semantics share one ps input register
     bool uses_vpos = false;
     bool uses_vface = false;
     uint32_t instruction_count = 0;

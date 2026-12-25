@@ -1,5 +1,14 @@
 # CURRENT STATE (2026-12-25 17:05 IST, Claude) - READ THIS FIRST
 
+## After first device run of the render fixes (2026-12-25 22:00)
+
+Still broken: static world surfaces show warped streak/triangle patterns; no menu/HUD.
+Jeep and player dynamic shadow look right, so suspect baked lighting.
+Fix pushed (untested): ps input dcl now respects the write mask (packed semantics were
+overwriting each other). Verify with the log line "uses packed input registers"; if it
+never appears, this was not the cause. For the menu, read skip{...} counts in the log
+while the menu is on screen.
+
 ## RENDER FIXES (2026-12-25 night, Claude) - built in CI, NOT yet tested on device
 
 Implemented (Gemini's unpushed list, redone from scratch):

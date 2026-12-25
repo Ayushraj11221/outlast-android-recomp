@@ -1911,6 +1911,7 @@ struct Renderer {
                  (unsigned long long)v.code_hash, sm.info.error.c_str());
             return nullptr;
         }
+        if (sm.info.packed_inputs) logf("ps %016llx uses packed input registers", (unsigned long long)v.code_hash);
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = sm.info.spirv.size() * 4;
         ci.pCode = sm.info.spirv.data();
