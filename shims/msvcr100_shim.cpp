@@ -776,24 +776,21 @@ int w16_nicmp(const WCHAR* a, const WCHAR* b, size_t n) noexcept {
 }
 
 std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
-                           bool has_inline_arg0 = false, uint64_t inline_arg0 = 0) {
+                           std::initializer_list<uint64_t> inline_args = {}) {
     if (fmt == nullptr) {
         return "";
     }
     std::string out;
     size_t arg_idx = 0;
     auto next_arg = [&]() -> uint64_t {
-        if (has_inline_arg0 && arg_idx == 0) {
-            ++arg_idx;
-            return inline_arg0;
+        const size_t idx = arg_idx++;
+        if (idx < inline_args.size()) {
+            return inline_args.begin()[idx];
         }
         if (va_addr == 0) {
             return 0;
         }
-        const size_t mem_idx = has_inline_arg0 ? (arg_idx - 1) : arg_idx;
-        const uint64_t v = mem_read<uint64_t>(va_addr + mem_idx * 8ULL);
-        ++arg_idx;
-        return v;
+        return mem_read<uint64_t>(va_addr + (idx - inline_args.size()) * 8ULL);
     };
 
     for (const char* p = fmt; *p != '\0'; ++p) {
@@ -807,28 +804,31 @@ std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
             out.push_back('%');
             continue;
         }
+        std::string flags;
         while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
-            ++p;
+            flags.push_back(*p++);
         }
-        int dyn_width = 0;
-        bool has_dyn_width = false;
+        int width = 0;
         if (*p == '*') {
-            has_dyn_width = true;
-            dyn_width = static_cast<int>(next_arg());
+            width = static_cast<int32_t>(next_arg());
+            if (width < 0) {
+                flags.push_back('-');
+                width = -width;
+            }
             ++p;
         } else {
-            while (*p >= '0' && *p <= '9') ++p;
+            while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
         }
-        int dyn_prec = 0;
-        bool has_dyn_prec = false;
+        width = std::min(width, 4096);
+        int prec = -1;
         if (*p == '.') {
             ++p;
+            prec = 0;
             if (*p == '*') {
-                has_dyn_prec = true;
-                dyn_prec = static_cast<int>(next_arg());
+                prec = static_cast<int32_t>(next_arg());
                 ++p;
             } else {
-                while (*p >= '0' && *p <= '9') ++p;
+                while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
             }
         }
         bool is_long_long = false;
@@ -855,99 +855,121 @@ std::string format_win64_va(const char* fmt, bool wide_fmt, uint64_t va_addr,
             out.append(spec_start);
             break;
         }
-        if (va_addr == 0) {
+        if (va_addr == 0 && arg_idx >= inline_args.size()) {
             out.append(spec_start, static_cast<size_t>(p - spec_start + 1));
             continue;
         }
         const uint64_t raw = next_arg();
-        char tmp[128];
+        // Text conversions: precision limits characters read, width pads.
+        const auto pad_append = [&](const std::string& text, size_t chars) {
+            const size_t pad = static_cast<size_t>(width) > chars ? static_cast<size_t>(width) - chars : 0;
+            const bool left = flags.find('-') != std::string::npos;
+            if (!left) out.append(pad, ' ');
+            out.append(text);
+            if (left) out.append(pad, ' ');
+        };
+        // Numeric conversions: rebuild the spec for the host snprintf.
+        const auto num_append = [&](const char* len_mod, auto value) {
+            std::string spec = "%" + flags + "*.*" + len_mod;
+            spec.push_back(conv);
+            const int n = std::snprintf(nullptr, 0, spec.c_str(), width, prec, value);
+            if (n <= 0) return;
+            const size_t at = out.size();
+            out.resize(at + static_cast<size_t>(n) + 1);
+            std::snprintf(&out[at], static_cast<size_t>(n) + 1, spec.c_str(), width, prec, value);
+            out.resize(at + static_cast<size_t>(n));
+        };
+        const size_t max_chars = prec >= 0 ? static_cast<size_t>(prec) : SIZE_MAX;
         if (conv == 's' || conv == 'S') {
             const bool is_wide_str = (conv == 's') ? (wide_fmt ? !is_short_mod : is_wide_mod)
                                                    : (wide_fmt ? is_short_mod : !is_wide_mod);
+            std::string text;
+            size_t chars = 0;
             if (raw == 0) {
-                out.append("(null)");
+                text = "(null)";
+                chars = text.size();
             } else if (is_wide_str) {
                 const WCHAR* ws = reinterpret_cast<const WCHAR*>(mem_translate(raw));
-                out.append(outlast::win64::utf16_to_utf8(ws));
+                while (chars < max_chars && ws[chars] != 0) ++chars;
+                const std::u16string part(reinterpret_cast<const char16_t*>(ws), chars);
+                text = outlast::win64::utf16_to_utf8(reinterpret_cast<const WCHAR*>(part.c_str()));
             } else {
                 const char* ns = reinterpret_cast<const char*>(mem_translate(raw));
-                out.append(ns ? ns : "(null)");
+                while (chars < max_chars && ns[chars] != 0) ++chars;
+                text.assign(ns, chars);
             }
+            pad_append(text, chars);
         } else if (conv == 'c' || conv == 'C') {
-            const uint32_t ch = static_cast<uint32_t>(raw & 0xFFFFU);
-            if (ch >= 0x20 && ch < 0x7F) {
-                out.push_back(static_cast<char>(ch));
-            } else {
-                out.push_back('?');
+            const WCHAR one[2] = {static_cast<WCHAR>(raw & 0xFFFFU), 0};
+            if (one[0] != 0) {
+                pad_append(outlast::win64::utf16_to_utf8(one), 1);
             }
         } else if (conv == 'd' || conv == 'i') {
             if (is_long_long) {
-                std::snprintf(tmp, sizeof(tmp), "%lld", static_cast<long long>(static_cast<int64_t>(raw)));
+                num_append("ll", static_cast<long long>(static_cast<int64_t>(raw)));
             } else {
-                std::snprintf(tmp, sizeof(tmp), "%d", static_cast<int>(static_cast<int32_t>(raw)));
+                num_append("", static_cast<int>(static_cast<int32_t>(raw)));
             }
-            out.append(tmp);
-        } else if (conv == 'u') {
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
             if (is_long_long) {
-                std::snprintf(tmp, sizeof(tmp), "%llu", static_cast<unsigned long long>(raw));
+                num_append("ll", static_cast<unsigned long long>(raw));
             } else {
-                std::snprintf(tmp, sizeof(tmp), "%u", static_cast<unsigned int>(raw));
+                num_append("", static_cast<unsigned int>(raw));
             }
-            out.append(tmp);
-        } else if (conv == 'x' || conv == 'X') {
-            const char* xfmt = is_long_long ? (conv == 'X' ? "%llX" : "%llx")
-                                            : (conv == 'X' ? "%X" : "%x");
-            if (is_long_long) {
-                std::snprintf(tmp, sizeof(tmp), xfmt, static_cast<unsigned long long>(raw));
-            } else {
-                std::snprintf(tmp, sizeof(tmp), xfmt, static_cast<unsigned int>(raw));
-            }
-            out.append(tmp);
         } else if (conv == 'p') {
+            char tmp[32];
             std::snprintf(tmp, sizeof(tmp), "0x%llx", static_cast<unsigned long long>(raw));
             out.append(tmp);
         } else if (conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G' || conv == 'e' || conv == 'E') {
             double d = 0.0;
             std::memcpy(&d, &raw, sizeof(d));
-            char ffmt[4] = {'%', conv, '\0', '\0'};
-            std::snprintf(tmp, sizeof(tmp), ffmt, d);
-            out.append(tmp);
+            num_append("", d);
         } else {
-            (void)has_dyn_width;
-            (void)dyn_width;
-            (void)has_dyn_prec;
-            (void)dyn_prec;
             out.append(spec_start, static_cast<size_t>(p - spec_start + 1));
         }
     }
     return out;
 }
 
-void write_narrow_buf(CPUContext* ctx, char* dst, size_t cap, size_t count,
-                      const std::string& formatted) noexcept {
-    if (dst != nullptr && cap > 0) {
-        const size_t limit = std::min(cap - 1, count);
-        const size_t n = std::min(formatted.size(), limit);
-        if (n > 0) {
-            std::memcpy(dst, formatted.data(), n);
-        }
-        dst[n] = '\0';
-        ctx->rax = static_cast<uint64_t>(n);
-    } else {
-        ctx->rax = static_cast<uint64_t>(formatted.size());
+// MSVC return values matter: UE3's FString::Printf only grows its buffer when the call
+// returns -1. Returning the truncated length silently cut every long string.
+template <typename Ch>
+void put_formatted(CPUContext* ctx, Ch* dst, size_t cap, size_t count,
+                   const Ch* text, size_t len, bool secure) noexcept {
+    const uint64_t fail = static_cast<uint64_t>(-1);
+    if (dst == nullptr) {
+        ctx->rax = static_cast<uint64_t>(len);  // length query
+        return;
     }
+    if (secure) {
+        // *_s: always terminated; -1 if anything was cut.
+        if (cap == 0) {
+            ctx->rax = fail;
+            return;
+        }
+        const size_t n = std::min({len, count, cap - 1});
+        std::memcpy(dst, text, n * sizeof(Ch));
+        dst[n] = 0;
+        ctx->rax = n == len ? static_cast<uint64_t>(len) : fail;
+        return;
+    }
+    // _vsnprintf family: exactly fitting text is not terminated; -1 if it does not fit.
+    std::memcpy(dst, text, std::min(len, count) * sizeof(Ch));
+    if (len < count) dst[len] = 0;
+    ctx->rax = len <= count ? static_cast<uint64_t>(len) : fail;
+}
+
+void write_narrow_buf(CPUContext* ctx, char* dst, size_t cap, size_t count,
+                      const std::string& formatted, bool secure) noexcept {
+    put_formatted<char>(ctx, dst, cap, count, formatted.data(), formatted.size(), secure);
 }
 
 void write_wide_buf(CPUContext* ctx, WCHAR* dst, size_t cap, size_t count,
-                    const std::string& formatted) noexcept {
-    if (dst != nullptr && cap > 0) {
-        const size_t limit = std::min(cap - 1, count);
-        const size_t total = outlast::win64::utf8_to_utf16(formatted, dst, limit + 1);
-        ctx->rax = static_cast<uint64_t>(std::min(total, limit));
-    } else {
-        const size_t total = outlast::win64::utf8_to_utf16(formatted, nullptr, 0);
-        ctx->rax = static_cast<uint64_t>(total);
-    }
+                    const std::string& formatted, bool secure) noexcept {
+    const size_t len = outlast::win64::utf8_to_utf16(formatted, nullptr, 0);
+    std::vector<WCHAR> wide(len + 1);
+    outlast::win64::utf8_to_utf16(formatted, wide.data(), len + 1);
+    put_formatted<WCHAR>(ctx, dst, cap, count, wide.data(), len, secure);
 }
 
 void crt_vsnprintf_s(CPUContext* ctx) noexcept {
@@ -958,7 +980,7 @@ void crt_vsnprintf_s(CPUContext* ctx) noexcept {
     const uint64_t va_addr = (ctx->rsp != 0) ? mem_read<uint64_t>(ctx->rsp + 0x28) : 0ULL;
     const std::string formatted = format_win64_va(fmt, false, va_addr);
     trace_shim_msg("_vsnprintf_s", formatted);
-    write_narrow_buf(ctx, dst, cap, count, formatted);
+    write_narrow_buf(ctx, dst, cap, count, formatted, true);
 }
 
 void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
@@ -970,7 +992,7 @@ void crt_vsnwprintf_s(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, va_addr);
     trace_shim_msg("_vsnwprintf_s", formatted);
-    write_wide_buf(ctx, dst, cap, count, formatted);
+    write_wide_buf(ctx, dst, cap, count, formatted, true);
 }
 
 void crt_vsnprintf(CPUContext* ctx) noexcept {
@@ -979,7 +1001,7 @@ void crt_vsnprintf(CPUContext* ctx) noexcept {
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
     const std::string formatted = format_win64_va(fmt, false, ctx->r9);
     trace_shim_msg("_vsnprintf", formatted);
-    write_narrow_buf(ctx, dst, count, count, formatted);
+    write_narrow_buf(ctx, dst, count, count, formatted, false);
 }
 
 void crt_vsnwprintf(CPUContext* ctx) noexcept {
@@ -989,7 +1011,7 @@ void crt_vsnwprintf(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->r9);
     trace_shim_msg("_vsnwprintf", formatted);
-    write_wide_buf(ctx, dst, count, count, formatted);
+    write_wide_buf(ctx, dst, count, count, formatted, false);
 }
 
 void crt_swprintf_s(CPUContext* ctx) noexcept {
@@ -998,9 +1020,9 @@ void crt_swprintf_s(CPUContext* ctx) noexcept {
     const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->r8));
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
-    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, true, ctx->r9);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, {ctx->r9});
     trace_shim_msg("swprintf_s", formatted);
-    write_wide_buf(ctx, dst, cap, cap, formatted);
+    write_wide_buf(ctx, dst, cap, cap, formatted, true);
 }
 
 void crt_snwprintf_s(CPUContext* ctx) noexcept {
@@ -1012,14 +1034,14 @@ void crt_snwprintf_s(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va);
     trace_shim_msg("_snwprintf_s", formatted);
-    write_wide_buf(ctx, dst, cap, count, formatted);
+    write_wide_buf(ctx, dst, cap, count, formatted, true);
 }
 
 void crt_vscwprintf(CPUContext* ctx) noexcept {
     const WCHAR* fmt_w = reinterpret_cast<const WCHAR*>(mem_translate(ctx->rcx));
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const std::string formatted = format_win64_va(fmt_u8.c_str(), true, ctx->rdx);
-    write_wide_buf(ctx, nullptr, 0, 0, formatted);
+    write_wide_buf(ctx, nullptr, 0, 0, formatted, false);
 }namespace win64_vararg_detail {
 
 struct Win64VarArgCursor {
@@ -1219,8 +1241,8 @@ void crt_scwprintf(CPUContext* ctx) noexcept {
     const std::string fmt_u8 = outlast::win64::utf16_to_utf8(fmt_w);
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
     // Note: Win64 varargs start in rdx, r8, r9, then stack; pass rdx as inline_arg0 for 1st arg.
-    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, true, ctx->rdx);
-    write_wide_buf(ctx, nullptr, 0, 0, formatted);
+    const std::string formatted = format_win64_va(fmt_u8.c_str(), true, stack_va, {ctx->rdx, ctx->r8, ctx->r9});
+    write_wide_buf(ctx, nullptr, 0, 0, formatted, false);
 }
 
 void crt_snprintf(CPUContext* ctx) noexcept {
@@ -1228,22 +1250,25 @@ void crt_snprintf(CPUContext* ctx) noexcept {
     const size_t cap = static_cast<size_t>(ctx->rdx);
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
-    const std::string formatted = format_win64_va(fmt, false, stack_va, true, ctx->r9);
-    write_narrow_buf(ctx, dst, cap, cap, formatted);
+    const std::string formatted = format_win64_va(fmt, false, stack_va, {ctx->r9});
+    write_narrow_buf(ctx, dst, cap, cap, formatted, false);
 }
 
 void crt_sprintf_s(CPUContext* ctx) noexcept {
-    crt_snprintf(ctx);
+    char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
+    const size_t cap = static_cast<size_t>(ctx->rdx);
+    const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->r8));
+    const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
+    const std::string formatted = format_win64_va(fmt, false, stack_va, {ctx->r9});
+    write_narrow_buf(ctx, dst, cap, cap, formatted, true);
 }
 
 void crt_sprintf(CPUContext* ctx) noexcept {
     char* dst = reinterpret_cast<char*>(mem_translate(ctx->rcx));
     const char* fmt = reinterpret_cast<const char*>(mem_translate(ctx->rdx));
     const uint64_t stack_va = (ctx->rsp != 0) ? (ctx->rsp + 0x28) : 0ULL;
-    const std::string formatted = format_win64_va(fmt, false, stack_va, true, ctx->r8);
-    // r9 is arg2 after r8, so for sprintf(dst, fmt, a0, a1, ...) r8=a0, r9=a1;
-    // handle via simple 2-arg prefix if needed, or copy r9 into slot if stack_va used.
-    write_narrow_buf(ctx, dst, 4096, 4096, formatted);
+    const std::string formatted = format_win64_va(fmt, false, stack_va, {ctx->r8, ctx->r9});
+    write_narrow_buf(ctx, dst, 4096, 4096, formatted, false);
 }
 
 void register_msvcr100_shims() {

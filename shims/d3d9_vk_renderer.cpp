@@ -74,6 +74,13 @@ static bool diag_enabled() {
     if (on < 0) on = (access("/sdcard/Outlast/diag.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Performance A/B switch: with /sdcard/Outlast/noshadow.txt the shadow-depth draws
+// (square R32F targets) are dropped. Checked once at startup.
+static bool shadows_disabled() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/noshadow.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
 uint64_t g_ns_draw = 0, g_ns_clear = 0, g_ns_present = 0;
 uint64_t g_ns_gpuwait = 0, g_ns_pipe = 0, g_ns_readback = 0, g_n_pipe = 0, g_n_readback = 0, g_n_draws = 0;
 static inline uint64_t now_ns() {
@@ -2185,6 +2192,7 @@ struct Renderer {
         GpuImage* color = get_target(rec.render_target, false, rec.rt_width, rec.rt_height);
         GpuImage* depth = rec.depth_valid ? get_target(rec.depth_surface, true, 0, 0) : nullptr;
         if (color == nullptr) { ++g_stats.skip_rt; return; }
+        if (__builtin_expect(shadows_disabled(), 0) && color->d3d_format == 114 && color->w == color->h) return;
         if (depth != nullptr && (depth->w < color->w || depth->h < color->h)) depth = nullptr;
 
         // sampled textures must not be in attachment layout: prepare them first (may end the pass)

@@ -1,3 +1,10 @@
+# UPDATE 2026-12-25 (Claude) - read before the section below
+
+- `fix/d3d9-renderer-bugs` is merged into `main`.
+- Fixed in `shims/msvcr100_shim.cpp`: the printf family returned the truncated length instead of -1, so UE3 never grew its buffer and long strings were silently cut (the `.ini` truncation). Width/precision/flags were also ignored, and `sprintf` dropped its second argument. Not yet verified on device; hoped to fix the missing menu.
+- The game had already saved truncated config files under `/sdcard/Outlast/Users/Outlast/Documents/My Games/Outlast/OLGame/Config`. Move that folder aside before testing so it regenerates.
+- FPS test switch: an empty `/sdcard/Outlast/noshadow.txt` drops the shadow-depth draws (renderer only).
+
 # CURRENT STATE (updated 2026-12-25) - READ THIS FIRST
 
 **Branch:** `fix/d3d9-renderer-bugs` (based on `main` `b93bed6`). **CI builds succeeded** for both commits (`51640318371` for `19cff18`, `51707601947` for `2a9ff04`; shim-only fast rebuild ~3.5–5.5 min).
