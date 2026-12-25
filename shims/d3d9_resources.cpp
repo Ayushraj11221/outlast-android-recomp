@@ -232,7 +232,7 @@ struct Resource {
     Kind kind = Kind::Surface;
     std::atomic<uint32_t> ref{1};
     std::mutex mtx;
-    uint32_t device = 0;
+    uint64_t device = 0;
     uint32_t format = 0;
     uint32_t usage = 0;
     uint32_t pool = 0;
@@ -288,7 +288,7 @@ thread_local LookupCacheEntry g_lookup_cache[1024];
 
 const Vtable* vtable_for(VtKind kind) noexcept;
 
-Resource* new_object(Kind kind, VtKind vt, uint32_t device) noexcept {
+Resource* new_object(Kind kind, VtKind vt, uint64_t device) noexcept {
     auto* r = new (std::nothrow) Resource();
     if (r == nullptr) {
         return nullptr;
@@ -1358,7 +1358,7 @@ const Vtable* vtable_for(VtKind kind) noexcept {
 
 // ---- object creation ------------------------------------------------------
 
-Resource* create_texture_object(Kind kind, VtKind vt, uint32_t device, uint32_t w, uint32_t h,
+Resource* create_texture_object(Kind kind, VtKind vt, uint64_t device, uint32_t w, uint32_t h,
                                 uint32_t d, uint32_t levels, uint32_t usage, uint32_t format,
                                 uint32_t pool, uint32_t faces) noexcept {
     auto* r = new_object(kind, vt, device);
@@ -1376,7 +1376,7 @@ Resource* create_texture_object(Kind kind, VtKind vt, uint32_t device, uint32_t 
     return r;
 }
 
-Resource* create_buffer_object(Kind kind, uint32_t device, uint32_t length, uint32_t usage,
+Resource* create_buffer_object(Kind kind, uint64_t device, uint32_t length, uint32_t usage,
                                uint32_t format_or_fvf, uint32_t pool) noexcept {
     auto* r = new_object(kind, kVtBuffer, device);
     if (r == nullptr) {
@@ -1409,7 +1409,7 @@ Resource* create_buffer_object(Kind kind, uint32_t device, uint32_t length, uint
     return r;
 }
 
-Resource* create_surface_object(uint32_t device, uint32_t w, uint32_t h, uint32_t format,
+Resource* create_surface_object(uint64_t device, uint32_t w, uint32_t h, uint32_t format,
                                 uint32_t usage, uint32_t pool) noexcept {
     return create_texture_object(Kind::Surface, kVtSurface, device, w, h, 1, 1, usage, format,
                                  pool, 1);
@@ -1954,15 +1954,17 @@ void color_fill(CPUContext* ctx) noexcept {
 std::atomic<uint64_t> g_rt[4];
 std::atomic<uint64_t> g_depth{0};
 
+uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t format) noexcept;
+
 uint64_t default_render_target() noexcept {
     static std::atomic<uint64_t> cached{0};
     uint64_t va = cached.load(std::memory_order_relaxed);
     if (va == 0) {
-        Resource* r = create_surface_object(0, 1280, 720, 21, 1, 0);
-        if (r != nullptr) {
-            va = reinterpret_cast<uint64_t>(r);
-            cached.store(va, std::memory_order_relaxed);
-        }
+        // D3D9's default render target 0 IS the back buffer. A separate surface meant
+        // anything drawn to it was never presented.
+        va = get_or_create_backbuffer(outlast::shims::render_size().w,
+                                      outlast::shims::render_size().h, 21);
+        cached.store(va, std::memory_order_relaxed);
     }
     return va;
 }
@@ -2008,8 +2010,13 @@ void get_render_target(CPUContext* ctx) noexcept {
         return;
     }
     uint64_t va = (index < 4) ? g_rt[index].load(std::memory_order_acquire) : 0;
-    if (va == 0) {
+    if (va == 0 && index == 0) {
         va = default_render_target();
+    }
+    if (va == 0) {
+        write_u64(ctx->r8, 0);
+        ctx->rax = 0x88760866U;  // D3DERR_NOTFOUND
+        return;
     }
     Resource* r = find(va);
     if (r != nullptr) {

@@ -1,5 +1,22 @@
 # CURRENT STATE (2026-12-25 17:05 IST, Claude) - READ THIS FIRST
 
+## RENDER FIXES (2026-12-25 night, Claude) - built in CI, NOT yet tested on device
+
+Implemented (Gemini's unpushed list, redone from scratch):
+- Default render target 0 is now the back buffer (was a separate, never-shown surface).
+- GetRenderTarget(1..3) with nothing bound returns D3DERR_NOTFOUND.
+- Resources store the full 64-bit device pointer (GetDevice returned a truncated one).
+- Sampling a bound colour/depth target now samples a copy (feedback loop).
+- sRGB write, depth bias, two-sided stencil (caps 0x1FF), separate alpha blend.
+- Instancing (SetStreamSourceFreq), vertex shader textures.
+- Render-target uploads are recorded in draw order; state cache reset after readback.
+- Diagnostic: `/sdcard/Outlast/whitetex.txt` makes surface textures white. If the
+  triangle patterns stay, they are geometry/lighting; if they go, texture decoding.
+  Delete the file afterwards.
+
+Host tests: res 209, state 109, rec 173, all pass. No device run yet. Check:
+menu/HUD visible, surfaces, night vision, fps, crashes.
+
 ## Goal and setup
 Static recompilation of Outlast (UE3 + Scaleform, D3D9 SM3, x86-64) to Android ARM64. Device: Snapdragon 7s Gen 3 / Adreno 810, goal 60 fps. The user works from a phone only: batch fixes into as few test rounds as possible, keep messages short.
 - `main` = universal build. `perf/sd7s-gen3` = device-specific tuning only (armv8.4-a, tune cortex-a720); do not merge it.

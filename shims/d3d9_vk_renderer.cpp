@@ -81,6 +81,17 @@ static bool shadows_disabled() {
     if (on < 0) on = (access("/sdcard/Outlast/noshadow.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/whitetex.txt surface textures are plain white.
+static bool white_textures() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/whitetex.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+static VkFormat srgb_of(VkFormat f) {
+    if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
+    return VK_FORMAT_UNDEFINED;
+}
 uint64_t g_ns_draw = 0, g_ns_clear = 0, g_ns_present = 0;
 uint64_t g_ns_gpuwait = 0, g_ns_pipe = 0, g_ns_readback = 0, g_n_pipe = 0, g_n_readback = 0, g_n_draws = 0;
 static inline uint64_t now_ns() {
@@ -141,6 +152,8 @@ struct GpuImage {
     VkImageView view = VK_NULL_HANDLE;     // sampling view (2D / cube / 3D)
     VkImageView view_srgb = VK_NULL_HANDLE;  // optional sRGB reinterpretation of an 8-bit colour texture
     VkImageView att_view = VK_NULL_HANDLE; // attachment view (level 0, layer 0)
+    VkImageView att_view_srgb = VK_NULL_HANDLE;  // same, when D3DRS_SRGBWRITEENABLE is on
+    uint32_t writes = 0;                   // bumped when GPU content changes
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, d = 1, levels = 1, layers = 1;
     uint32_t kind = 0;                     // d3d9res::Kind of the owner
@@ -173,6 +186,7 @@ struct Retired {
     VkBuffer buf;
     VkDeviceMemory mem;
     VkImageView v2 = VK_NULL_HANDLE;
+    VkImageView v3 = VK_NULL_HANDLE;
 };
 
 struct ShaderMod {
@@ -188,6 +202,8 @@ struct PKey {  // zero-initialised, compared bytewise
     uint32_t zenable = 0, zwrite = 0, zfunc = 0, cull = 0, fill = 0;
     uint32_t blend = 0, src = 0, dst = 0, op = 0, cmask = 0;
     uint32_t stencil = 0, sfail = 0, szfail = 0, spass = 0, sfunc = 0;
+    uint32_t two_sided = 0, cfail = 0, czfail = 0, cpass = 0, cfunc = 0;
+    uint32_t src_a = 0, dst_a = 0, op_a = 0, inst_mask = 0;
     uint32_t pad = 0;
     bool operator==(const PKey& o) const noexcept { return std::memcmp(this, &o, sizeof(PKey)) == 0; }
 };
@@ -619,6 +635,12 @@ struct Renderer {
     uint64_t last_rt_frame = ~0ull;
     std::vector<Retired> retired;
     GpuImage bb;  // fallback target for unknown render target pointers
+    struct Snap { GpuImage im; uint32_t writes = 0; };
+    std::unordered_map<GpuImage*, Snap> snaps;  // copies of targets that are sampled while bound
+    GpuImage dummywhite;
+    bool cur_srgb = false;
+    bool bound_bias_valid = false;
+    float bound_bias = 0.0f, bound_slope = 0.0f;
 
     // current pass
     GpuImage* cur_color = nullptr;
@@ -661,6 +683,7 @@ struct Renderer {
         bound_sc_valid = false;
         bound_pc_valid = false;
         bound_stencil_valid = false;
+        bound_bias_valid = false;
         bound_vb.fill(VK_NULL_HANDLE);
         bound_vb_off.fill(0);
         bound_ib = VK_NULL_HANDLE;
@@ -722,8 +745,15 @@ struct Renderer {
         for (auto& e : buf_fast) if (e.g == &b) e.va = 0, e.g = nullptr;
     }
     void retire_image(GpuImage& im) {
+        auto snap = snaps.find(&im);
+        if (snap != snaps.end()) {
+            GpuImage& s = snap->second.im;
+            retired.push_back({frame_no, s.img, s.view, VK_NULL_HANDLE, VK_NULL_HANDLE, s.mem});
+            snaps.erase(snap);
+        }
         if (im.img != VK_NULL_HANDLE || im.mem != VK_NULL_HANDLE) {
-            retired.push_back({frame_no, im.img, im.view, im.att_view, VK_NULL_HANDLE, im.mem, im.view_srgb});
+            retired.push_back({frame_no, im.img, im.view, im.att_view, VK_NULL_HANDLE, im.mem, im.view_srgb,
+                               im.att_view_srgb});
         }
         im = GpuImage{};
         for (auto& e : img_fast) if (e.im == &im) e.va = 0, e.im = nullptr;
@@ -738,6 +768,7 @@ struct Renderer {
                 if (r.v0) vkDestroyImageView(dev, r.v0, nullptr);
                 if (r.v1) vkDestroyImageView(dev, r.v1, nullptr);
                 if (r.v2) vkDestroyImageView(dev, r.v2, nullptr);
+                if (r.v3 != VK_NULL_HANDLE) vkDestroyImageView(dev, r.v3, nullptr);
                 if (r.img) vkDestroyImage(dev, r.img, nullptr);
                 if (r.buf) vkDestroyBuffer(dev, r.buf, nullptr);
                 if (r.mem) vkFreeMemory(dev, r.mem, nullptr);
@@ -854,7 +885,7 @@ struct Renderer {
         levels = std::min(levels, full);
 
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        const bool srgb_capable = !wants_att && !fm.depth && !cube && !vol &&
+        const bool srgb_capable = !fm.depth && !cube && !vol &&
                                   (fm.fmt == VK_FORMAT_R8G8B8A8_UNORM || fm.fmt == VK_FORMAT_B8G8R8A8_UNORM);
         ci.flags = (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0) |
                    (srgb_capable ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0);
@@ -914,6 +945,11 @@ struct Renderer {
                               VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
             ai2.subresourceRange = {full_aspect, 0, 1, 0, 1};
             if (vkCreateImageView(dev, &ai2, nullptr, &im.att_view) != VK_SUCCESS) return false;
+            if (srgb_capable) {
+                ai2.format = srgb_of(fm.fmt);
+                if (vkCreateImageView(dev, &ai2, nullptr, &im.att_view_srgb) != VK_SUCCESS)
+                    im.att_view_srgb = VK_NULL_HANDLE;
+            }
         }
         return true;
     }
@@ -965,7 +1001,7 @@ struct Renderer {
         vkBeginCommandBuffer(fs->cb_main, &bi);
         rendering = false;
         cur_color = cur_depth = nullptr;
-        bound_pipeline = VK_NULL_HANDLE;
+        reset_cmd_state();  // new command buffers: nothing is bound any more
         return true;
     }
 
@@ -1149,6 +1185,7 @@ struct Renderer {
         if (!mk(dummy2d, static_cast<uint32_t>(d3d9res::Kind::Texture), 1)) return false;
         if (!mk(dummycube, static_cast<uint32_t>(d3d9res::Kind::CubeTexture), 1)) return false;
         if (!mk(dummy3d, static_cast<uint32_t>(d3d9res::Kind::VolumeTexture), 1)) return false;
+        if (!mk(dummywhite, static_cast<uint32_t>(d3d9res::Kind::Texture), 1)) return false;
         // Clear them to opaque black with a one-shot submission.
         VkCommandPool pool = slots[0].pool;
         VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1162,7 +1199,8 @@ struct Renderer {
         vkBeginCommandBuffer(cb, &bi);
         VkClearColorValue black{};
         black.float32[3] = 1.0f;
-        for (GpuImage* im : {&dummy2d, &dummycube, &dummy3d}) {
+        for (GpuImage* im : {&dummy2d, &dummycube, &dummy3d, &dummywhite}) {
+            if (im == &dummywhite) black.float32[0] = black.float32[1] = black.float32[2] = 1.0f;
             barrier(cb, *im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, im->layers};
             vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &r);
@@ -1438,10 +1476,17 @@ struct Renderer {
                 off += (static_cast<uint64_t>(lw) * lh * 4 + 15) & ~15ull;
             }
         }
-        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdCopyBufferToImage(fs->cb_up, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VkCommandBuffer ucb = fs->cb_up;
+        if (im.can_rt) {
+            end_rendering();
+            ucb = fs->cb_main;
+            im.pc_color = false;  // the CPU copy is newer than a pending clear
+        }
+        ++im.writes;
+        barrier(ucb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(ucb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                static_cast<uint32_t>(regions.size()), regions.data());
-        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        barrier(ucb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         retire_buffer(st);
         ++g_stats.tex_uploads;
         g_stats.tex_bytes += total;
@@ -1503,10 +1548,17 @@ struct Renderer {
             }
         }
         // layout: -> TRANSFER_DST -> SHADER_READ (in the upload command buffer)
-        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdCopyBufferToImage(fs->cb_up, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VkCommandBuffer ucb = fs->cb_up;
+        if (im.can_rt) {
+            end_rendering();
+            ucb = fs->cb_main;
+            im.pc_color = false;  // the CPU copy is newer than a pending clear
+        }
+        ++im.writes;
+        barrier(ucb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyBufferToImage(ucb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                static_cast<uint32_t>(regions.size()), regions.data());
-        barrier(fs->cb_up, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        barrier(ucb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         retire_buffer(st);  // freed after the frames in flight finish
         ++g_stats.tex_uploads;
         g_stats.tex_bytes += total;
@@ -1654,14 +1706,88 @@ struct Renderer {
         reset_cmd_state();
     }
 
-    void begin_rendering(GpuImage* color, GpuImage* depth) {
-        if (rendering && cur_color == color && cur_depth == depth) return;
+    // Copy of a bound target so a draw can sample what it is also rendering to
+    // (undefined in Vulkan, gives block noise on refraction/soft-particle surfaces).
+    GpuImage* snapshot(GpuImage* src) {
+        Snap& sn = snaps[src];
+        if (sn.im.img == VK_NULL_HANDLE) {
+            GpuImage& s = sn.im;
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = src->fmt;
+            ci.extent = {src->w, src->h, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(dev, &ci, nullptr, &s.img) != VK_SUCCESS) return nullptr;
+            VkMemoryRequirements mr;
+            vkGetImageMemoryRequirements(dev, s.img, &mr);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = mr.size;
+            ai.memoryTypeIndex = find_mem(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+            if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(dev, &ai, nullptr, &s.mem) != VK_SUCCESS ||
+                vkBindImageMemory(dev, s.img, s.mem, 0) != VK_SUCCESS) return nullptr;
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = s.img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = src->fmt;
+            vi.components = map_format(src->d3d_format).swz;
+            vi.subresourceRange = {src->aspect, 0, 1, 0, 1};
+            if (vkCreateImageView(dev, &vi, nullptr, &s.view) != VK_SUCCESS) return nullptr;
+            s.fmt = src->fmt;
+            s.w = src->w;
+            s.h = src->h;
+            s.aspect = src->aspect;
+            s.stencil = src->stencil;
+            sn.writes = src->writes - 1;
+        }
+        if (sn.im.view == VK_NULL_HANDLE) return nullptr;  // creation failed earlier
+        if (sn.writes != src->writes) {
+            end_rendering();
+            barrier(fs->cb_main, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            barrier(fs->cb_main, sn.im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageCopy c{};
+            c.srcSubresource = c.dstSubresource = {src->aspect, 0, 0, 1};
+            c.extent = {src->w, src->h, 1};
+            vkCmdCopyImage(fs->cb_main, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sn.im.img,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            barrier(fs->cb_main, sn.im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            sn.writes = src->writes;
+        }
+        return &sn.im;
+    }
+
+    // Texture ready to be sampled by a draw into `color`/`depth` (may end the pass).
+    GpuImage* prepare_texture(uint64_t va, uint32_t dim, GpuImage* color, GpuImage* depth) {
+        GpuImage* t = get_texture(va, dim);
+        if (__builtin_expect(white_textures(), 0) && dim == 2 && !t->can_rt && t != &dummy2d) return &dummywhite;
+        const bool need_clear = t->pc_color || t->pc_depth || t->pc_stencil;
+        if (need_clear) {
+            end_rendering();
+            flush_clear(t);
+        }
+        if (__builtin_expect(t == color || t == depth, 0)) {
+            if (GpuImage* s = snapshot(t)) return s;
+        }
+        if (__builtin_expect(t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0)) {
+            end_rendering();  // barriers are illegal inside a rendering pass
+            barrier(fs->cb_main, *t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+        return t;
+    }
+
+    void begin_rendering(GpuImage* color, GpuImage* depth, bool srgb = false) {
+        srgb = srgb && color->att_view_srgb != VK_NULL_HANDLE;
+        if (rendering && cur_color == color && cur_depth == depth && cur_srgb == srgb) return;
         end_rendering();
         barrier(fs->cb_main, *color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (depth) barrier(fs->cb_main, *depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
         VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        ca.imageView = color->att_view;
+        ca.imageView = srgb ? color->att_view_srgb : color->att_view;
         ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         ca.loadOp = color->pc_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1694,6 +1820,7 @@ struct Renderer {
         rendering = true;
         cur_color = color;
         cur_depth = depth;
+        cur_srgb = srgb;
         rt_w = color->w;
         rt_h = color->h;
         bound_pipeline = VK_NULL_HANDLE;
@@ -1889,7 +2016,9 @@ struct Renderer {
         k.decl = rec.vertex_declaration_hash;
         for (uint32_t i = 0; i < kMaxBindings; ++i) k.stride[i] = strides[i];
         k.topology = topology_d3d;
-        k.color_fmt = color->fmt;
+        const bool srgb_write = rec.rs.srgb_write_enable && color->att_view_srgb != VK_NULL_HANDLE;
+        const VkFormat color_format = srgb_write ? srgb_of(color->fmt) : color->fmt;
+        k.color_fmt = color_format;
         k.depth_fmt = depth ? depth->fmt : 0;
         const bool has_depth = depth != nullptr;
         k.zenable = has_depth && rec.rs.zenable ? 1 : 0;
@@ -1902,12 +2031,25 @@ struct Renderer {
         k.dst = rec.rs.dest_blend;
         k.op = rec.rs.blend_op;
         k.cmask = rec.rs.color_write_enable & 0xF;
+        if (rec.rs.separate_alpha_enable && rec.rs.alpha_blend_enable) {
+            k.src_a = rec.rs.src_blend_alpha;
+            k.dst_a = rec.rs.dest_blend_alpha;
+            k.op_a = rec.rs.blend_op_alpha;
+        }
+        k.inst_mask = instance_mask(rec);
         k.stencil = (has_depth && depth->stencil && rec.rs.stencil_enable) ? 1 : 0;
         if (k.stencil) {
             k.sfail = rec.rs.stencil_fail;
             k.szfail = rec.rs.stencil_zfail;
             k.spass = rec.rs.stencil_pass;
             k.sfunc = rec.rs.stencil_func;
+            if (rec.rs.two_sided_stencil) {
+                k.two_sided = 1;
+                k.cfail = rec.rs.ccw_stencil_fail;
+                k.czfail = rec.rs.ccw_stencil_zfail;
+                k.cpass = rec.rs.ccw_stencil_pass;
+                k.cfunc = rec.rs.ccw_stencil_func;
+            }
         }
         if (last_pkey_valid && std::memcmp(&k, &last_pkey, sizeof(k)) == 0) {
             for (uint32_t i = 0; i < 16; ++i) bind_map[i] = last_pipe_entry.bind_map[i];
@@ -1943,7 +2085,9 @@ struct Renderer {
             if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
                 if (stream_to_binding[e->stream] < 0) {
                     stream_to_binding[e->stream] = static_cast<int>(nb);
-                    binds[nb] = {nb, std::max(strides[e->stream], 1u), VK_VERTEX_INPUT_RATE_VERTEX};
+                    binds[nb] = {nb, std::max(strides[e->stream], 1u),
+                                 (k.inst_mask >> e->stream) & 1u ? VK_VERTEX_INPUT_RATE_INSTANCE
+                                                                 : VK_VERTEX_INPUT_RATE_VERTEX};
                     ++nb;
                 }
                 a.binding = static_cast<uint32_t>(stream_to_binding[e->stream]);
@@ -1980,6 +2124,7 @@ struct Renderer {
         rs.cullMode = (rec.rs.cull_mode == 2) ? VK_CULL_MODE_FRONT_BIT : (rec.rs.cull_mode == 3 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
         rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
         rs.lineWidth = 1.0f;
+        rs.depthBiasEnable = VK_TRUE;  // values are dynamic state
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
@@ -1994,6 +2139,12 @@ struct Renderer {
             so.passOp = static_cast<VkStencilOp>(std::clamp<uint32_t>(rec.rs.stencil_pass, 1, 8) - 1);
             so.compareOp = static_cast<VkCompareOp>(std::clamp<uint32_t>(rec.rs.stencil_func, 1, 8) - 1);
             ds.front = ds.back = so;
+            if (k.two_sided) {  // front = clockwise (see frontFace), back = the D3D9 CCW states
+                ds.back.failOp = static_cast<VkStencilOp>(std::clamp<uint32_t>(k.cfail, 1, 8) - 1);
+                ds.back.depthFailOp = static_cast<VkStencilOp>(std::clamp<uint32_t>(k.czfail, 1, 8) - 1);
+                ds.back.passOp = static_cast<VkStencilOp>(std::clamp<uint32_t>(k.cpass, 1, 8) - 1);
+                ds.back.compareOp = static_cast<VkCompareOp>(std::clamp<uint32_t>(k.cfunc, 1, 8) - 1);
+            }
         }
         VkPipelineColorBlendAttachmentState cba{};
         cba.blendEnable = rec.rs.alpha_blend_enable ? VK_TRUE : VK_FALSE;
@@ -2005,22 +2156,28 @@ struct Renderer {
         cba.srcAlphaBlendFactor = cba.srcColorBlendFactor;
         cba.dstAlphaBlendFactor = cba.dstColorBlendFactor;
         cba.alphaBlendOp = cba.colorBlendOp;
+        if (k.src_a != 0) {
+            bool bs = false, bd = false;
+            cba.srcAlphaBlendFactor = blend_factor(k.src_a, true, &bs);
+            cba.dstAlphaBlendFactor = blend_factor(k.dst_a, false, &bd);
+            cba.alphaBlendOp = blend_op(k.op_a);
+        }
         cba.colorWriteMask = rec.rs.color_write_enable & 0xF;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &cba;
         const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                                       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
-                                      VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+                                      VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS};
         VkPipelineDynamicStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dsi.dynamicStateCount = 5;
+        dsi.dynamicStateCount = 6;
         dsi.pDynamicStates = dyn;
 
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs->mod, "main", nullptr};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ps->mod, "main", nullptr};
 
-        VkFormat cfmt = color->fmt;
+        VkFormat cfmt = color_format;
         VkPipelineRenderingCreateInfo rci{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         rci.colorAttachmentCount = 1;
         rci.pColorAttachmentFormats = &cfmt;
@@ -2068,6 +2225,15 @@ struct Renderer {
         return pipe;
     }
 
+    // Bit per stream holding per-instance data (SetStreamSourceFreq).
+    static uint32_t instance_mask(const DrawRecord& rec) {
+        if ((rec.stream_freq[0] & 0x40000000u) == 0) return 0;  // not D3DSTREAMSOURCE_INDEXEDDATA
+        uint32_t m = 0;
+        for (uint32_t i = 1; i < 16; ++i)
+            if (rec.stream_freq[i] & 0x80000000u) m |= 1u << i;  // D3DSTREAMSOURCE_INSTANCEDATA
+        return m;
+    }
+
     bool has_fill_non_solid() const { return true; }  // device enables it when supported; harmless otherwise
 
     std::array<int, 16> bind_map{};
@@ -2087,6 +2253,7 @@ struct Renderer {
             if (full) {
                 if (rendering && cur_color == color) end_rendering();  // restart the pass with CLEAR
                 color->pc_color = true;
+                ++color->writes;
                 color->pc_rgba[0] = static_cast<float>((c.color >> 16) & 0xFF) / 255.0f;
                 color->pc_rgba[1] = static_cast<float>((c.color >> 8) & 0xFF) / 255.0f;
                 color->pc_rgba[2] = static_cast<float>(c.color & 0xFF) / 255.0f;
@@ -2098,6 +2265,7 @@ struct Renderer {
         if (depth != nullptr) {
             if (full) {
                 if (rendering && cur_depth == depth) end_rendering();
+                ++depth->writes;
                 if (c.flags & 2) { depth->pc_depth = true; depth->pc_z = c.z; }
                 if ((c.flags & 4) && depth->stencil) { depth->pc_stencil = true; depth->pc_s = c.stencil; }
             } else {
@@ -2110,7 +2278,9 @@ struct Renderer {
         GpuImage* col = color ? color : cur_color;
         GpuImage* dep = depth ? depth : cur_depth;
         if (col == nullptr) return;
-        begin_rendering(col, dep);
+        begin_rendering(col, dep, col == cur_color && cur_srgb);
+        ++col->writes;
+        if (dep) ++dep->writes;
         VkClearAttachment ca[2]{};
         uint32_t n = 0;
         if (color != nullptr) {
@@ -2197,16 +2367,14 @@ struct Renderer {
 
         // sampled textures must not be in attachment layout: prepare them first (may end the pass)
         GpuImage* tex[16] = {};
+        GpuImage* vtex[4] = {};
         for (const sm3::SamplerDecl& s : ps->info.samplers) {
             if (s.reg >= 16) continue;
-            GpuImage* t = get_texture(rec.bound_samplers & (1u << s.reg) ? rec.textures[s.reg].texture : 0, s.dim);
-            tex[s.reg] = t;
-            const bool need_clear = t->pc_color || t->pc_depth || t->pc_stencil;
-            if (__builtin_expect(need_clear || t->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0)) {
-                end_rendering();  // barriers are illegal inside a rendering pass
-                if (need_clear) flush_clear(t);
-                barrier(fs->cb_main, *t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            }
+            tex[s.reg] = prepare_texture(rec.bound_samplers & (1u << s.reg) ? rec.textures[s.reg].texture : 0,
+                                         s.dim, color, depth);
+        }
+        for (const sm3::SamplerDecl& s : vs->info.samplers) {
+            if (s.reg < 4) vtex[s.reg] = prepare_texture(rec.vs_textures[s.reg], s.dim, color, depth);
         }
 
         // vertex / index data
@@ -2265,7 +2433,9 @@ struct Renderer {
             return;
         }
 
-        begin_rendering(color, depth);
+        begin_rendering(color, depth, rec.rs.srgb_write_enable != 0);
+        ++color->writes;
+        if (depth && (rec.rs.z_write_enable || rec.rs.stencil_enable)) ++depth->writes;
         last_color = color;
         frame_drew = true;
         if (color->drawn_frame != frame_no) {
@@ -2434,6 +2604,24 @@ struct Renderer {
             bound_stencil_valid = true;
         }
 
+        // depth bias: D3D9 gives it in depth units, Vulkan in multiples of the format's resolution
+        float d3d_bias = 0.0f, d3d_slope = 0.0f;
+        std::memcpy(&d3d_bias, &rec.rs.depth_bias, 4);
+        std::memcpy(&d3d_slope, &rec.rs.slope_scale_bias, 4);
+        float bias = 0.0f;
+        if (depth != nullptr && std::isfinite(d3d_bias)) {
+            const float units = depth->fmt == VK_FORMAT_D16_UNORM ? 65536.0f
+                                : (depth->fmt == VK_FORMAT_D24_UNORM_S8_UINT ? 16777216.0f : 8388608.0f);
+            bias = d3d_bias * units;
+        }
+        if (!std::isfinite(d3d_slope)) d3d_slope = 0.0f;
+        if (!bound_bias_valid || bound_bias != bias || bound_slope != d3d_slope) {
+            vkCmdSetDepthBias(cb, bias, 0.0f, d3d_slope);
+            bound_bias = bias;
+            bound_slope = d3d_slope;
+            bound_bias_valid = true;
+        }
+
         // push constants: half pixel (1/vp) and alpha ref
         float pc[4] = {1.0f / vw, 1.0f / vh, static_cast<float>(rec.rs.alpha_ref & 0xFF) / 255.0f, 0.0f};
         if (!bound_pc_valid || std::memcmp(bound_pc, pc, sizeof(pc)) != 0) {
@@ -2474,9 +2662,9 @@ struct Renderer {
         }
         for (const sm3::SamplerDecl& s : vs->info.samplers) {
             if (s.reg >= 4 || ni >= 20) continue;
-            GpuImage* t = (s.dim == 3) ? &dummycube : (s.dim == 4 ? &dummy3d : &dummy2d);
+            GpuImage* t = vtex[s.reg];
             dbind[ni] = 18 + s.reg;
-            ii[ni] = {default_sampler, t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            ii[ni] = {get_sampler(rec.vs_samplers[s.reg]), t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             ++ni;
         }
         const bool same_desc = bound_desc_valid && bound_vs_o == vs_o && bound_ps_o == ps_o && bound_desc_ni == ni &&
@@ -2538,7 +2726,9 @@ struct Renderer {
                 bound_ib_off = ib_off;
                 bound_it = it;
             }
-            vkCmdDrawIndexed(cb, vcount, 1, up ? 0 : rec.start_index,
+            const uint32_t instances = (!up && (rec.stream_freq[0] & 0x40000000u))
+                                           ? std::max(rec.stream_freq[0] & 0x3FFFFFFFu, 1u) : 1u;
+            vkCmdDrawIndexed(cb, vcount, instances, up ? 0 : rec.start_index,
                              up ? 0 : static_cast<int32_t>(rec.base_vertex), 0);
         } else {
             vkCmdDraw(cb, vcount, 1, up ? 0 : rec.start_vertex, 0);

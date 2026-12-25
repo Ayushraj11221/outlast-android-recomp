@@ -124,6 +124,10 @@ struct RenderStateRecord {
     uint32_t stencil_mask = 0;
     uint32_t stencil_write_mask = 0;
     uint32_t scissor_test_enable = 0;
+    uint32_t two_sided_stencil = 0;
+    uint32_t ccw_stencil_fail = 0, ccw_stencil_zfail = 0, ccw_stencil_pass = 0, ccw_stencil_func = 0;
+    uint32_t separate_alpha_enable = 0, src_blend_alpha = 0, dest_blend_alpha = 0, blend_op_alpha = 0;
+    uint32_t depth_bias = 0, slope_scale_bias = 0;
 };
 
 struct DrawRecord {
@@ -169,6 +173,9 @@ struct DrawRecord {
     uint32_t bound_samplers = 0;  // bitmask of samplers with a non-null texture
     TextureRecord textures[kMaxSamplers];
     SamplerRecord samplers[kMaxSamplers];
+    uint32_t stream_freq[kMaxStreams] = {};
+    uint64_t vs_textures[4] = {};
+    SamplerRecord vs_samplers[4];
 
     uint64_t render_target = 0;
     uint32_t render_target_valid = 0;

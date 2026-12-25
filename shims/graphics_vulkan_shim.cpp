@@ -201,7 +201,7 @@ void d3d9_get_device_caps(CPUContext* ctx) noexcept {
         mem_write<uint32_t>(ctx->r9 + 104, 4096);          // MaxTextureAspectRatio
         mem_write<uint32_t>(ctx->r9 + 108, 16);            // MaxAnisotropy
         mem_write<uint32_t>(ctx->r9 + 112, 0x501502F9U);   // MaxVertexW (1e10f)
-        mem_write<uint32_t>(ctx->r9 + 136, 0xFFU);         // StencilCaps
+        mem_write<uint32_t>(ctx->r9 + 136, 0x1FFU);        // StencilCaps incl. TWOSIDED
         mem_write<uint32_t>(ctx->r9 + 140, 0xFFFFFFFFU);   // FVFCaps
         mem_write<uint32_t>(ctx->r9 + 144, 0xFFFFFFFFU);   // TextureOpCaps
         mem_write<uint32_t>(ctx->r9 + 148, 8);             // MaxTextureBlendStages

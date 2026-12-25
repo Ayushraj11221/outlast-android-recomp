@@ -260,7 +260,16 @@ DeviceState::DeviceState() noexcept {
         {174, 0},           // D3DRS_SCISSORTESTENABLE  = FALSE
         {175, 0},           // D3DRS_SLOPESCALEDEPTHBIAS = 0.0f
         {176, 0},           // D3DRS_ANTIALIASEDLINEENABLE = FALSE
+        {185, 0},           // D3DRS_TWOSIDEDSTENCILMODE = FALSE
+        {186, 1},           // D3DRS_CCW_STENCILFAIL     = KEEP
+        {187, 1},           // D3DRS_CCW_STENCILZFAIL    = KEEP
+        {188, 1},           // D3DRS_CCW_STENCILPASS     = KEEP
+        {189, 8},           // D3DRS_CCW_STENCILFUNC     = ALWAYS
         {195, 0},           // D3DRS_DEPTHBIAS          = 0.0f
+        {206, 0},           // D3DRS_SEPARATEALPHABLENDENABLE = FALSE
+        {207, 2},           // D3DRS_SRCBLENDALPHA       = ONE
+        {208, 1},           // D3DRS_DESTBLENDALPHA      = ZERO
+        {209, 1},           // D3DRS_BLENDOPALPHA        = ADD
     };
     for (auto& d : kRenderDefaults) {
         data.render_state[d.index] = d.value;
@@ -278,6 +287,9 @@ DeviceState::DeviceState() noexcept {
         data.sampler_state[s][8] = 0;  // D3DSAMP_MIPMAPLODBIAS = 0.0f
         data.sampler_state[s][9] = 0;  // D3DSAMP_MAXMIPLEVEL = 0
         data.sampler_state[s][10] = 1; // D3DSAMP_MAXANISOTROPY = 1
+    }
+    for (uint32_t s = 0; s < kStreamCount; ++s) {
+        data.stream_freq[s] = 1;
     }
     data.software_vertex_processing = 0;
     data.npatch_mode = 0.0f;
@@ -1374,6 +1386,32 @@ bool device_draw_state(DrawDeviceState* out) noexcept {
         out->stencil_mask = s.render_state[kRsStencilMask];
         out->stencil_write_mask = s.render_state[kRsStencilWriteMask];
         out->scissor_test_enable = s.render_state[kRsScissorTestEnable];
+        out->two_sided_stencil = s.render_state[185];
+        out->ccw_stencil_fail = s.render_state[186];
+        out->ccw_stencil_zfail = s.render_state[187];
+        out->ccw_stencil_pass = s.render_state[188];
+        out->ccw_stencil_func = s.render_state[189];
+        out->separate_alpha_enable = s.render_state[206];
+        out->src_blend_alpha = s.render_state[207];
+        out->dest_blend_alpha = s.render_state[208];
+        out->blend_op_alpha = s.render_state[209];
+        out->depth_bias = s.render_state[195];
+        out->slope_scale_bias = s.render_state[175];
+        for (uint32_t i = 0; i < kDrawSnapshotStreams; ++i) {
+            out->stream_freq[i] = s.stream_freq[i];
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t slot = kMaxTexStages + i;
+            out->vs_textures[i] = s.textures[slot];
+            out->vs_sampler[i][0] = s.sampler_state[slot][kSampAddressU];
+            out->vs_sampler[i][1] = s.sampler_state[slot][kSampAddressV];
+            out->vs_sampler[i][2] = s.sampler_state[slot][kSampAddressW];
+            out->vs_sampler[i][3] = s.sampler_state[slot][kSampMagFilter];
+            out->vs_sampler[i][4] = s.sampler_state[slot][kSampMinFilter];
+            out->vs_sampler[i][5] = s.sampler_state[slot][kSampMipFilter];
+            out->vs_sampler[i][6] = s.sampler_state[slot][kSampMaxAnisotropy];
+            out->vs_sampler[i][7] = s.sampler_state[slot][kSampSrgbTexture];
+        }
         for (uint32_t i = 0; i < 4; ++i) {
             out->viewport[i] = s.viewport[i];
             out->scissor[i] = s.scissor[i];

@@ -317,6 +317,32 @@ void fill_from_state(DrawRecord* rec) noexcept {
     rs.stencil_mask = st.stencil_mask;
     rs.stencil_write_mask = st.stencil_write_mask;
     rs.scissor_test_enable = st.scissor_test_enable;
+    rs.two_sided_stencil = st.two_sided_stencil;
+    rs.ccw_stencil_fail = st.ccw_stencil_fail;
+    rs.ccw_stencil_zfail = st.ccw_stencil_zfail;
+    rs.ccw_stencil_pass = st.ccw_stencil_pass;
+    rs.ccw_stencil_func = st.ccw_stencil_func;
+    rs.separate_alpha_enable = st.separate_alpha_enable;
+    rs.src_blend_alpha = st.src_blend_alpha;
+    rs.dest_blend_alpha = st.dest_blend_alpha;
+    rs.blend_op_alpha = st.blend_op_alpha;
+    rs.depth_bias = st.depth_bias;
+    rs.slope_scale_bias = st.slope_scale_bias;
+    for (uint32_t i = 0; i < kMaxStreams; ++i) {
+        rec->stream_freq[i] = st.stream_freq[i];
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        rec->vs_textures[i] = st.vs_textures[i];
+        SamplerRecord& s = rec->vs_samplers[i];
+        s.address_u = st.vs_sampler[i][0];
+        s.address_v = st.vs_sampler[i][1];
+        s.address_w = st.vs_sampler[i][2];
+        s.mag_filter = st.vs_sampler[i][3];
+        s.min_filter = st.vs_sampler[i][4];
+        s.mip_filter = st.vs_sampler[i][5];
+        s.max_anisotropy = st.vs_sampler[i][6];
+        s.srgb = st.vs_sampler[i][7];
+    }
 }
 
 // Appends the record and, when given, the UP bytes. `vtx`/`idx` are host

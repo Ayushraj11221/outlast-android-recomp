@@ -151,6 +151,13 @@ struct DrawDeviceState {
     uint32_t stencil_mask = 0;
     uint32_t stencil_write_mask = 0;
     uint32_t scissor_test_enable = 0;
+    uint32_t two_sided_stencil = 0;
+    uint32_t ccw_stencil_fail = 0, ccw_stencil_zfail = 0, ccw_stencil_pass = 0, ccw_stencil_func = 0;
+    uint32_t separate_alpha_enable = 0, src_blend_alpha = 0, dest_blend_alpha = 0, blend_op_alpha = 0;
+    uint32_t depth_bias = 0, slope_scale_bias = 0;  // float bit patterns
+    uint32_t stream_freq[kDrawSnapshotStreams]{};
+    uint64_t vs_textures[4]{};   // samplers 257..260
+    uint32_t vs_sampler[4][8]{};
     uint32_t viewport[4]{};  // X, Y, Width, Height
     float viewport_min_z = 0.0f;
     float viewport_max_z = 1.0f;
