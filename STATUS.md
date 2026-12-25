@@ -1,3 +1,12 @@
+# UPDATE 2026-12-25 evening (Claude)
+
+- In-game now works (menu UI and HUD still invisible; input works).
+- Fixed on main: renderer cached GPU copies by resource address, and new resources reusing an address drew old contents (suspected cause of shattered geometry and wrong textures). Not yet verified on device.
+- printf trace lines are now logged only for errors/warnings unless `diag.txt` exists.
+- Device-specific tuning lives on `perf/sd7s-gen3` only (armv8.4-a, tune cortex-a720). Do not merge into main: main stays universal.
+- Still open: missing Scaleform UI/HUD, night-vision black blotches and lighting, CPU cost of lifted code (render thread).
+- Skipped from the outside performance notes: matching preTransform to currentTransform (would bring back the rotated display).
+
 # UPDATE 2026-12-25 (Claude) - read before the section below
 
 - `fix/d3d9-renderer-bugs` is merged into `main`.
