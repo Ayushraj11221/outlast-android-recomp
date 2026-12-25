@@ -242,10 +242,22 @@ bool AdrenoVulkanBackend::create_swapchain(uint32_t width, uint32_t height) noex
     }
     swapchain_format_ = chosen_fmt.format;
 
+    const bool use_identity = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) != 0;
+    const VkSurfaceTransformFlagBitsKHR pre_transform =
+        use_identity ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+    const bool rot_90_or_270 = (caps.currentTransform &
+                                (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
+                                 VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR |
+                                 VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR |
+                                 VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR)) != 0;
+
     swapchain_extent_ = caps.currentExtent;
     if (swapchain_extent_.width == UINT32_MAX) {
         swapchain_extent_.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         swapchain_extent_.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    } else if (use_identity && rot_90_or_270 && width > height &&
+               swapchain_extent_.height > swapchain_extent_.width) {
+        std::swap(swapchain_extent_.width, swapchain_extent_.height);
     }
 
     uint32_t image_count = std::max(caps.minImageCount, kMaxFramesInFlight);
@@ -263,7 +275,7 @@ bool AdrenoVulkanBackend::create_swapchain(uint32_t width, uint32_t height) noex
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    sci.preTransform = pre_transform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = present_mode_;
     sci.clipped = VK_TRUE;
@@ -272,9 +284,11 @@ bool AdrenoVulkanBackend::create_swapchain(uint32_t width, uint32_t height) noex
         VK_LOGE("vkCreateSwapchainKHR failed (%ux%u)", swapchain_extent_.width, swapchain_extent_.height);
         return false;
     }
-    VK_LOGI("Vulkan swapchain created: %ux%u, presentMode=%d, minImages=%u",
+    VK_LOGI("Vulkan swapchain created: %ux%u, presentMode=%d, minImages=%u, curTransform=0x%x, preTransform=0x%x",
             swapchain_extent_.width, swapchain_extent_.height,
-            static_cast<int>(present_mode_), image_count);
+            static_cast<int>(present_mode_), image_count,
+            static_cast<unsigned>(caps.currentTransform),
+            static_cast<unsigned>(sci.preTransform));
 
     uint32_t sc_count = 0;
     vkGetSwapchainImagesKHR(device_, swapchain_, &sc_count, nullptr);
