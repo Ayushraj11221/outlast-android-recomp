@@ -1,4 +1,55 @@
-# CURRENT STATE (updated 2026-12-21) - READ THIS FIRST
+# CURRENT STATE (updated 2026-12-25) - READ THIS FIRST
+
+**Branch:** `fix/d3d9-renderer-bugs` (based on `main` `b93bed6`). **CI builds succeeded** for both commits (`51640318371` for `19cff18`, `51707601947` for `2a9ff04`; shim-only fast rebuild ~3.5–5.5 min).
+
+## What was fixed on `fix/d3d9-renderer-bugs` (verified on device)
+1. **Commit `19cff18` — D3D9/SM3 correctness fixes (no extra logging added):**
+   - **DXT1 (`BC1`) wrong offset / 8-byte OOB read** (`shims/d3d9_vk_renderer.cpp`, `decode_bc_block`): reads endpoints/indices from `dxt1 ? s : (s + 8)` instead of always `s + 8`.
+   - **`cpu_gen` ping-pong, read-only unlocks, depth uploads**:
+     - `shims/d3d9_resources.cpp`: tracks `locked_readonly` (`D3DLOCK_READONLY = 0x10`) in `lock_rect_common` / `unlock_common` and skips `dirty_bump` on read-only unlocks.
+     - `shims/d3d9_resources.cpp`: `dirty_bump` bumps `container->cpu_gen` only when a container exists (single source of truth).
+     - `shims/d3d9_vk_renderer.cpp`: `get_target` compares against `owner.cpu_generation` (was `v.cpu_generation + owner.cpu_generation`) and skips `upload_texture` when `depth == true`.
+   - **Skipped clears on `SHADER_READ_ONLY_OPTIMAL` targets** (`shims/d3d9_vk_renderer.cpp`, `on_draw`): checks `pc_color || pc_depth || pc_stencil` in addition to layout before sampling, calling `flush_clear`.
+   - **Format swizzles** (`shims/d3d9_vk_renderer.cpp`, `map_format`): `D3DFMT_A4R4G4B4` (`26`) fixed to `{G, R, A, B}`; `X8B8G8R8` (`33`) sets `m.swz.a = ONE`; removed unused `I` alias.
+   - **SM3 interpolant location collisions** (`shims/sm3_spirv.cpp`, `io_location`): `TEXCOORD0..9 -> 0..9`, `COLOR0..1 -> 10..11`, `FOG/NORMAL/TANGENT/BINORMAL -> 12..15`, higher indices (`TEXCOORD10..15`, `COLOR2..3`, `PSIZE`, default) `-> 16..28`.
+   - **Secondary**: `get_texture` stale check now checks `im.d` and (for non-RT) clamped `im.levels`; `D_POW` in `sm3_spirv.cpp` clamps `abs(a)` with `1e-6f` before `G_Pow`.
+   - Note: `g++ -std=c++17 -fsyntax-only -Wall -Wextra` passed cleanly on `sm3_spirv.cpp` and `d3d9_resources.cpp`; `d3d9_vk_renderer.cpp` requires Android NDK `vulkan/vulkan.h` (verified via CI).
+2. **Commit `2a9ff04` — Rotated/squashed display fix (`shims/dxvk_adreno_backend.cpp`):**
+   - Root cause: `sci.preTransform = caps.currentTransform` on a landscape Android view where the panel is naturally portrait (`ROTATE_90`/`270`), while `do_present()` does an axis-aligned `vkCmdBlitImage`. Result was a 90°-rotated, horizontally squashed strip.
+   - Fix: prefer `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` when in `caps.supportedTransforms`, swap `swapchain_extent_` from portrait to landscape when overriding a 90°/270° `currentTransform` to `IDENTITY`, and print `curTransform`/`preTransform` in the existing `Vulkan swapchain created` log line.
+
+## Verified on device (2026-12-25)
+- **Visuals are now clean, upright, full 16:9!** Confirmed on phone screenshots at frame 36 (upright wheelchair hallway) and frame 554 (the real menu's slow ~25° Dutch-angle tilt looking at the glowing window/doorway, matching the real PC game reference).
+- **No crashes** through frame 554+; `texUp` stopped climbing (`201–206`, no RT ping-pong); `skip{decl=0 shader=0 pipe=0 ring=0 vb=0 rt=0 topo=0}`; `texDummy=0`; `[VKR] vertex formats NOT supported for fetch: none`.
+- **LUT is alive:** `lutsrc` has real non-black gradient pixels (`ff000000 ff030d07 ff0d2017...`), `rt8` `256x16` `maxRGB=230 litPixels=3816/4096`.
+- **Performance (unchanged, still CPU-bound ~7–8 FPS):** `wall ~6375–7915 ms / 60 frames` (~106–132 ms/frame), `draws ~209k–213k / 60 frames` (~3,500 draws/frame), `renderer: draw ~1.7–2.1s, clear ~110–140ms, present ~70–96ms` (~33 ms/frame, `draw_us ~8.2–10.0`), `gpuwait=2–5ms` (GPU idle). `t1021` (render thread) is 99.8% busy running lifted UE3 code; `t1001` (main thread) is ~83% blocked in `WaitForSingleObject`.
+  - Breakdown from `diag` at frame 100: `rt3` (`768x768` shadow map, `d3dfmt=114`) = **2,682 draws**; `rt1` (HDR scene, `d3dfmt=113`) = **827 draws**; `rt4` (light/shadow attenuation) = **24 draws**; everything else = 1–7 draws.
+
+## Open issues / exact next steps (do NOT re-diagnose from scratch)
+1. **Main menu UI (`OUTLAST` logo + `Continue/New Game/...`) is missing:**
+   - **Key finding from `diag` at frame 100:** `rt0 1920x1080 fmt=44 d3dfmt=21 draws=1 maxRGB=240 litPixels=90682/129600 [PRESENTED]`.
+   - There are **zero** Scaleform GFx UI draws on `rt0` (only the single `ps=9a0bfab9` composite draw).
+   - **Next step:** Ask user for `/sdcard/Download/outlast_menu.txt` (`[PRESENTED]` counts across frames, `UNSHIMMED`/`ASSERT`/`FAIL`/`MISSING`, and `gfx`/`scaleform`/`menu`/`bink`/`movie`/`frontend`/`swf`/`font` lines from `iat_trace.log`). If Scaleform *is* drawing later than frame 100, check missing D3D9 states in `d3d9_vk_renderer.cpp`: `SEPARATEALPHABLEND`, `srgb_write_enable`, two-sided stencil, depth bias, and stale UP buffer bindings on streams > 0.
+2. **Intros & audio intentionally disabled during bring-up:**
+   - `shims/kernel32_shim.cpp:1200-1205` passes `-nosound -nomovies` to `OLGame.exe`.
+   - `shims/media_audio_shim.cpp:16-26` stubs all 19 `BINKW64.DLL` functions to return `0`.
+   - Leave `-nosound -nomovies` off until menu + rendering are complete; then wire audio first.
+3. **FPS (CPU-bound ~7–8 FPS; Winlator runs at 60 FPS on same phone):**
+   - 71% of frame time (~87 ms) is lifted UE3 code on `t1021`; 29% (~33 ms) is D3D9 shim/Vulkan draw submission.
+   - Highest-leverage immediate test: `DynamicShadows=False` in `/sdcard/Outlast/Engine/Config/BaseSystemSettings.ini` (cuts the 2,682 shadow draws/frame; do NOT give the user slow `find` commands in Termux, use the direct path).
+   - Longer-term: native HLE replacements for hot functions, reducing per-draw overhead in `d3d9_recorder`/`d3d9_vk_renderer`, VMA (`vk_mem_alloc.h`), `volk`, hardware BC support (`textureCompressionBC`) with `bcdec` fallback, or migrating to `dxvk-native` (`dxvk_adreno_backend.cpp` already exists).
+4. **Remaining secondary renderer bugs (not blocking current image, worth fixing after menu):**
+   - `decl_format` uses `USCALED`/`SSCALED` while `get_device_caps` advertises `DeclTypes = 0x3FF`.
+   - `on_draw` binds black dummy textures for VS samplers.
+   - `get_pipeline` ignores `SEPARATEALPHABLEND`, `srgb_write_enable`, two-sided stencil, depth bias, and hardcodes `has_fill_non_solid()` to `true`.
+   - `buffers[va]`/`images[va]` keyed only by raw pointer (ABA risk on recycled addresses); UP draws with >1 stream leave stale buffers on streams > 0.
+   - Earlier `w62` snippet had a `SIGSEGV` (`reason=2 status=11`, no backtrace); `19cff18` fixed the DXT1 OOB read, and the new build has not crashed. Keep an unstripped `.so` artifact when stripping for release.
+5. **Merge note:** `fix/d3d9-renderer-bugs` is NOT merged into `main` yet (agents push only to named branches).
+
+---
+
+# Previous state (2026-12-21)
+
 
 Project: static recompilation of Outlast (UE3, x86-64 PE) to C++ for Android ARM64 (Snapdragon 7s Gen 3, Adreno 810). Goal: 60 fps.
 Pipeline: lifter/pe_lifter.py lifts OLGame.exe (~128k functions) to C++ shards, runtime/cpu_context.h is the CPU/memory model, shims/ reimplement Win32, CRT and D3D9 (recorded in d3d9_recorder.cpp, rendered with Vulkan in d3d9_vk_renderer.cpp, SM3->SPIR-V in sm3_spirv.cpp). A lifter/ or cpu_context.h change forces a ~40 min CI rebuild, shim-only changes about 5 min.
