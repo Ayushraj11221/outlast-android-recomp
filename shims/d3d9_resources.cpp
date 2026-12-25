@@ -277,6 +277,7 @@ std::unordered_map<uint64_t, Resource*>& registry() noexcept {
 }
 
 std::atomic<uint64_t> g_registry_epoch{1};
+std::atomic<uint64_t> g_last_device{0};
 std::atomic<ReadbackFn> g_readback_hook{nullptr};
 
 struct LookupCacheEntry {
@@ -292,6 +293,9 @@ Resource* new_object(Kind kind, VtKind vt, uint64_t device) noexcept {
     auto* r = new (std::nothrow) Resource();
     if (r == nullptr) {
         return nullptr;
+    }
+    if (device != 0) {
+        g_last_device.store(device, std::memory_order_relaxed);
     }
     r->vtbl = vtable_for(vt);
     r->kind = kind;
@@ -2057,14 +2061,16 @@ uint64_t get_or_create_backbuffer(uint32_t width, uint32_t height, uint32_t form
     static Resource* cached = nullptr;
     if (width == 0) width = outlast::shims::render_size().w;
     if (height == 0) height = outlast::shims::render_size().h;
+    const uint64_t dev = g_last_device.load(std::memory_order_relaxed);
     // Real GetBackBuffer AddRefs; the game Releases. Keep one permanent ref of our
     // own so the surface is never destroyed under the cached pointer.
     if (cached != nullptr && cached->width == width && cached->height == height &&
         cached->format == format) {
+        if (cached->device == 0 && dev != 0) cached->device = dev;
         cached->ref.fetch_add(1, std::memory_order_acq_rel);
         return reinterpret_cast<uint64_t>(cached);
     }
-    Resource* r = create_surface_object(0, width, height, format, 1 /* D3DUSAGE_RENDERTARGET */,
+    Resource* r = create_surface_object(dev, width, height, format, 1 /* D3DUSAGE_RENDERTARGET */,
                                         0 /* D3DPOOL_DEFAULT */);
     if (r == nullptr) {
         return cached != nullptr ? reinterpret_cast<uint64_t>(cached) : 0;

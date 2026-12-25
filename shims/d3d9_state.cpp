@@ -352,10 +352,11 @@ template <typename Fn>
 void apply_state(Fn fn) noexcept {
     DeviceState& ds = state();
     std::lock_guard<std::mutex> guard(ds.lock);
-    fn(ds.data);
     if (ds.recording != nullptr) {
         fn(ds.recording->captured);
+        return;
     }
+    fn(ds.data);
 }
 
 template <typename Fn>
@@ -830,7 +831,7 @@ void device_get_software_vertex_processing(CPUContext* ctx) noexcept {
 // SetNPatchMode(this, FLOAT nSegments): the float arrives in xmm1.
 void device_set_npatch_mode(CPUContext* ctx) noexcept {
     note_slot(79);
-    const float segments = ctx->xmm[0].f32[0];  // first float argument -> xmm0
+    const float segments = ctx->xmm[1].f32[0];  // Win64: rcx=this, float arg1 in xmm1
     apply_state([&](StateData& s) { s.npatch_mode = segments; });
     ctx->rax = kS_OK;
 }

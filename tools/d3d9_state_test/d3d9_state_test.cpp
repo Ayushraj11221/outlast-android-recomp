@@ -467,7 +467,7 @@ int main() {
         check(c.rax == 1, "software vertex processing round trip");
 
         c = make_ctx();
-        c.xmm[0].f32[0] = 3.5f;  // a float argument goes to xmm0
+        c.xmm[1].f32[0] = 3.5f;  // Win64: rcx=this, float arg1 in xmm1
         d3d::device_set_npatch_mode(&c);
         c = make_ctx();
         d3d::device_get_npatch_mode(&c);

@@ -853,7 +853,9 @@ struct Renderer {
         // support gaps for block-compressed sampling/transfer on Android GPUs.
         bool decode_bc = false;
         if (fm.fmt == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || fm.fmt == VK_FORMAT_BC2_UNORM_BLOCK ||
-            fm.fmt == VK_FORMAT_BC3_UNORM_BLOCK) {
+            fm.fmt == VK_FORMAT_BC3_UNORM_BLOCK ||
+            ((fm.fmt == VK_FORMAT_BC4_UNORM_BLOCK || fm.fmt == VK_FORMAT_BC5_UNORM_BLOCK) &&
+             !format_ok(fm.fmt, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
             decode_bc = true;
             fm.fmt = VK_FORMAT_R8G8B8A8_UNORM;
             fm.swz = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
@@ -1226,10 +1228,31 @@ struct Renderer {
             default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         }
     }
+    struct SamplerFastEntry {
+        d3d9rec::SamplerRecord rec{};
+        VkSampler smp = VK_NULL_HANDLE;
+    };
+    SamplerFastEntry sampler_fast[64]{};
+
     VkSampler get_sampler(const d3d9rec::SamplerRecord& s) {
+        const uint64_t h = (static_cast<uint64_t>(s.address_u) * 0x9E3779B1u) ^
+                           (static_cast<uint64_t>(s.address_v) * 0x85EBCA6Bu) ^
+                           (static_cast<uint64_t>(s.address_w) * 0xC2B2AE35u) ^
+                           (static_cast<uint64_t>(s.mag_filter) << 8) ^
+                           (static_cast<uint64_t>(s.min_filter) << 12) ^
+                           (static_cast<uint64_t>(s.mip_filter) << 16) ^
+                           (static_cast<uint64_t>(s.max_anisotropy) << 20) ^
+                           (static_cast<uint64_t>(s.srgb) << 28);
+        SamplerFastEntry& fe = sampler_fast[(h ^ (h >> 16)) & 63];
+        if (__builtin_expect(fe.smp != VK_NULL_HANDLE && std::memcmp(&fe.rec, &s, sizeof(s)) == 0, 1)) {
+            return fe.smp;
+        }
         const uint64_t key = fnv(&s, sizeof(s));
         auto it = samplers.find(key);
-        if (it != samplers.end()) return it->second;
+        if (it != samplers.end()) {
+            fe = {s, it->second};
+            return it->second;
+        }
         VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         const bool aniso = (s.min_filter == 3 || s.mag_filter == 3) && s.max_anisotropy > 1 &&
                            limits.maxSamplerAnisotropy > 1.0f;
@@ -1248,6 +1271,7 @@ struct Renderer {
         VkSampler smp = VK_NULL_HANDLE;
         if (vkCreateSampler(dev, &ci, nullptr, &smp) != VK_SUCCESS) smp = default_sampler;
         samplers[key] = smp;
+        fe = {s, smp};
         return smp;
     }
 
@@ -1391,8 +1415,34 @@ struct Renderer {
         }
     }
 
-    // Decode one 4x4 block of DXT1/2/3/5 to 16 RGBA pixels (row-major).
+    // Decode one 8-byte BC4 (DXT5 alpha) 4x4 block into 16 8-bit values.
+    static void decode_bc4_block(const uint8_t* s, uint8_t out[16]) {
+        const uint8_t a0 = s[0], a1 = s[1];
+        uint8_t ap[8];
+        ap[0] = a0; ap[1] = a1;
+        if (a0 > a1) {
+            for (int k = 1; k <= 6; ++k) ap[1 + k] = static_cast<uint8_t>(((7 - k) * a0 + k * a1) / 7);
+        } else {
+            for (int k = 1; k <= 4; ++k) ap[1 + k] = static_cast<uint8_t>(((5 - k) * a0 + k * a1) / 5);
+            ap[6] = 0; ap[7] = 255;
+        }
+        uint64_t abits = 0;
+        for (int i = 0; i < 6; ++i) abits |= static_cast<uint64_t>(s[2 + i]) << (8 * i);
+        for (int p = 0; p < 16; ++p) out[p] = ap[(abits >> (3 * p)) & 7];
+    }
+
+    // Decode one 4x4 block of DXT1/3/5 or BC4/BC5 (ATI1/ATI2) to 16 RGBA pixels (row-major).
     void decode_bc_block(const uint8_t* s, uint32_t d3dfmt, uint8_t px[16][4]) {
+        if (d3dfmt == kFourccAti1 || d3dfmt == kFourccAti2) {
+            uint8_t r[16], g[16];
+            decode_bc4_block(s, r);
+            if (d3dfmt == kFourccAti2) decode_bc4_block(s + 8, g);
+            else std::memset(g, 0, sizeof(g));
+            for (int p = 0; p < 16; ++p) {
+                px[p][0] = r[p]; px[p][1] = g[p]; px[p][2] = 0; px[p][3] = 255;
+            }
+            return;
+        }
         const bool dxt1 = (d3dfmt == kFourccDxt1);
         const uint8_t* c = dxt1 ? s : (s + 8);
         const uint16_t c0 = static_cast<uint16_t>(c[0] | (c[1] << 8));
@@ -1403,18 +1453,7 @@ struct Renderer {
                               (static_cast<uint32_t>(c[6]) << 16) | (static_cast<uint32_t>(c[7]) << 24);
         uint8_t alpha[16];
         if (d3dfmt == kFourccDxt5) {
-            const uint8_t a0 = s[0], a1 = s[1];
-            uint8_t ap[8];
-            ap[0] = a0; ap[1] = a1;
-            if (a0 > a1) {
-                for (int k = 1; k <= 6; ++k) ap[1 + k] = static_cast<uint8_t>(((7 - k) * a0 + k * a1) / 7);
-            } else {
-                for (int k = 1; k <= 4; ++k) ap[1 + k] = static_cast<uint8_t>(((5 - k) * a0 + k * a1) / 5);
-                ap[6] = 0; ap[7] = 255;
-            }
-            uint64_t abits = 0;
-            for (int i = 0; i < 6; ++i) abits |= static_cast<uint64_t>(s[2 + i]) << (8 * i);
-            for (int p = 0; p < 16; ++p) alpha[p] = ap[(abits >> (3 * p)) & 7];
+            decode_bc4_block(s, alpha);
         } else if (d3dfmt == kFourccDxt3) {
             for (int p = 0; p < 16; ++p) {
                 const uint8_t nib = (s[p >> 1] >> ((p & 1) ? 4 : 0)) & 0xF;
@@ -1477,7 +1516,8 @@ struct Renderer {
             }
         }
         VkCommandBuffer ucb = fs->cb_up;
-        if (im.can_rt) {
+        if (im.can_rt || im.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            // Preserve draw order for already-used dynamic textures and RT textures.
             end_rendering();
             ucb = fs->cb_main;
             im.pc_color = false;  // the CPU copy is newer than a pending clear
@@ -1549,7 +1589,8 @@ struct Renderer {
         }
         // layout: -> TRANSFER_DST -> SHADER_READ (in the upload command buffer)
         VkCommandBuffer ucb = fs->cb_up;
-        if (im.can_rt) {
+        if (im.can_rt || im.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            // Preserve draw order for already-used dynamic textures and RT textures.
             end_rendering();
             ucb = fs->cb_main;
             im.pc_color = false;  // the CPU copy is newer than a pending clear
@@ -2222,6 +2263,9 @@ struct Renderer {
             bind_map[i] = stream_to_binding[i];
         }
         last_zero_binding = pe.zero_binding;
+        last_pkey = k;
+        last_pipe_entry = pe;
+        last_pkey_valid = true;
         pipelines.emplace(k, pe);
         return pipe;
     }
@@ -2668,9 +2712,18 @@ struct Renderer {
             ii[ni] = {get_sampler(rec.vs_samplers[s.reg]), t->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             ++ni;
         }
-        const bool same_desc = bound_desc_valid && bound_vs_o == vs_o && bound_ps_o == ps_o && bound_desc_ni == ni &&
-                               (ni == 0 || (std::memcmp(bound_desc_bindings, dbind, ni * sizeof(uint32_t)) == 0 &&
-                                            std::memcmp(bound_desc_ii, ii, ni * sizeof(VkDescriptorImageInfo)) == 0));
+        bool same_desc = bound_desc_valid && bound_vs_o == vs_o && bound_ps_o == ps_o && bound_desc_ni == ni;
+        if (same_desc && ni > 0) {
+            for (uint32_t k = 0; k < ni; ++k) {
+                if (bound_desc_bindings[k] != dbind[k] ||
+                    bound_desc_ii[k].sampler != ii[k].sampler ||
+                    bound_desc_ii[k].imageView != ii[k].imageView ||
+                    bound_desc_ii[k].imageLayout != ii[k].imageLayout) {
+                    same_desc = false;
+                    break;
+                }
+            }
+        }
         if (!same_desc) {
             std::array<VkWriteDescriptorSet, 2 + 16 + 4> wr;
             VkDescriptorBufferInfo bi[2];
