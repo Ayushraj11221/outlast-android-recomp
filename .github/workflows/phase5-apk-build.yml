@@ -36,7 +36,7 @@ jobs:
             local wf="$1"
             local prefix="$2"
             local runs_json
-            runs_json=$(gh run list --workflow="$wf" --status=success --limit=30 --json databaseId,headSha 2>/dev/null || echo "[]")
+            runs_json=$(gh run list --workflow="$wf" --branch="$GITHUB_REF_NAME" --status=success --limit=30 --json databaseId,headSha 2>/dev/null || echo "[]")
             local row
             while IFS=$'\t' read -r run_id head_sha; do
               [ -z "$run_id" ] && continue
