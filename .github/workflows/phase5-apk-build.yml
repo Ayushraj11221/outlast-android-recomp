@@ -175,7 +175,7 @@ jobs:
             NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           fi
           CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
-          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -fno-strict-aliasing -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          CXXFLAGS="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -fno-strict-aliasing -march=armv8.4-a+fp16 -mtune=cortex-a720 -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
           export CXX CXXFLAGS
           mkdir -p build/obj
 
@@ -261,8 +261,8 @@ jobs:
             NDK_DIR=$(find /usr/local/lib/android/sdk/ndk -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
           fi
           CXX="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
-          CXXFLAGS_O2="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Werror -Wno-parentheses-equality -Wno-c++23-extensions"
-          CXXFLAGS_O1="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -fno-strict-aliasing -march=armv8.2-a+simd+fp16+dotprod -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
+          CXXFLAGS_O2="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -march=armv8.4-a+fp16 -mtune=cortex-a720 -fPIC -Wall -Wextra -Werror -Wno-parentheses-equality -Wno-c++23-extensions"
+          CXXFLAGS_O1="--target=aarch64-linux-android28 -std=c++20 -DOUTLAST_CALL_CACHE=0 -O2 -fno-strict-aliasing -march=armv8.4-a+fp16 -mtune=cortex-a720 -fPIC -Wall -Wextra -Wno-parentheses-equality -Wno-c++23-extensions"
           export CXX CXXFLAGS_O2 CXXFLAGS_O1
 
           "$CXX" $CXXFLAGS_O1 -c runtime/func_table_init.cpp -o build/obj/func_table_init.o
