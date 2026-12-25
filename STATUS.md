@@ -27,9 +27,20 @@
 
 ## Open issues / exact next steps (do NOT re-diagnose from scratch)
 1. **Main menu UI (`OUTLAST` logo + `Continue/New Game/...`) is missing:**
-   - **Key finding from `diag` at frame 100:** `rt0 1920x1080 fmt=44 d3dfmt=21 draws=1 maxRGB=240 litPixels=90682/129600 [PRESENTED]`.
-   - There are **zero** Scaleform GFx UI draws on `rt0` (only the single `ps=9a0bfab9` composite draw).
-   - **Next step:** Ask user for `/sdcard/Download/outlast_menu.txt` (`[PRESENTED]` counts across frames, `UNSHIMMED`/`ASSERT`/`FAIL`/`MISSING`, and `gfx`/`scaleform`/`menu`/`bink`/`movie`/`frontend`/`swf`/`font` lines from `iat_trace.log`). If Scaleform *is* drawing later than frame 100, check missing D3D9 states in `d3d9_vk_renderer.cpp`: `SEPARATEALPHABLEND`, `srgb_write_enable`, two-sided stencil, depth bias, and stale UP buffer bindings on streams > 0.
+   - **Confirmed from `outlast_menu` (frames 100, 150, 200, 300, 500):**
+     - `rt0` (`1920x1080`, `fmt=44`, `d3dfmt=21`) has **`draws=1` on every single dumped frame** (only the `ps=9a0bfab9` composite draw). Zero Scaleform GFx UI draws reach `rt0`.
+     - Scaleform **is** loaded and running: logs show `OLFrontEnd.Manager`, `MenuManager.as`, `MainMenuView.as`, `PauseMenuView.as`, `TabMenuView.as`, and `CreditsContainer`.
+     - Minor warnings: `No user event handler interface is installed; Mouse.hide failed.` and `Missing font "Times New Roman" in "_level0.manager.CreditsContainer.Credits.instance203.instance202"` (`Imports: "..\MenuAssets\MenuAssets.swf"`).
+   - **NEW BUG #1 — `.ini` line truncation (~128 chars) inside engine/shim (NOT on disk!):**
+     - `outlast_menu` shows UE3 `ImportText` errors for `ManualAutoCompleteList`, `PlatformInputKeys`, and `InputAliases` where lines are truncated ~128 chars and concatenated onto the next line (e.g. `ButtonFontMarkupString="STAInputAliases=(...`).
+     - `outlast_menu2` proved `BaseInput.ini` **is completely intact on disk**, and `ReadFile` copies raw bytes cleanly (`asked=26739 got=26739`). So **a shim or lifted string/config parser** (check `msvcr100_shim.cpp`, `kernel32_shim.cpp`, or `fgetws`/CRT copy functions) is truncating strings around ~128 bytes or eating newlines. This breaks controller/menu `InputAliases` too.
+   - **NEW BUG #2 — Hot `[MISSED CALL]` sites in `outlast_menu2`:**
+     - `from=0x140ae4c29` (`target=0x0`, `rcx=0x20`, `rdx=0x0`) and `from=0x140ae4c35` (`target=0x770fe00000`, `rcx=0x20`, `rdx=0x0`) — **hit 512+ times**!
+     - `from=0x140b81b85` (`target=0x0`, `rcx=0x0`) and `from=0x140b81bb7` (`target=0x0`, `rcx=0x0`) — **hit 128+ times**!
+     - `from=0x140b2ae90`, `0x140b2aed4`, `0x140b2aeef` (`target=0x0`, hit 8×) and `from=0x1411c0d7f` (`target=0x0`, hit 1×).
+     - `target=0x770fe00000` is suspiciously page-aligned; disassemble those exact `OLGame.exe` addresses first (likely explains missing Scaleform/D3D/font/input callback).
+   - **No D3D9 warnings:** `outlast_menu2` had zero `D3DRES.`, `StretchRect`, `NO-OP`, or `INVALIDCALL` messages.
+   - **Next step for next agent:** (a) Disassemble `0x140ae4c29`/`0x140ae4c35`, `0x140b81b85`/`0x140b81bb7`, and `0x140b2ae90` in `OLGame.exe` (via `outlast-bins-private`); (b) Find why `.ini` lines get truncated ~128 chars when `BaseInput.ini` is intact on disk (check CRT/string shims); (c) Only after Scaleform actually issues draws to `rt0`, fix missing `SEPARATEALPHABLEND` / `srgb_write_enable` / two-sided stencil / UP bindings in `d3d9_vk_renderer.cpp`.
 2. **Intros & audio intentionally disabled during bring-up:**
    - `shims/kernel32_shim.cpp:1200-1205` passes `-nosound -nomovies` to `OLGame.exe`.
    - `shims/media_audio_shim.cpp:16-26` stubs all 19 `BINKW64.DLL` functions to return `0`.
