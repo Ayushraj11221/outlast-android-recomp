@@ -154,8 +154,8 @@ void d3d9_enum_adapter_modes(CPUContext* ctx) noexcept {  // (adapter, format, m
     }
     const uint64_t out = mem_read<uint64_t>(ctx->rsp + 0x28);
     if (out != 0) {
-        mem_write<uint32_t>(out + 0, outlast::shims::kRenderWidth);
-        mem_write<uint32_t>(out + 4, outlast::shims::kRenderHeight);
+        mem_write<uint32_t>(out + 0, outlast::shims::render_size().w);
+        mem_write<uint32_t>(out + 4, outlast::shims::render_size().h);
         mem_write<uint32_t>(out + 8, 120);
         mem_write<uint32_t>(out + 12, 22);
     }
@@ -184,8 +184,8 @@ void d3d9_get_adapter_monitor(CPUContext* ctx) noexcept { ctx->rax = 1; }
 void d3d9_get_adapter_display_mode(CPUContext* ctx) noexcept {
     if (ctx->r8 != 0) {
         // D3DDISPLAYMODE: Width, Height, RefreshRate, Format (D3DFMT_X8R8G8B8 = 22)
-        mem_write<uint32_t>(ctx->r8 + 0, outlast::shims::kRenderWidth);
-        mem_write<uint32_t>(ctx->r8 + 4, outlast::shims::kRenderHeight);
+        mem_write<uint32_t>(ctx->r8 + 0, outlast::shims::render_size().w);
+        mem_write<uint32_t>(ctx->r8 + 4, outlast::shims::render_size().h);
         mem_write<uint32_t>(ctx->r8 + 8, 120);
         mem_write<uint32_t>(ctx->r8 + 12, 22);
     }
@@ -717,7 +717,7 @@ void res_swapchain_present(CPUContext* ctx) noexcept {
 }
 
 void res_swapchain_get_backbuffer(CPUContext* ctx) noexcept {
-    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(outlast::shims::kRenderWidth, outlast::shims::kRenderHeight, 21);
+    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(outlast::shims::render_size().w, outlast::shims::render_size().h, 21);
     write_object(ctx->r9, reinterpret_cast<D3D9Res*>(static_cast<uintptr_t>(va)));
     ctx->rax = kS_OK;
 }
@@ -858,7 +858,7 @@ void d3d9_dev_get_swapchain(CPUContext* ctx) noexcept {
 }
 
 void d3d9_dev_get_backbuffer(CPUContext* ctx) noexcept {
-    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(outlast::shims::kRenderWidth, outlast::shims::kRenderHeight, 21);
+    const uint64_t va = outlast::shims::d3d9res::get_or_create_backbuffer(outlast::shims::render_size().w, outlast::shims::render_size().h, 21);
     write_object(stack_arg(ctx, 0), reinterpret_cast<D3D9Res*>(static_cast<uintptr_t>(va)));
     ctx->rax = kS_OK;
 }

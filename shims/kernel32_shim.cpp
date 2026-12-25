@@ -1197,12 +1197,12 @@ void GetSystemTimeAsFileTime(CPUContext* ctx) noexcept {
 }
 
 void GetCommandLineA(CPUContext* ctx) noexcept {
-    static const char kCmdA[] = "OLGame.exe -nosound -nomovies -ResX=1280 -ResY=720";
+    static const char kCmdA[] = "OLGame.exe -nosound -nomovies";
     ctx->rax = reinterpret_cast<uint64_t>(kCmdA);
 }
 
 void GetCommandLineW(CPUContext* ctx) noexcept {
-    static const char16_t kCmdW[] = u"OLGame.exe -nosound -nomovies -ResX=1280 -ResY=720";
+    static const char16_t kCmdW[] = u"OLGame.exe -nosound -nomovies";
     ctx->rax = reinterpret_cast<uint64_t>(kCmdW);
 }
 

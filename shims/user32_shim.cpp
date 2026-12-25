@@ -14,8 +14,6 @@ constexpr uint64_t kDummyHwnd = 0x10000ULL;
 constexpr uint64_t kDummyHdc = 0x20000ULL;
 constexpr uint64_t kDummyHmonitor = 0x30000ULL;
 
-std::atomic<int32_t> g_surface_width{outlast::shims::kRenderWidth};
-std::atomic<int32_t> g_surface_height{outlast::shims::kRenderHeight};
 std::atomic<bool> g_quit_requested{false};
 
 struct WinRect {
@@ -31,19 +29,12 @@ void stub_hwnd(CPUContext* ctx) noexcept { ctx->rax = kDummyHwnd; }
 
 }  // namespace
 
-void set_android_surface_size(int32_t width, int32_t height) noexcept {
-    if (width > 0 && height > 0) {
-        g_surface_width.store(width, std::memory_order_relaxed);
-        g_surface_height.store(height, std::memory_order_relaxed);
-    }
-}
-
 void GetSystemMetrics(CPUContext* ctx) noexcept {
     const int32_t idx = static_cast<int32_t>(ctx->rcx);
     if (idx == 0) {  // SM_CXSCREEN
-        ctx->rax = static_cast<uint64_t>(g_surface_width.load(std::memory_order_relaxed));
+        ctx->rax = static_cast<uint64_t>(static_cast<int32_t>(outlast::shims::render_size().w));
     } else if (idx == 1) {  // SM_CYSCREEN
-        ctx->rax = static_cast<uint64_t>(g_surface_height.load(std::memory_order_relaxed));
+        ctx->rax = static_cast<uint64_t>(static_cast<int32_t>(outlast::shims::render_size().h));
     } else {
         ctx->rax = 0;
     }
@@ -51,8 +42,8 @@ void GetSystemMetrics(CPUContext* ctx) noexcept {
 
 void GetClientRect(CPUContext* ctx) noexcept {
     if (ctx->rdx != 0) {
-        const WinRect r{0, 0, g_surface_width.load(std::memory_order_relaxed),
-                        g_surface_height.load(std::memory_order_relaxed)};
+        const WinRect r{0, 0, static_cast<int32_t>(outlast::shims::render_size().w),
+                        static_cast<int32_t>(outlast::shims::render_size().h)};
         mem_write<WinRect>(ctx->rdx, r);
     }
     ctx->rax = 1;
@@ -100,8 +91,8 @@ void PostQuitMessage(CPUContext* ctx) noexcept {
 
 void GetCursorPos(CPUContext* ctx) noexcept {
     if (ctx->rcx != 0) {
-        mem_write<int32_t>(ctx->rcx, g_surface_width.load(std::memory_order_relaxed) / 2);
-        mem_write<int32_t>(ctx->rcx + 4, g_surface_height.load(std::memory_order_relaxed) / 2);
+        mem_write<int32_t>(ctx->rcx, static_cast<int32_t>(outlast::shims::render_size().w) / 2);
+        mem_write<int32_t>(ctx->rcx + 4, static_cast<int32_t>(outlast::shims::render_size().h) / 2);
     }
     ctx->rax = 1;
 }

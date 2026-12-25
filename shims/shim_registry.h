@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdio>
 #include "../runtime/cpu_context.h"
 
 #include <cstdint>
@@ -38,9 +39,52 @@ inline std::string utf16_to_utf8(const uint16_t* w, size_t max_chars = 4096) {
     return out;
 }
 
-// Size the game is told the screen is, and renders at. Present scales it to the display.
-inline constexpr uint32_t kRenderWidth = 1280;
-inline constexpr uint32_t kRenderHeight = 720;
+// Screen size reported to the game and used for the backbuffer: ResX/ResY from the
+// [SystemSettings] section of the game's own ini files (user's copy first).
+struct RenderSize {
+    uint32_t w = 0, h = 0;
+};
+
+inline RenderSize read_ini_render_size(const char* path) noexcept {
+    RenderSize r;
+    std::FILE* f = std::fopen(path, "rb");
+    if (f == nullptr) return r;
+    bool in_section = false;
+    std::string line;
+    for (int c = 0; c != EOF;) {
+        c = std::fgetc(f);
+        if (c == '\n' || c == EOF) {
+            if (!line.empty() && line[0] == '[') {
+                in_section = line.compare(0, 16, "[SystemSettings]") == 0;
+            } else if (in_section) {
+                unsigned v = 0;
+                if (std::sscanf(line.c_str(), "ResX=%u", &v) == 1) r.w = v;
+                if (std::sscanf(line.c_str(), "ResY=%u", &v) == 1) r.h = v;
+            }
+            line.clear();
+        } else if (c > 0 && c < 128 && c != '\r') {  // also skips UTF-16 zero bytes and BOM
+            line.push_back(static_cast<char>(c));
+        }
+    }
+    std::fclose(f);
+    return r;
+}
+
+inline RenderSize render_size() noexcept {
+    static const RenderSize size = [] {
+        static const char* const kFiles[] = {
+            "/sdcard/Outlast/Users/Outlast/Documents/My Games/Outlast/OLGame/Config/OLSystemSettings.ini",
+            "/sdcard/Outlast/OLGame/Config/DefaultSystemSettings.ini",
+            "/sdcard/Outlast/Engine/Config/BaseSystemSettings.ini",
+        };
+        for (const char* path : kFiles) {
+            const RenderSize r = read_ini_render_size(path);
+            if (r.w >= 320 && r.w <= 3840 && r.h >= 240 && r.h <= 2160) return r;
+        }
+        return RenderSize{1280, 720};
+    }();
+    return size;
+}
 
 inline void trace_shim_msg(const char* tag, const std::string& msg) noexcept {
     std::string line = "[";
