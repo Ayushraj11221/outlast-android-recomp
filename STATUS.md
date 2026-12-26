@@ -7,6 +7,15 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - Logs/switches in `/sdcard/Outlast/`: `iat_trace.log` (`PERF` lines in logcat), `diag.txt`, `noshadow.txt`, `whitetex.txt`, `maxdraw.txt`, `probe.txt`.
 - Game files live only on the phone and in `outlast-bins-private`. Never commit them.
 
+## Shadow observation + shader diff (2026-12-26, Claude)
+- User: ground is clean in direct light and distorts where the player's shadow covers it.
+  So the layer under the direct light (base pass / baked light) is what is wrong.
+- Ran tools/shader_diff on the 265 dumped ps (SwiftShader) after fixing its input slot
+  mapping and using a loose tolerance: 237 ok, 12 differ (mostly texkill / overflow cases),
+  world ps a73df68e passes. World vs d23f98a7 read by hand: nothing wrong found.
+- Added `flatlight.txt` (grey per-vertex lightmap, usage texcoord5+ D3DCOLOR) and
+  `lightstream ok/BAD` log lines (stream range check). Not tested on device yet.
+
 ## Log review 2026-12-26 (Claude)
 - "uses packed input registers" never appears: `202a72e` was not the cause.
 - skip{} all zero, texDummy=0, all vertex formats supported: nothing is being dropped.

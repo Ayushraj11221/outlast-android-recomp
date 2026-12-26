@@ -87,6 +87,12 @@ static bool white_textures() {
     if (on < 0) on = (access("/sdcard/Outlast/whitetex.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/flatlight.txt the baked per-vertex light is plain grey.
+static bool flat_light() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/flatlight.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
 static VkFormat srgb_of(VkFormat f) {
     if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
     if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
@@ -1151,6 +1157,7 @@ struct Renderer {
 
         if (!make_buffer(256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, zero_buf, true)) return fail("zero");
         std::memset(zero_buf.map, 0, 256);
+        std::memset(static_cast<uint8_t*>(zero_buf.map) + 128, 0x80, 16);  // grey, for flatlight.txt
         default_sampler = get_sampler(d3d9rec::SamplerRecord{3, 3, 3, 2, 2, 2, 1});
         if (!make_dummies()) return fail("dummies");
         {   // which D3D9 vertex element types the GPU can really fetch (USCALED/SSCALED are optional in Vulkan)
@@ -1989,6 +1996,8 @@ struct Renderer {
     }
 
     struct Elem { uint32_t stream, offset, type, usage, index; };
+    // D3DCOLOR texcoords 5+ are UE3's per-vertex lightmap coefficients.
+    static bool is_vertex_light(const Elem& e) { return e.usage == 5 && e.index >= 5 && e.type == 4; }
     struct DeclCacheEntry {
         uint64_t va = 0;
         uint64_t hash = 0;
@@ -2124,7 +2133,13 @@ struct Renderer {
             }
             VkVertexInputAttributeDescription a{};
             a.location = in.reg;
-            if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
+            if (e != nullptr && is_vertex_light(*e) && flat_light() && na < 16) {
+                need_zero = true;
+                a.binding = 0xFFFFFFFFu;  // patched below
+                a.format = VK_FORMAT_R8G8B8A8_UNORM;
+                a.offset = 128;
+                attrs[na++] = a;
+            } else if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
                 if (stream_to_binding[e->stream] < 0) {
                     stream_to_binding[e->stream] = static_cast<int>(nb);
                     binds[nb] = {nb, std::max(strides[e->stream], 1u),
@@ -2466,6 +2481,28 @@ struct Renderer {
             }
         }
 
+        if (!up && indexed) {
+            static uint32_t lines = 0;
+            for (uint32_t ei = 0; lines < 80 && ei < elem_count; ++ei) {
+                const Elem& e = elems[ei];
+                if (!is_vertex_light(e) || e.stream >= 16) continue;
+                const d3d9rec::VertexStreamRecord& s = rec.streams[e.stream];
+                d3d9res::ResourceView bv;
+                if (!d3d9res::lookup(s.buffer, &bv)) break;
+                const int64_t end = static_cast<int64_t>(s.offset) +
+                    (static_cast<int64_t>(static_cast<int32_t>(rec.base_vertex)) + rec.min_vertex + rec.num_vertices) * s.stride;
+                const bool bad = s.stride == 0 || end > static_cast<int64_t>(bv.size_bytes);
+                if (bad || lines < 30) {
+                    ++lines;
+                    logf("lightstream %s s%u stride=%u off=%u end=%lld size=%llu baseV=%d minV=%u numV=%u freq=%08x",
+                         bad ? "BAD" : "ok", e.stream, s.stride, s.offset, static_cast<long long>(end),
+                         static_cast<unsigned long long>(bv.size_bytes), static_cast<int>(rec.base_vertex),
+                         rec.min_vertex, rec.num_vertices, rec.stream_freq[e.stream]);
+                }
+                break;
+            }
+        }
+
         // pipeline (also populates bind_map and last_zero_binding)
         VkPipeline pipe = get_pipeline(rec, vs, ps, elems, elem_count, strides, color, depth, topology_d3d);
         if (pipe == VK_NULL_HANDLE) { ++g_stats.skip_pipeline; return; }
@@ -2803,7 +2840,10 @@ struct Renderer {
                 const Elem& c = elems[ei];
                 if (c.usage == in.usage && c.index == in.index) { e = &c; break; }
             }
-            if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
+            if (e != nullptr && is_vertex_light(*e) && flat_light() && na < 16) {
+                need_zero = true;
+                ++na;
+            } else if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
                 if (s2b[e->stream] < 0) s2b[e->stream] = nb++;
                 ++na;
             } else if (na < 16) {
