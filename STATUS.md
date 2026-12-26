@@ -7,6 +7,17 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - Logs/switches in `/sdcard/Outlast/`: `iat_trace.log` (`PERF` lines in logcat), `diag.txt`, `noshadow.txt`, `whitetex.txt`, `maxdraw.txt`, `probe.txt`.
 - Game files live only on the phone and in `outlast-bins-private`. Never commit them.
 
+## Log review 2026-12-26 (Claude)
+- "uses packed input registers" never appears: `202a72e` was not the cause.
+- skip{} all zero, texDummy=0, all vertex formats supported: nothing is being dropped.
+- Streaks are already in the HDR scene colour (before post). The 1920x1080 BMPs in the
+  diag zip are leftovers from an older run; 1280x720 ones are the 2026-12-26 run.
+- That run's black/white screenshots come from whitetex.txt, which also whites the colour
+  grading inputs, so the switch is of little use as it stands. Delete the file.
+- Next: analyse dumped bytecode (`/sdcard/Outlast/shaders/*.bin`) on host with
+  `tools/shader_diff` (SwiftShader exists under /opt/pw-browsers). World VS/PS:
+  d23f98a7/a73df68e, 8804c035/7e0e0371, a24a963b/300a60a8.
+
 ## What works
 - Boot, upright full 16:9 3D rendering, gameplay camera/controls (pressing A on the invisible menu starts the game).
 - Screenshots on `9a8799c`: **15–27 FPS** (up from 7–8 FPS before). Sky, emissive window placement, player's starting red Jeep (`B-67294`), bollard, autumn leaves, and player's dynamic shadow look clean.
