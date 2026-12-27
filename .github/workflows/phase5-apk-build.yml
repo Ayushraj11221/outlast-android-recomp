@@ -318,3 +318,4 @@ jobs:
           name: Outlast-Android-Recomp-v0.1.apk
           path: build/apk/Outlast-Android-Recomp-v0.1.apk
           if-no-files-found: error
+          retention-days: 2
