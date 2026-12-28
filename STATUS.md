@@ -23,6 +23,25 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - **Ring-staged texture uploads (`d3d9_vk_renderer.cpp`):** Small/medium texture uploads (`<= 4 MiB`, keeping 16 MiB ring headroom) now stage directly through the persistent per-frame ring (`VK_BUFFER_USAGE_TRANSFER_SRC_BIT`), avoiding per-texture `vkAllocateMemory`/`vkFreeMemory` during streaming.
 - **Touch controls revamp (`TouchControlsView.kt`):** Bumped layout to `v3`, larger face/stick targets (`54dp` / `148dp`), Outlast captions (`LEAN L/R`, `ZOOM-/+`, `CAM`, `NV`), dark-backed readable buttons with subtle press feedback and stick guide ring, and smoother `75ms` camera look decay.
 
+## Frame 1000/1250/1500 & `flatlight.txt` test results (2026-12-28)
+- **Ruled out with visual + log proof:**
+  - **NOT Android / swapchain `preTransform`:** `frame1500_rt0_1280x720.bmp` is already distorted offscreen before presentation.
+  - **NOT dynamic shadow maps:** `frame1500_rt3_768x768.bmp` (768x768 shadow map) is razor-clean (Jeep, gate bars, barbed wire clearly visible), and clean gate shadows fall directly across the distorted ground.
+  - **NOT per-vertex lightmap bounds:** `lightstream BAD` count in `iat_trace.log` is `0` (all `s3` streams strictly in range).
+  - **NOT fixed by `flatlight.txt`:** `flatlight.txt` was active during `frame1500` and the streaks remained.
+- **Visual observations:**
+  - `frame1250_rt0_1280x720.bmp`: bollard and lit leaves look clean; guard booth walls/windows already show sharp vertical/diagonal streaks.
+  - `frame1500_rt0_1280x720.bmp`: ground shows huge sharp repeating diagonal/rectangular plank bands; right wall shows huge curved contour rings.
+- **Performance confirmed:** ring-staged texture uploads pushed gameplay FPS to **~26–32 FPS** (up from 15–27 FPS). `skip{...}` all zero, `texDummy=0`.
+
+## Plan (Next Steps)
+1. **Audit `shims/d3d9_resources.cpp` locally (no rebuild):** check `level_pitch`, `level_data`, `LockRect`, and `UpdateTexture` for compressed `DXT`/`BC` and lightmap textures (row pitch, mip offset, slice stride).
+2. **Bisect if `d3d9_resources.cpp` is clean (one shim-only build):** add a targeted `/sdcard/Outlast/` switch to isolate:
+   - Mip level 0 only vs full mip chain.
+   - Flat grey diffuse/lightmap textures **excluding** color-grading LUTs (`256x16` / `rt8`) and RTs, so we can immediately tell whether bad data is in the **texture bytes** or the **UVs / shader**.
+   - If needed, dump the bound textures + vertex stream values of one courtyard ground draw.
+3. **Fix root cause once bisected**, verify visually at frames `1000`/`1250`/`1500`, then remove temporary diagnostic switches and continue menu/HUD visibility + 60 FPS optimizations.
+
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
   So the layer under the direct light (base pass / baked light) is what is wrong.
