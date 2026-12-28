@@ -93,6 +93,14 @@ class TouchControlsView(context: Context) : View(context) {
                 fxFromRight(edge + shoulder / 2f),
                 fyFromTop(edge + shoulder / 2f + shoulderStep), shoulder),
 
+            // L3/R3 (XInput LS/RS thumbstick clicks) beside LT/RT for night vision testing.
+            Control("l3", "L3", "", Kind.BUTTON, 0x0040, 0,
+                fxFromLeft(edge + shoulder / 2f + 64f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), 42f),
+            Control("r3", "R3", "NV", Kind.BUTTON, 0x0080, 0,
+                fxFromRight(edge + shoulder / 2f + 64f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), 42f),
+
             // Back/Start sit at y = 0.2, 32 dp either side of the centre (32 dp clear gap),
             // below the EDIT button and clear of the debug text at the top left.
             Control("back", "BACK", "", Kind.BUTTON, 0x0020, 0,
