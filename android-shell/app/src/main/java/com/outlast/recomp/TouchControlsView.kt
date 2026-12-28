@@ -59,54 +59,52 @@ class TouchControlsView(context: Context) : View(context) {
     private fun fyFromBottom(dp: Float) = 1f - dp * density / screenH
 
     // Saved positions use a versioned key so old layouts do not override the new defaults.
-    private val layoutPrefix = "v2"
+    private val layoutPrefix = "v3"
 
-    // Xbox layout: left stick, A/B/X/Y diamond bottom right, LB/RB top corners,
-    // LT/RT below them, small Back/Start at the top middle. The right side away
-    // from the buttons is the look area and drives the right stick.
+    // Outlast mobile layout: left thumbstick, larger A/B/X/Y diamond bottom right,
+    // shoulders/triggers top corners with L3/R3 beside them, compact Back/Start top middle.
     val controls: List<Control> = run {
-        val face = 50f            // A/B/X/Y diameter, dp
-        val halfStep = 56f        // diamond half spacing, dp: adjacent circles stay 29 dp apart
-        val shoulder = 48f        // LB/RB/LT/RT diameter, dp
-        val shoulderStep = 72f    // centre gap LB->LT, dp: 24 dp between the circles
-        val edge = 24f            // margin from the screen edge to a circle, dp
+        val face = 54f            // A/B/X/Y diameter, dp
+        val halfStep = 60f        // diamond half spacing, dp
+        val shoulder = 50f        // LB/RB/LT/RT diameter, dp
+        val shoulderStep = 66f    // centre gap LB->LT, dp
+        val edge = 20f            // margin from the screen edge to a circle, dp
         val aX = fxFromRight(edge + face / 2f + halfStep)
         val aY = fyFromBottom(edge + face / 2f)
         val dx = halfStep * density / screenW
         val dy = halfStep * density / screenH
         listOf(
-            Control("move", "MOVE", "", Kind.STICK, 0, 0, 0.16f, 0.72f, 140f),
+            Control("move", "MOVE", "", Kind.STICK, 0, 0, 0.15f, 0.72f, 148f),
 
             Control("a", "A", "USE", Kind.BUTTON, 0x1000, 0, aX, aY, face),
             Control("b", "B", "CRCH", Kind.BUTTON, 0x2000, 0, aX + dx, aY - dy, face),
-            Control("x", "X", "NV", Kind.BUTTON, 0x4000, 0, aX - dx, aY - dy, face),
+            Control("x", "X", "CAM", Kind.BUTTON, 0x4000, 0, aX - dx, aY - dy, face),
             Control("y", "Y", "RUN", Kind.BUTTON, 0x8000, 0, aX, aY - 2f * dy, face),
 
-            Control("lb", "LB", "LEAN", Kind.BUTTON, 0x0100, 0,
+            Control("lb", "LB", "LEAN L", Kind.BUTTON, 0x0100, 0,
                 fxFromLeft(edge + shoulder / 2f), fyFromTop(edge + shoulder / 2f), shoulder),
-            Control("lt", "LT", "", Kind.TRIGGER, 0, 1,
+            Control("lt", "LT", "ZOOM-", Kind.TRIGGER, 0, 1,
                 fxFromLeft(edge + shoulder / 2f),
                 fyFromTop(edge + shoulder / 2f + shoulderStep), shoulder),
-            Control("rb", "RB", "LEAN", Kind.BUTTON, 0x0200, 0,
+            Control("rb", "RB", "LEAN R", Kind.BUTTON, 0x0200, 0,
                 fxFromRight(edge + shoulder / 2f), fyFromTop(edge + shoulder / 2f), shoulder),
-            Control("rt", "RT", "", Kind.TRIGGER, 0, 2,
+            Control("rt", "RT", "ZOOM+", Kind.TRIGGER, 0, 2,
                 fxFromRight(edge + shoulder / 2f),
                 fyFromTop(edge + shoulder / 2f + shoulderStep), shoulder),
 
-            // L3/R3 (XInput LS/RS thumbstick clicks) beside LT/RT for night vision testing.
-            Control("l3", "L3", "", Kind.BUTTON, 0x0040, 0,
-                fxFromLeft(edge + shoulder / 2f + 64f),
-                fyFromTop(edge + shoulder / 2f + shoulderStep), 42f),
+            // L3/R3 (XInput LS/RS thumbstick clicks) beside LT/RT (R3 toggles night vision).
+            Control("l3", "L3", "RUN", Kind.BUTTON, 0x0040, 0,
+                fxFromLeft(edge + shoulder / 2f + 62f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), 44f),
             Control("r3", "R3", "NV", Kind.BUTTON, 0x0080, 0,
-                fxFromRight(edge + shoulder / 2f + 64f),
-                fyFromTop(edge + shoulder / 2f + shoulderStep), 42f),
+                fxFromRight(edge + shoulder / 2f + 62f),
+                fyFromTop(edge + shoulder / 2f + shoulderStep), 44f),
 
-            // Back/Start sit at y = 0.2, 32 dp either side of the centre (32 dp clear gap),
-            // below the EDIT button and clear of the debug text at the top left.
+            // Back/Start sit below the EDIT button, clear of top-left debug text.
             Control("back", "BACK", "", Kind.BUTTON, 0x0020, 0,
-                0.5f - 32f * density / screenW, 0.2f, 32f),
+                0.5f - 36f * density / screenW, 0.16f, 34f),
             Control("start", "START", "", Kind.BUTTON, 0x0010, 0,
-                0.5f + 32f * density / screenW, 0.2f, 32f)
+                0.5f + 36f * density / screenW, 0.16f, 34f)
         )
     }
 
@@ -211,27 +209,45 @@ class TouchControlsView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val a = opacity
         for (c in controls) {
-            val r = radiusPx(c)
+            val r = radiusPx(c) * if (c.pressed && c.kind != Kind.STICK) 0.94f else 1f
             val x = cx(c)
             val y = cy(c)
             val isSel = editMode && c === selected
 
-            fill.color = Color.argb(((if (c.pressed) 0.55f else 0.22f) * a * 255).toInt(), 255, 255, 255)
+            // Subtle dark backing for legibility in both dark hallways and bright night vision.
+            fill.color = Color.argb(((if (c.pressed) 0.58f else 0.34f) * a * 255).toInt(), 12, 16, 20)
             canvas.drawCircle(x, y, r, fill)
 
+            if (c.pressed && c.kind != Kind.STICK) {
+                fill.color = Color.argb((0.30f * a * 255).toInt(), 130, 235, 190)
+                canvas.drawCircle(x, y, r, fill)
+            }
+
             stroke.pathEffect = if (editMode) DashPathEffect(floatArrayOf(14f, 10f), 0f) else null
-            stroke.color = if (isSel) Color.argb(255, 255, 214, 0)
-            else Color.argb((a * 255).toInt(), 255, 255, 255)
+            stroke.color = when {
+                isSel -> Color.argb(255, 255, 214, 0)
+                c.pressed -> Color.argb(min(255, (a * 320).toInt()), 160, 255, 210)
+                else -> Color.argb((a * 230).toInt(), 235, 240, 245)
+            }
             canvas.drawCircle(x, y, r, stroke)
 
             if (c.kind == Kind.STICK) {
-                val kr = r * 0.42f
-                fill.color = Color.argb(((if (c.pressed) 0.75f else 0.40f) * a * 255).toInt(), 255, 255, 255)
-                canvas.drawCircle(x + c.stickX * (r - kr), y - c.stickY * (r - kr), kr, fill)
+                // Inner guide ring for stick center / deadzone reference.
+                stroke.pathEffect = null
+                stroke.color = Color.argb((a * 95).toInt(), 255, 255, 255)
+                canvas.drawCircle(x, y, r * 0.45f, stroke)
+
+                val kr = r * 0.40f
+                val kx = x + c.stickX * (r - kr)
+                val ky = y - c.stickY * (r - kr)
+                fill.color = Color.argb(((if (c.pressed) 0.82f else 0.48f) * a * 255).toInt(), 240, 248, 245)
+                canvas.drawCircle(kx, ky, kr, fill)
+                stroke.color = Color.argb((a * 200).toInt(), 255, 255, 255)
+                canvas.drawCircle(kx, ky, kr, stroke)
             } else {
                 text.textAlign = Paint.Align.CENTER
-                text.color = Color.argb(max(60, (a * 255).toInt()), 255, 255, 255)
-                text.textSize = min(18f * density, r * 0.80f)
+                text.color = Color.argb(max(90, (a * 255).toInt()), 255, 255, 255)
+                text.textSize = min(17f * density, r * 0.74f)
                 canvas.drawText(c.label, x, y + text.textSize * 0.35f, text)
 
                 // Captions only show in edit mode, so gameplay stays clean.
@@ -312,7 +328,7 @@ class TouchControlsView(context: Context) : View(context) {
             lookLastX = px
             lookLastY = py
             removeCallbacks(lookDecay)
-            postDelayed(lookDecay, 45)
+            postDelayed(lookDecay, 75)
         }
     }
 

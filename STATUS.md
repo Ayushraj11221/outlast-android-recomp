@@ -7,6 +7,22 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - Logs/switches in `/sdcard/Outlast/`: `iat_trace.log` (`PERF` lines in logcat), `diag.txt`, `noshadow.txt`, `whitetex.txt`, `maxdraw.txt`, `probe.txt`.
 - Game files live only on the phone and in `outlast-bins-private`. Never commit them.
 
+## Code & screenshot audit (2026-12-28)
+- **Swapchain `preTransform` (90°/270° tilt quirk) does NOT affect shadows/offscreen RTs:**
+  Commit `2a9ff04` fixed presentation rotation with `VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR` on the swapchain only. In Vulkan, `preTransform` never applies to offscreen render targets, shadow maps, or textures.
+- **Latest screenshots (Dec 28, 21:55–22:13):** Dynamic-lit props (booth/cars under NV) look cleaner while baked shadows/ground tiles distort with repeating architectural/diagonal streak patterns ("window and wall trims bleeding onto ground tiles").
+- **Audited and verified clean in `shims/` (no bug found):**
+  - Bool/int UBO layout (`f[256]` @ `0`, `b[16]` @ `4096`, `i[16]` @ `4352`) and `const_generation` bumps in `sm3_spirv.cpp`, `d3d9_state.cpp`, `d3d9_vk_renderer.cpp`.
+  - `ring_alloc` and `upload_constants` bounds (`o + kUboBlockBytes > kRingSize`).
+  - `get_buffer` in-flight dynamic updates and `end_rendering()` -> `reset_cmd_state()` / `same_desc` descriptor cache checks.
+  - `VkViewport{vx, vy + vh, vw, -vh}` + `VK_FRONT_FACE_CLOCKWISE` winding and `BI_FrontFacing` (`VFACE`).
+  - `decode_bc4_block` / `decode_bc_block` / `upload_bc_decoded` and `decl_format(4)` (`VK_FORMAT_B8G8R8A8_UNORM`).
+  - Shader scan of `outlast_diag.zip` (104 VS, 265 PS): `packed_ps=0`, `vpos=0`, `vface=15`, `if_op=85`, `ifc_op=30`, `mova=32`, `texldl=57`; `io_location()` matches VS/PS.
+- **Note on `outlast_diag.zip`:** Its `iat_trace.log` is from `2026-12-26 10:19`, **before** `5095ac1` (`10:40:05`), so it does not contain `lightstream ok/BAD` lines yet.
+- **Added late-frame RT dumps (`1000`, `1250`, `1500`):** Extended `dump` in `d3d9_vk_renderer.cpp` (when `/sdcard/Outlast/diag.txt` exists) so the next run captures gameplay/courtyard render targets directly.
+- **Ring-staged texture uploads (`d3d9_vk_renderer.cpp`):** Small/medium texture uploads (`<= 4 MiB`, keeping 16 MiB ring headroom) now stage directly through the persistent per-frame ring (`VK_BUFFER_USAGE_TRANSFER_SRC_BIT`), avoiding per-texture `vkAllocateMemory`/`vkFreeMemory` during streaming.
+- **Touch controls revamp (`TouchControlsView.kt`):** Bumped layout to `v3`, larger face/stick targets (`54dp` / `148dp`), Outlast captions (`LEAN L/R`, `ZOOM-/+`, `CAM`, `NV`), dark-backed readable buttons with subtle press feedback and stick guide ring, and smoother `75ms` camera look decay.
+
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
   So the layer under the direct light (base pass / baked light) is what is wrong.

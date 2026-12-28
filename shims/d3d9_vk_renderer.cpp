@@ -1147,7 +1147,7 @@ struct Renderer {
             GpuBuffer rb;
             if (!make_buffer(kRingSize,
                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                              rb, true))
                 return fail("ring");
             s.ring = rb.buf;
@@ -1478,11 +1478,29 @@ struct Renderer {
 
     // Staging copy for a BC image decoded to tightly packed RGBA8.
     bool upload_bc_decoded(GpuImage& im, uint64_t va, const d3d9res::ResourceView& v, uint64_t total) {
-        GpuBuffer st;
         if (total == 0) return false;
-        if (!make_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, st, true)) {
-            retire_buffer(st);
-            return false;
+        GpuBuffer st;
+        VkBuffer st_buf = VK_NULL_HANDLE;
+        uint8_t* st_map = nullptr;
+        VkDeviceSize st_base = 0;
+        bool use_ring = false;
+        if (total <= (4ull << 20) && ring_off + total + (16ull << 20) <= kRingSize) {
+            const VkDeviceSize ro = ring_alloc(total, 16);
+            if (ro != ~0ull) {
+                use_ring = true;
+                st_buf = fs->ring;
+                st_map = fs->ring_map + ro;
+                st_base = ro;
+            }
+        }
+        if (!use_ring) {
+            if (!make_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, st, true)) {
+                retire_buffer(st);
+                return false;
+            }
+            st_buf = st.buf;
+            st_map = static_cast<uint8_t*>(st.map);
+            st_base = 0;
         }
         std::vector<VkBufferImageCopy> regions;
         uint64_t off = 0;
@@ -1493,7 +1511,7 @@ struct Renderer {
                 const uint32_t pitch = d3d9res::level_pitch(va, f, l);
                 const uint32_t lw = std::max(1u, im.w >> l), lh = std::max(1u, im.h >> l);
                 const uint32_t bw = (lw + 3) / 4, bh = (lh + 3) / 4;
-                uint8_t* dst = static_cast<uint8_t*>(st.map) + off;
+                uint8_t* dst = st_map + off;
                 if (src != nullptr && pitch >= bw * v.block_bytes) {
                     for (uint32_t by = 0; by < bh; ++by) {
                         for (uint32_t bx = 0; bx < bw; ++bx) {
@@ -1515,7 +1533,7 @@ struct Renderer {
                     std::memset(dst, 0, static_cast<uint64_t>(lw) * lh * 4);
                 }
                 VkBufferImageCopy c{};
-                c.bufferOffset = off;
+                c.bufferOffset = st_base + off;
                 c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, f, 1};
                 c.imageExtent = {lw, lh, 1};
                 regions.push_back(c);
@@ -1531,10 +1549,10 @@ struct Renderer {
         }
         ++im.writes;
         barrier(ucb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdCopyBufferToImage(ucb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdCopyBufferToImage(ucb, st_buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                static_cast<uint32_t>(regions.size()), regions.data());
         barrier(ucb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        retire_buffer(st);
+        if (!use_ring) retire_buffer(st);
         ++g_stats.tex_uploads;
         g_stats.tex_bytes += total;
         return true;
@@ -1562,9 +1580,28 @@ struct Renderer {
                           std::max(1u, depth0 >> l) + 15) & ~15ull;
         if (total == 0 || total > (512ull << 20)) return;
         GpuBuffer st;
-        if (!make_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, st, true)) {
-            retire_buffer(st);
-            return;
+        VkBuffer st_buf = VK_NULL_HANDLE;
+        uint8_t* st_map = nullptr;
+        VkDeviceSize st_base = 0;
+        bool use_ring = false;
+        // Stage small/medium uploads in the persistent frame ring to avoid per-texture vkAllocateMemory.
+        if (total <= (4ull << 20) && ring_off + total + (16ull << 20) <= kRingSize) {
+            const VkDeviceSize ro = ring_alloc(total, 16);
+            if (ro != ~0ull) {
+                use_ring = true;
+                st_buf = fs->ring;
+                st_map = fs->ring_map + ro;
+                st_base = ro;
+            }
+        }
+        if (!use_ring) {
+            if (!make_buffer(total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, st, true)) {
+                retire_buffer(st);
+                return;
+            }
+            st_buf = st.buf;
+            st_map = static_cast<uint8_t*>(st.map);
+            st_base = 0;
         }
         std::vector<VkBufferImageCopy> regions;
         uint64_t off = 0;
@@ -1576,7 +1613,7 @@ struct Renderer {
                 const uint32_t rows = level_rows(v, l) * std::max(1u, depth0 >> l);
                 const uint64_t lvl_bytes = static_cast<uint64_t>(row_bytes) * rows;
                 if (src != nullptr && pitch >= row_bytes) {
-                    uint8_t* dst = static_cast<uint8_t*>(st.map) + off;
+                    uint8_t* dst = st_map + off;
                     if (pitch == row_bytes) {
                         std::memcpy(dst, src, lvl_bytes);
                     } else {
@@ -1584,10 +1621,10 @@ struct Renderer {
                             std::memcpy(dst + static_cast<uint64_t>(r) * row_bytes, src + static_cast<uint64_t>(r) * pitch, row_bytes);
                     }
                 } else {
-                    std::memset(static_cast<uint8_t*>(st.map) + off, 0, lvl_bytes);
+                    std::memset(st_map + off, 0, lvl_bytes);
                 }
                 VkBufferImageCopy c{};
-                c.bufferOffset = off;
+                c.bufferOffset = st_base + off;
                 c.imageSubresource = {im.aspect, l, f, 1};
                 c.imageExtent = {std::max(1u, im.w >> l), std::max(1u, im.h >> l), std::max(1u, depth0 >> l)};
                 regions.push_back(c);
@@ -1604,10 +1641,10 @@ struct Renderer {
         }
         ++im.writes;
         barrier(ucb, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        vkCmdCopyBufferToImage(ucb, st.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdCopyBufferToImage(ucb, st_buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                static_cast<uint32_t>(regions.size()), regions.data());
         barrier(ucb, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        retire_buffer(st);  // freed after the frames in flight finish
+        if (!use_ring) retire_buffer(st);  // freed after the frames in flight finish
         ++g_stats.tex_uploads;
         g_stats.tex_bytes += total;
     }
@@ -2924,7 +2961,8 @@ struct Renderer {
             return false;
         }
         VkCommandBuffer cb = fs->cb_main;
-        const bool dump = diag_enabled() && (frame_no == 100 || frame_no == 150 || frame_no == 200 || frame_no == 300 || frame_no == 500);
+        const bool dump = diag_enabled() && (frame_no == 100 || frame_no == 150 || frame_no == 200 || frame_no == 300 || frame_no == 500 ||
+                                             frame_no == 1000 || frame_no == 1250 || frame_no == 1500);
         if (dump) record_dumps(cb);
         barrier(cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
