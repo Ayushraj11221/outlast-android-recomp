@@ -93,6 +93,19 @@ static bool flat_light() {
     if (on < 0) on = (access("/sdcard/Outlast/flatlight.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/flatdiff.txt non-RT, non-LUT 2D textures are plain white
+// (keeps 256x16 color grading LUTs and render targets intact so the scene stays readable).
+static bool flat_diffuse() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/flatdiff.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+// Diagnostic: with /sdcard/Outlast/mip0.txt samplers clamp maxLod to 0 (mip level 0 only).
+static bool force_mip0() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/mip0.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
 static VkFormat srgb_of(VkFormat f) {
     if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
     if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
@@ -1273,7 +1286,7 @@ struct Renderer {
         ci.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
         ci.maxAnisotropy = aniso ? std::min<float>(static_cast<float>(s.max_anisotropy), limits.maxSamplerAnisotropy) : 1.0f;
         ci.minLod = 0.0f;
-        ci.maxLod = (s.mip_filter == 0) ? 0.0f : VK_LOD_CLAMP_NONE;
+        ci.maxLod = (s.mip_filter == 0 || force_mip0()) ? 0.0f : VK_LOD_CLAMP_NONE;
         ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
         VkSampler smp = VK_NULL_HANDLE;
         if (vkCreateSampler(dev, &ci, nullptr, &smp) != VK_SUCCESS) smp = default_sampler;
@@ -1849,6 +1862,9 @@ struct Renderer {
     GpuImage* prepare_texture(uint64_t va, uint32_t dim, GpuImage* color, GpuImage* depth) {
         GpuImage* t = get_texture(va, dim);
         if (__builtin_expect(white_textures(), 0) && dim == 2 && !t->can_rt && t != &dummy2d) return &dummywhite;
+        if (__builtin_expect(flat_diffuse(), 0) && dim == 2 && !t->can_rt && t != &dummy2d &&
+            !(t->w == 256 && t->h == 16))
+            return &dummywhite;
         const bool need_clear = t->pc_color || t->pc_depth || t->pc_stencil;
         if (need_clear) {
             end_rendering();

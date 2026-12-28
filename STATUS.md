@@ -35,12 +35,11 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - **Performance confirmed:** ring-staged texture uploads pushed gameplay FPS to **~26–32 FPS** (up from 15–27 FPS). `skip{...}` all zero, `texDummy=0`.
 
 ## Plan (Next Steps)
-1. **Audit `shims/d3d9_resources.cpp` locally (no rebuild):** check `level_pitch`, `level_data`, `LockRect`, and `UpdateTexture` for compressed `DXT`/`BC` and lightmap textures (row pitch, mip offset, slice stride).
-2. **Bisect if `d3d9_resources.cpp` is clean (one shim-only build):** add a targeted `/sdcard/Outlast/` switch to isolate:
-   - Mip level 0 only vs full mip chain.
-   - Flat grey diffuse/lightmap textures **excluding** color-grading LUTs (`256x16` / `rt8`) and RTs, so we can immediately tell whether bad data is in the **texture bytes** or the **UVs / shader**.
-   - If needed, dump the bound textures + vertex stream values of one courtyard ground draw.
-3. **Fix root cause once bisected**, verify visually at frames `1000`/`1250`/`1500`, then remove temporary diagnostic switches and continue menu/HUD visibility + 60 FPS optimizations.
+1. **Completed (`d3d9_resources.cpp` audit):** Checked `format_info`, `layout_levels`, `lock_rect_common`, `update_texture`, `dirty_bump`, and `level_pitch`/`level_data` — no layout/pitch bug found.
+2. **Bisection switches added (`d3d9_vk_renderer.cpp`):**
+   - `flatdiff.txt`: replaces non-RT, non-LUT (skips `256x16` color-grading LUTs) 2D textures with white while keeping lighting/shadows/LUTs intact to separate texture bytes from UV/vertex/shader bugs.
+   - `mip0.txt`: clamps `ci.maxLod = 0.0f` in `get_sampler()` to test whether mip levels 1+ are corrupted.
+3. **Run on device & fix root cause:** Test `flatdiff.txt` and `mip0.txt` separately (no `whitetex.txt`/`flatlight.txt`), verify visually at frames `1000`/`1250`/`1500`, fix the isolated layer, then remove diagnostic switches and continue menu/HUD visibility + 60 FPS optimizations.
 
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
