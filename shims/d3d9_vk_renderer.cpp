@@ -124,6 +124,29 @@ static bool flat_cube() {
     if (on < 0) on = (access("/sdcard/Outlast/flatcube.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/nobias.txt force depth_bias and slope_scale_bias to 0.
+static bool no_depth_bias() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/nobias.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+// Diagnostic: with /sdcard/Outlast/skipps.txt containing a hex ps hash (low 32 bits), skip those draws.
+static uint32_t skip_ps_hash() {
+    static int loaded = 0;
+    static uint32_t val = 0;
+    if (!loaded) {
+        loaded = 1;
+        FILE* f = std::fopen("/sdcard/Outlast/skipps.txt", "r");
+        if (f != nullptr) {
+            char buf[32] = {};
+            if (std::fgets(buf, sizeof(buf), f) != nullptr) {
+                val = static_cast<uint32_t>(std::strtoul(buf, nullptr, 16));
+            }
+            std::fclose(f);
+        }
+    }
+    return val;
+}
 static VkFormat srgb_of(VkFormat f) {
     if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
     if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
@@ -1205,10 +1228,11 @@ struct Renderer {
             logf("vertex formats NOT supported for fetch:%s", bad.empty() ? " none" : bad.c_str());
         }
         ready = true;
-        logf("diag switches: diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d",
+        logf("diag switches: diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d nobias=%d skipps=%08x",
              diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
              flat_light() ? 1 : 0, flat_diffuse() ? 1 : 0, force_mip0() ? 1 : 0,
-             z_less_equal() ? 1 : 0, flat_normals() ? 1 : 0, flat_cube() ? 1 : 0);
+             z_less_equal() ? 1 : 0, flat_normals() ? 1 : 0, flat_cube() ? 1 : 0,
+             no_depth_bias() ? 1 : 0, skip_ps_hash());
         logf("renderer ready (ring=%lluMB, uboAlign=%llu)", (unsigned long long)(kRingSize >> 20),
              (unsigned long long)ubo_align);
         return true;
@@ -2468,6 +2492,8 @@ struct Renderer {
         ++g_stats.draws;
         ++frame_draw_idx;
         if (max_draw != 0 && frame_draw_idx > max_draw) return;
+        const uint32_t sps = skip_ps_hash();
+        if (__builtin_expect(sps != 0, 0) && static_cast<uint32_t>(rec.pixel_shader_hash & 0xffffffffu) == sps) return;
 
         const uint32_t topology_d3d = rec.primitive_type;
         if (topo(topology_d3d) == VK_PRIMITIVE_TOPOLOGY_MAX_ENUM) { ++g_stats.skip_topology; return; }
@@ -2786,6 +2812,7 @@ struct Renderer {
             bias = d3d_bias * units;
         }
         if (!std::isfinite(d3d_slope)) d3d_slope = 0.0f;
+        if (__builtin_expect(no_depth_bias(), 0)) { bias = 0.0f; d3d_slope = 0.0f; }
         if (!bound_bias_valid || bound_bias != bias || bound_slope != d3d_slope) {
             vkCmdSetDepthBias(cb, bias, 0.0f, d3d_slope);
             bound_bias = bias;

@@ -38,7 +38,14 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 1. **Ruled out:** `preTransform` rotation, dynamic shadow map (`rt3_768x768` clean), `lightstream BAD=0` & `flatlight.txt`, `d3d9_resources.cpp` layout/pitch math, `DecorationInvariant = 18`, `mip0.txt`, `zless.txt`, `nrmflat.txt`, and `flatcube.txt`.
 2. **`flatdiff=1` breakthrough (2026-12-29):** Car interior & bushes/trees turned smooth and clean, while the **courtyard ground and asylum facade turned solid `#000000` black with sharp plank/triangle cuts** — even with every 2D texture replaced by pure white.
 3. **Real shader bug fixed (`sm3_spirv.cpp`):** Main world base-pass shaders (`ps_a73df68e`, `ps_99bfae51`, `vs_d23f98a7`, `vs_f02dca48`) call `log2()` directly on `_sat` dot products and per-vertex lightmap coefficients that can be `0.0`. `D_LOG` and `D_RSQ` had no `max(..., eps)` clamp (unlike `D_POW`), allowing `log2(0)` / `inversesqrt(0)` -> `NaN` UB on Adreno. Clamped `D_LOG` to `>= 1e-6f` and `D_RSQ` to `>= 1e-12f`.
-4. **Next:** Test the new APK **with all diagnostic switches OFF** first (to see the real textured scene with the `D_LOG`/`D_RSQ` fix). If the ground/wall planks remain, isolate `vs_d23f98a7` / `ps_a73df68e` (`TXC5`/`TXC6` per-vertex lightmap) directly.
+4. **New screenshot findings (2026-12-29, 10:15–10:16):**
+   - Glass reflection on asylum door (`10-16-37`/`40`/`44`) looks clean (likely baked PC cubemap or separate pass).
+   - Brick wall beside door (`10-16-47`) is clean, while door frame has stripes.
+   - Courtyard (`10-16-52`) & facade (`10-16-21`) show **giant concentric zebra/topographic contour rings** with straight seams across ground & SWAT trucks — classic depth-bias / shadow-acne / projection pattern.
+   - `D_LOG`/`D_RSQ` NaN clamp (`0c7ff62`) alone did not remove the rings.
+5. **Next diagnostic switches added (`d3d9_vk_renderer.cpp`):**
+   - `nobias.txt`: zeros `depth_bias` and `slope_scale_bias`.
+   - `skipps.txt`: skips draws matching the hex `ps` hash inside (e.g. `a73df68e` or `99bfae51`) to isolate the exact shader.
 
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
