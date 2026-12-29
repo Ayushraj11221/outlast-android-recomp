@@ -93,6 +93,13 @@ static bool flat_light() {
     if (on < 0) on = (access("/sdcard/Outlast/flatlight.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/flatlm.txt the two baked lightmap textures of the
+// texture-lit world meshes (vs ...51ca3094, samplers s0/s1) are plain white.
+static bool flat_lightmap() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/flatlm.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
 // Diagnostic: with /sdcard/Outlast/flatdiff.txt non-RT, non-LUT 2D textures are plain white
 // (keeps 256x16 color grading LUTs and render targets intact so the scene stays readable).
 static bool flat_diffuse() {
@@ -1234,8 +1241,8 @@ struct Renderer {
             logf("vertex formats NOT supported for fetch:%s", bad.empty() ? " none" : bad.c_str());
         }
         ready = true;
-        logf("diag switches: diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d nobias=%d skipps=%08x",
-             diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
+        logf("diag switches: flatlm=%d diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d nobias=%d skipps=%08x",
+             flat_lightmap() ? 1 : 0, diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
              flat_light() ? 1 : 0, flat_diffuse() ? 1 : 0, force_mip0() ? 1 : 0,
              z_less_equal() ? 1 : 0, flat_normals() ? 1 : 0, flat_cube() ? 1 : 0,
              no_depth_bias() ? 1 : 0, skip_ps_hash());
@@ -2561,6 +2568,9 @@ struct Renderer {
             if (s.reg >= 16) continue;
             tex[s.reg] = prepare_texture(rec.bound_samplers & (1u << s.reg) ? rec.textures[s.reg].texture : 0,
                                          s.dim, color, depth);
+            if (__builtin_expect(flat_lightmap(), 0) && s.reg < 2 && s.dim == 2 &&
+                static_cast<uint32_t>(rec.vertex_shader_hash) == 0x51ca3094u)
+                tex[s.reg] = &dummywhite;
         }
         for (const sm3::SamplerDecl& s : vs->info.samplers) {
             if (s.reg < 4) vtex[s.reg] = prepare_texture(rec.vs_textures[s.reg], s.dim, color, depth);
@@ -2979,6 +2989,37 @@ struct Renderer {
             }
             const float cx = rec.viewport_width > 0 ? rec.viewport_x + rec.viewport_width * 0.5f : color->w * 0.5f;
             const float cy = rec.viewport_height > 0 ? rec.viewport_y + rec.viewport_height * 0.5f : color->h * 0.5f;
+            // vertex shader constants c10..c15 (UV scale/bias) and the first vertex's UVs
+            std::string extra = " vsc10:";
+            const uint32_t vn = std::min<uint32_t>(vs->info.max_f_const, 16u);
+            for (uint32_t r = 10; r < vn; ++r) {
+                const float* f = reinterpret_cast<const float*>(fs->ring_map + vs_o) + r * 4;
+                char t[96];
+                std::snprintf(t, sizeof(t), " [%.5g %.5g %.5g %.5g]", f[0], f[1], f[2], f[3]);
+                extra += t;
+            }
+            extra += " uv:";
+            for (uint32_t ei = 0; !up && ei < elem_count; ++ei) {
+                const Elem& e = elems[ei];
+                if (e.type != 15 || (e.usage != 5 && e.usage != 10) || e.stream >= 16) continue;
+                const d3d9rec::VertexStreamRecord& st = rec.streams[e.stream];
+                d3d9res::ResourceView bv;
+                if (!st.valid || !d3d9res::lookup(st.buffer, &bv) || bv.data == nullptr) continue;
+                const int64_t at = static_cast<int64_t>(st.offset) + e.offset +
+                    (static_cast<int64_t>(static_cast<int32_t>(rec.base_vertex)) + rec.min_vertex) * st.stride;
+                if (at < 0 || at + 4 > static_cast<int64_t>(bv.size_bytes)) continue;
+                uint16_t h[2];
+                std::memcpy(h, bv.data + at, 4);
+                auto half = [](uint16_t v) {
+                    const int ex = (v >> 10) & 31, man = v & 1023;
+                    const float m = ex == 0 ? std::ldexp(static_cast<float>(man), -24)
+                                            : std::ldexp(static_cast<float>(man + 1024), ex - 25);
+                    return (v & 0x8000) ? -m : m;
+                };
+                char t[80];
+                std::snprintf(t, sizeof(t), " %u.%u=(%.4g,%.4g)", e.usage, e.index, half(h[0]), half(h[1]));
+                extra += t;
+            }
             VkBufferImageCopy c{};
             c.bufferOffset = picks.size() * 16ull;
             c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2988,7 +3029,7 @@ struct Renderer {
             end_rendering();
             barrier(cb, *color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             vkCmdCopyImageToBuffer(cb, color->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pick_buf.buf, 1, &c);
-            picks.push_back({color, static_cast<uint32_t>(color->fmt), frame_draw_idx, line});
+            picks.push_back({color, static_cast<uint32_t>(color->fmt), frame_draw_idx, std::string(line) + extra});
         }
     }
 

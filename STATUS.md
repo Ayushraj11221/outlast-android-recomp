@@ -53,6 +53,12 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
   draw that changed the centre pixel (value, ps/vs hash, blend/z state, vertex decl, textures,
   ps constants). That names the draw that paints the broken pixels. Not yet run on device.
 
+## First pick result (2026-12-29, Claude)
+- World pixels are painted by vs `...51ca3094` (texture-lightmapped static meshes; ps `2960b5c8`,
+  `dffa3b0f`, others): s0/s1 = 1024x1024 DXT1 lightmaps, UV = color0 half2 * vs c14 scale/bias.
+- Not yet known whether the stripes come from the lightmaps. Added `flatlm.txt` (white s0/s1 for
+  that vs only) and pick now logs vs c10..c15 and first-vertex UVs.
+
 ## Additional test results & indoor asylum comparison (2026-12-29, later)
 - **`nobias.txt`:** mostly the same image; depth bias / slope bias ruled out.
 - **`skipps.txt` (`a73df68e` and `99bfae51`):** both confirmed active in `iat_trace.log` (`skipps=a73df68e` in prev, `skipps=99bfae51` in latest), and the zebra/chevron rings persisted — so the pattern is NOT solely from those two pixel shaders.
