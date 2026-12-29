@@ -106,6 +106,24 @@ static bool force_mip0() {
     if (on < 0) on = (access("/sdcard/Outlast/mip0.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// Diagnostic: with /sdcard/Outlast/zless.txt widen D3DCMP_EQUAL (3) to LESSEQUAL (4).
+static bool z_less_equal() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/zless.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+// Diagnostic: with /sdcard/Outlast/nrmflat.txt feed neutral (128,128,255,255) for UBYTE4 tangent/normal.
+static bool flat_normals() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/nrmflat.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
+// Diagnostic: with /sdcard/Outlast/flatcube.txt replace cubemaps (dim == 3) with dummycube.
+static bool flat_cube() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/flatcube.txt", F_OK) == 0) ? 1 : 0;
+    return on == 1;
+}
 static VkFormat srgb_of(VkFormat f) {
     if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
     if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
@@ -1171,6 +1189,10 @@ struct Renderer {
         if (!make_buffer(256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, zero_buf, true)) return fail("zero");
         std::memset(zero_buf.map, 0, 256);
         std::memset(static_cast<uint8_t*>(zero_buf.map) + 128, 0x80, 16);  // grey, for flatlight.txt
+        {   // neutral UBYTE4 tangent/normal (128,128,255,255) at offset 160, for nrmflat.txt
+            uint8_t* n = static_cast<uint8_t*>(zero_buf.map) + 160;
+            for (int i = 0; i < 4; ++i) { n[i * 4 + 0] = 128; n[i * 4 + 1] = 128; n[i * 4 + 2] = 255; n[i * 4 + 3] = 255; }
+        }
         default_sampler = get_sampler(d3d9rec::SamplerRecord{3, 3, 3, 2, 2, 2, 1});
         if (!make_dummies()) return fail("dummies");
         {   // which D3D9 vertex element types the GPU can really fetch (USCALED/SSCALED are optional in Vulkan)
@@ -1183,6 +1205,10 @@ struct Renderer {
             logf("vertex formats NOT supported for fetch:%s", bad.empty() ? " none" : bad.c_str());
         }
         ready = true;
+        logf("diag switches: diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d",
+             diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
+             flat_light() ? 1 : 0, flat_diffuse() ? 1 : 0, force_mip0() ? 1 : 0,
+             z_less_equal() ? 1 : 0, flat_normals() ? 1 : 0, flat_cube() ? 1 : 0);
         logf("renderer ready (ring=%lluMB, uboAlign=%llu)", (unsigned long long)(kRingSize >> 20),
              (unsigned long long)ubo_align);
         return true;
@@ -1865,6 +1891,7 @@ struct Renderer {
         if (__builtin_expect(flat_diffuse(), 0) && dim == 2 && !t->can_rt && t != &dummy2d &&
             !(t->w == 256 && t->h == 16))
             return &dummywhite;
+        if (__builtin_expect(flat_cube(), 0) && dim == 3) return &dummycube;
         const bool need_clear = t->pc_color || t->pc_depth || t->pc_stencil;
         if (need_clear) {
             end_rendering();
@@ -2051,6 +2078,8 @@ struct Renderer {
     struct Elem { uint32_t stream, offset, type, usage, index; };
     // D3DCOLOR texcoords 5+ are UE3's per-vertex lightmap coefficients.
     static bool is_vertex_light(const Elem& e) { return e.usage == 5 && e.index >= 5 && e.type == 4; }
+    // UBYTE4 tangent (usage=6) / normal (usage=3) attributes.
+    static bool is_ubyte4_tn(const Elem& e) { return (e.usage == 3 || e.usage == 6) && e.type == 5; }
     struct DeclCacheEntry {
         uint64_t va = 0;
         uint64_t hash = 0;
@@ -2192,6 +2221,12 @@ struct Renderer {
                 a.format = VK_FORMAT_R8G8B8A8_UNORM;
                 a.offset = 128;
                 attrs[na++] = a;
+            } else if (e != nullptr && is_ubyte4_tn(*e) && flat_normals() && na < 16) {
+                need_zero = true;
+                a.binding = 0xFFFFFFFFu;  // patched below
+                a.format = VK_FORMAT_R8G8B8A8_USCALED;
+                a.offset = 160;
+                attrs[na++] = a;
             } else if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {
                 if (stream_to_binding[e->stream] < 0) {
                     stream_to_binding[e->stream] = static_cast<int>(nb);
@@ -2240,7 +2275,8 @@ struct Renderer {
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         ds.depthTestEnable = k.zenable ? VK_TRUE : VK_FALSE;
         ds.depthWriteEnable = k.zwrite ? VK_TRUE : VK_FALSE;
-        ds.depthCompareOp = static_cast<VkCompareOp>(std::clamp<uint32_t>(rec.rs.zfunc, 1, 8) - 1);
+        ds.depthCompareOp = static_cast<VkCompareOp>(
+            std::clamp<uint32_t>((z_less_equal() && rec.rs.zfunc == 3) ? 4u : rec.rs.zfunc, 1, 8) - 1);
         if (k.stencil) {
             ds.stencilTestEnable = VK_TRUE;
             VkStencilOpState so{};
@@ -2893,7 +2929,7 @@ struct Renderer {
                 const Elem& c = elems[ei];
                 if (c.usage == in.usage && c.index == in.index) { e = &c; break; }
             }
-            if (e != nullptr && is_vertex_light(*e) && flat_light() && na < 16) {
+            if (e != nullptr && ((is_vertex_light(*e) && flat_light()) || (is_ubyte4_tn(*e) && flat_normals())) && na < 16) {
                 need_zero = true;
                 ++na;
             } else if (e != nullptr && decl_format(e->type) != VK_FORMAT_UNDEFINED && e->stream < 16 && na < 16) {

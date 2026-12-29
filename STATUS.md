@@ -35,11 +35,13 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - **Performance confirmed:** ring-staged texture uploads pushed gameplay FPS to **~26–32 FPS** (up from 15–27 FPS). `skip{...}` all zero, `texDummy=0`.
 
 ## Plan (Next Steps)
-1. **Completed (`d3d9_resources.cpp` audit):** Checked `format_info`, `layout_levels`, `lock_rect_common`, `update_texture`, `dirty_bump`, and `level_pitch`/`level_data` — no layout/pitch bug found.
-2. **Bisection switches added (`d3d9_vk_renderer.cpp`):**
-   - `flatdiff.txt`: replaces non-RT, non-LUT (skips `256x16` color-grading LUTs) 2D textures with white while keeping lighting/shadows/LUTs intact to separate texture bytes from UV/vertex/shader bugs.
-   - `mip0.txt`: clamps `ci.maxLod = 0.0f` in `get_sampler()` to test whether mip levels 1+ are corrupted.
-3. **Run on device & fix root cause:** Test `flatdiff.txt` and `mip0.txt` separately (no `whitetex.txt`/`flatlight.txt`), verify visually at frames `1000`/`1250`/`1500`, fix the isolated layer, then remove diagnostic switches and continue menu/HUD visibility + 60 FPS optimizations.
+1. **Ruled out:** `d3d9_resources.cpp` layout/pitch math (audited clean), `DecorationInvariant = 18` (verified), `mip0.txt` (same streaks in `frame1000`/`1250`/`1500`), and `flatdiff.txt` (user confirmed same streaks, no change).
+2. **Next bisection switches added (`d3d9_vk_renderer.cpp`):**
+   - Startup log `[VKR] diag switches: ...` to confirm which switches are active on every run.
+   - `zless.txt`: widens `D3DCMP_EQUAL` (`3`) -> `LESSEQUAL` (`4`) to test depth pre-pass precision mismatch.
+   - `nrmflat.txt`: feeds neutral `(128,128,255,255)` for `UBYTE4` `TANGENT`/`NORMAL` to test Adreno `USCALED` fetch.
+   - `flatcube.txt`: replaces cubemaps (`dim == 3`) with `dummycube`.
+3. **Run on device & fix root cause:** Test one switch at a time, check `[VKR] diag switches:` in `iat_trace.log`, fix the isolated layer, then remove diagnostic switches and continue menu/HUD + 60 FPS work.
 
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
