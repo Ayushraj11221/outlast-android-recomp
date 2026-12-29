@@ -100,6 +100,15 @@ static bool flat_lightmap() {
     if (on < 0) on = (access("/sdcard/Outlast/flatlm.txt", F_OK) == 0) ? 1 : 0;
     return on == 1;
 }
+// The game binds UV elements that start past the end of the vertex (colour0, the lightmap
+// UV, at offset 24 of a 16 byte vertex), which reads the next vertex's texture UV and smears
+// the lightmap. Point such elements at the vertex's last UV channel instead.
+// /sdcard/Outlast/uvraw.txt turns this off.
+static bool uv_fix_enabled() {
+    static int on = -1;
+    if (on < 0) on = (access("/sdcard/Outlast/uvraw.txt", F_OK) == 0) ? 0 : 1;
+    return on == 1;
+}
 // Diagnostic: with /sdcard/Outlast/flatdiff.txt non-RT, non-LUT 2D textures are plain white
 // (keeps 256x16 color grading LUTs and render targets intact so the scene stays readable).
 static bool flat_diffuse() {
@@ -1241,8 +1250,8 @@ struct Renderer {
             logf("vertex formats NOT supported for fetch:%s", bad.empty() ? " none" : bad.c_str());
         }
         ready = true;
-        logf("diag switches: flatlm=%d diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d nobias=%d skipps=%08x",
-             flat_lightmap() ? 1 : 0, diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
+        logf("diag switches: uvfix=%d flatlm=%d diag=%d noshadow=%d whitetex=%d flatlight=%d flatdiff=%d mip0=%d zless=%d nrmflat=%d flatcube=%d nobias=%d skipps=%08x",
+             uv_fix_enabled() ? 1 : 0, flat_lightmap() ? 1 : 0, diag_enabled() ? 1 : 0, shadows_disabled() ? 1 : 0, white_textures() ? 1 : 0,
              flat_light() ? 1 : 0, flat_diffuse() ? 1 : 0, force_mip0() ? 1 : 0,
              z_less_equal() ? 1 : 0, flat_normals() ? 1 : 0, flat_cube() ? 1 : 0,
              no_depth_bias() ? 1 : 0, skip_ps_hash());
@@ -2283,6 +2292,13 @@ struct Renderer {
                 a.binding = static_cast<uint32_t>(stream_to_binding[e->stream]);
                 a.format = decl_format(e->type);
                 a.offset = e->offset;
+                {
+                    const uint32_t size = e->type == 15 ? 4u : e->type == 1 ? 8u : 0u;
+                    const uint32_t stride = strides[e->stream];
+                    if (size != 0 && (e->usage == 5 || e->usage == 10) && stride >= size &&
+                        e->offset >= stride && uv_fix_enabled())
+                        a.offset = stride - size;
+                }
                 attrs[na++] = a;
             } else if (na < 16) {
                 need_zero = true;
@@ -2973,8 +2989,9 @@ struct Renderer {
                                   rec.rs.alpha_blend_enable, rec.rs.src_blend, rec.rs.dest_blend, rec.rs.zenable,
                                   rec.rs.z_write_enable, rec.rs.zfunc, rec.rs.stencil_enable);
             for (uint32_t ei = 0; ei < elem_count && o < 450; ++ei)
-                o += std::snprintf(line + o, sizeof(line) - o, " %u.%u:s%uo%ut%u", elems[ei].usage, elems[ei].index,
-                                   elems[ei].stream, elems[ei].offset, elems[ei].type);
+                o += std::snprintf(line + o, sizeof(line) - o, " %u.%u:s%uo%ut%u/%u", elems[ei].usage, elems[ei].index,
+                                   elems[ei].stream, elems[ei].offset, elems[ei].type,
+                                   elems[ei].stream < 16 ? strides[elems[ei].stream] : 0u);
             if (o < 500) o += std::snprintf(line + o, sizeof(line) - o, " tex:");
             for (uint32_t r = 0; r < 16 && o < 640; ++r) {
                 if (tex[r] == nullptr) continue;

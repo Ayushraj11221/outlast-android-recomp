@@ -136,3 +136,14 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 2. Start the game, look at the asylum wall/ground, take a screenshot.
 3. Optional A/B: repeat once with empty `/sdcard/Outlast/whitetex.txt` (then delete it).
 4. Share `/sdcard/Outlast/iat_trace.log` (plus logcat `PERF` lines if handy).
+
+## flatlm result and lightmap UV finding (2026-12-29, Claude)
+
+- With `flatlm.txt` (world lightmaps painted white for vs 51ca3094) walls, facade, brick and panelling
+  render clean. The stripes come from lightmap sampling. Floors and carpets use other vertex shaders.
+- In the pick log, COLOR0 (lightmap UV, stream 1 offset 24) is nearly equal to texcoord0 across many
+  vertex shaders, and offsets 16/20 read what looks like packed normals. Inferred: stream 1 stride is 16,
+  so offset 24 reads the next vertex's texcoord0. The stride itself was NOT logged yet.
+- Change: UV elements (usage 5 or 10) starting at or past the stride are remapped to the last UV channel
+  (stride - size). `/sdcard/Outlast/uvraw.txt` turns it off. The pick log now prints `type/stride`.
+- Untested on device. Why the game's declaration has offsets past the stride is still unknown.
