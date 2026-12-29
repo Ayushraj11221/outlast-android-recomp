@@ -738,6 +738,7 @@ struct Renderer {
     GpuBuffer pick_buf;
     std::vector<PickItem> picks;
     bool picking = false;
+    int ui_log_left = 0;
     bool frame_drew = false;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     bool bound_vp_valid = false;
@@ -1403,6 +1404,7 @@ struct Renderer {
                 std::fclose(mf);
             }
         }
+        ui_log_left = (frame_no % 150 == 0 && access("/sdcard/Outlast/ui.txt", F_OK) == 0) ? 250 : 0;
         picking = false;
         picks.clear();
         if (frame_no % 150 == 0 && access("/sdcard/Outlast/pick.txt", F_OK) == 0) {
@@ -2981,6 +2983,47 @@ struct Renderer {
             vkCmdDraw(cb, vcount, 1, up ? 0 : rec.start_vertex, 0);
         }
 
+        // ui.txt: log every user-pointer draw (menu/HUD candidates) and draws to 8-bit screen targets.
+        if (__builtin_expect(ui_log_left > 0, 0) &&
+            (up || (color->w >= outlast::shims::render_size().w && color->d3d_format == 21))) {
+            --ui_log_left;
+            char line[900];
+            int o = std::snprintf(line, sizeof(line),
+                "ui f=%llu d#%u kind=%u tgt=%p %ux%u/f%u prim=%u n=%u ps=%08x vs=%08x blend=%u/%u/%u cw=%x cull=%u "
+                "zt=%u zf=%u st=%u/%u sc=%u[%d %d %d %d] at=%u vp=%.0f,%.0f,%.0fx%.0f stride=%u decl:",
+                static_cast<unsigned long long>(frame_no), frame_draw_idx, rec.kind, static_cast<void*>(color),
+                color->w, color->h, color->d3d_format, rec.primitive_type, rec.primitive_count,
+                static_cast<uint32_t>(rec.pixel_shader_hash), static_cast<uint32_t>(rec.vertex_shader_hash),
+                rec.rs.alpha_blend_enable, rec.rs.src_blend, rec.rs.dest_blend, rec.rs.color_write_enable,
+                rec.rs.cull_mode, rec.rs.zenable, rec.rs.zfunc, rec.rs.stencil_enable, rec.rs.stencil_func,
+                rec.rs.scissor_test_enable, static_cast<int>(rec.scissor[0]), static_cast<int>(rec.scissor[1]),
+                static_cast<int>(rec.scissor[2]), static_cast<int>(rec.scissor[3]), rec.rs.alpha_test_enable,
+                rec.viewport_x * 1.0, rec.viewport_y * 1.0, rec.viewport_width * 1.0, rec.viewport_height * 1.0,
+                up ? rec.up_stride : 0u);
+            for (uint32_t ei = 0; ei < elem_count && o < 560; ++ei)
+                o += std::snprintf(line + o, sizeof(line) - o, " %u.%u:s%uo%ut%u", elems[ei].usage, elems[ei].index,
+                                   elems[ei].stream, elems[ei].offset, elems[ei].type);
+            for (uint32_t r = 0; r < 16 && o < 640; ++r) {
+                if (tex[r] == nullptr) continue;
+                o += std::snprintf(line + o, sizeof(line) - o, " s%u=%ux%u/f%u", r, tex[r]->w, tex[r]->h,
+                                   tex[r]->d3d_format);
+            }
+            if (up && up_v != nullptr && o < 660) {
+                o += std::snprintf(line + o, sizeof(line) - o, " v0:");
+                for (uint64_t b = 0; b + 4 <= up_v_bytes && b < 32 && o < 750; b += 4) {
+                    uint32_t w;
+                    std::memcpy(&w, up_v + b, 4);
+                    o += std::snprintf(line + o, sizeof(line) - o, " %08x", w);
+                }
+            }
+            const uint32_t vn = std::min<uint32_t>(vs->info.max_f_const, 4u);
+            for (uint32_t r = 0; r < vn && o < 830; ++r) {
+                const float* f = reinterpret_cast<const float*>(fs->ring_map + vs_o) + r * 4;
+                o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
+            }
+            logf("%s", line);
+        }
+
         if (__builtin_expect(picking, 0) && picks.size() < kPickMax &&
             color->w >= outlast::shims::render_size().w && vk_bpp(color->fmt) != 0 && vk_bpp(color->fmt) <= 16) {
             char line[900];
@@ -3164,6 +3207,8 @@ struct Renderer {
             return false;
         }
         presented_img = src;
+        if (__builtin_expect(ui_log_left > 0, 0))
+            logf("ui f=%llu presented tgt=%p", static_cast<unsigned long long>(frame_no), static_cast<void*>(src));
         end_rendering();
         flush_clear(src);
         uint32_t idx = 0;
