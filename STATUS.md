@@ -47,6 +47,16 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
    - `nobias.txt`: zeros `depth_bias` and `slope_scale_bias`.
    - `skipps.txt`: skips draws matching the hex `ps` hash inside (e.g. `a73df68e` or `99bfae51`) to isolate the exact shader.
 
+## Additional test results & indoor asylum comparison (2026-12-29, later)
+- **`nobias.txt`:** mostly the same image; depth bias / slope bias ruled out.
+- **`skipps.txt` (`a73df68e` and `99bfae51`):** both confirmed active in `iat_trace.log` (`skipps=a73df68e` in prev, `skipps=99bfae51` in latest), and the zebra/chevron rings persisted — so the pattern is NOT solely from those two pixel shaders.
+- **`noshadow.txt`:** game froze at frame 127 (`0 FPS`, thread 1001 in `PeekMessageW`) on pressing A; note `skipps=99bfae51` was still active during that run. Menu reached ~21 FPS with `noshadow=1`.
+- **Indoor asylum screenshots (`11-16-04`, `11-16-15`, `11-23-36`):**
+  - `11-16-04` (well-lit hallway `A214`): **completely clean PC-quality rendering** (doors, wood grain, plaster holes, bloodstains, carpet, radiator).
+  - `11-16-15` (dim room directly behind it): **sharp geometric chevron/striped bands across the floor and under the desk** — confirming the artifact dominates specifically where baked/ambient shadow dominates over direct light.
+  - `11-23-36` (night vision in dark hallway): mostly clean where NV light fills the scene.
+- **Agreed next direction:** Dynamic shadows mostly affect the player/moving objects while baked/static shadows still exhibit the chevron bands. Next session should systematically audit and revamp the shadow / baked-light / vertex-color / `d3d9_vk_renderer.cpp` path (and check `lifter/` only if a specific guest/shader-math discrepancy is found).
+
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
   So the layer under the direct light (base pass / baked light) is what is wrong.
