@@ -147,3 +147,40 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - Change: UV elements (usage 5 or 10) starting at or past the stride are remapped to the last UV channel
   (stride - size). `/sdcard/Outlast/uvraw.txt` turns it off. The pick log now prints `type/stride`.
 - Untested on device. Why the game's declaration has offsets past the stride is still unknown.
+
+## SOLVED: the stripe / "shadow" corruption (2026-12-29)
+
+Confirmed on device (Snapdragon 7s Gen 3, commit 3b9ef7e): Ayush reports about 99% of the
+artifacts are gone. Yard, fountain, trucks, scaffolding, library carpet and corridors render
+properly. Small shadow glitches remain in some corners.
+
+### Cause
+Vertex declarations place the lightmap UV (COLOR0, stream 1, offset 24) past the end of the
+vertex. Vulkan then read the next vertex's ordinary texture UV, so the baked lightmap was sampled
+with tiling texture coordinates: stripes, zigzags, black floors. It only showed where baked
+shadow and light detail lives, which is why it looked like a shadow bug.
+
+### Fix
+`shims/d3d9_vk_renderer.cpp`: a UV element (usage 5 or 10) starting at or past the stream stride
+is remapped to the last UV channel (stride - size). `uvraw.txt` turns it off.
+
+### Still unknown
+- Why the game declares offsets past the stride. This is a workaround at bind time.
+- The exact stride was inferred (16) before the fix. The pick log now prints `type/stride`.
+
+### The story, for whoever comes next
+- The screen was tilted first (Android preTransform). Fixing that got the game visible.
+- Ayush insisted for days that it was shadows, and that areas without shadows were clean.
+  He was right: it was the baked lightmaps.
+- Ruled out along the way: rotation, dynamic shadow map, lightmap bounds, flat light, packed PS
+  inputs, depth bias, mip0, Z test, flat normals, flat cube maps, D_LOG/D_RSQ NaNs, constants.
+  Several were my wrong guesses, and each cost him a build and a test on his phone.
+- What cracked it: a pixel pick tool (which draw painted the centre pixel), then `flatlm.txt`
+  (white lightmaps made walls clean), then the logged UVs showing lightmap UV = next vertex's UV.
+- All of it was built and tested from a phone.
+
+### Next
+1. Remaining corner shadow glitches.
+2. Black blob on the lit window by the scaffolding (seen 2026-12-29, cause unknown).
+3. Menu / HUD invisible.
+4. Performance: about 10-33 fps seen in screenshots, goal 60.
