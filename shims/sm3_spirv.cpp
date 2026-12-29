@@ -675,9 +675,16 @@ struct Translator {
                     const uint32_t a = comp(src(t, p, body_end), t_f, 0);
                     uint32_t r;
                     if (op == D_RCP) r = b.r(OpFDiv, t_f, {cf(1.0f), a});
-                    else if (op == D_RSQ) r = ext1(t_f, G_InverseSqrt, {ext1(t_f, G_FAbs, {a})});
-                    else if (op == D_EXP) r = ext1(t_f, G_Exp2, {a});
-                    else r = ext1(t_f, G_Log2, {ext1(t_f, G_FAbs, {a})});
+                    else if (op == D_RSQ) {
+                        const uint32_t safe = ext1(t_f, G_FMax, {ext1(t_f, G_FAbs, {a}), cf(1e-12f)});
+                        r = ext1(t_f, G_InverseSqrt, {safe});
+                    } else if (op == D_EXP) {
+                        r = ext1(t_f, G_Exp2, {a});
+                    } else {
+                        // Clamp away from 0 to avoid log2(0) -> NaN UB on Adreno (matches D_POW below).
+                        const uint32_t safe = ext1(t_f, G_FMax, {ext1(t_f, G_FAbs, {a}), cf(1e-6f)});
+                        r = ext1(t_f, G_Log2, {safe});
+                    }
                     write_dst(d, splat(r), pred_tok);
                     break;
                 }

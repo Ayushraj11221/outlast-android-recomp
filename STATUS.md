@@ -35,13 +35,10 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
 - **Performance confirmed:** ring-staged texture uploads pushed gameplay FPS to **~26–32 FPS** (up from 15–27 FPS). `skip{...}` all zero, `texDummy=0`.
 
 ## Plan (Next Steps)
-1. **Ruled out:** `d3d9_resources.cpp` layout/pitch math (audited clean), `DecorationInvariant = 18` (verified), `mip0.txt` (same streaks in `frame1000`/`1250`/`1500`), and `flatdiff.txt` (user confirmed same streaks, no change).
-2. **Next bisection switches added (`d3d9_vk_renderer.cpp`):**
-   - Startup log `[VKR] diag switches: ...` to confirm which switches are active on every run.
-   - `zless.txt`: widens `D3DCMP_EQUAL` (`3`) -> `LESSEQUAL` (`4`) to test depth pre-pass precision mismatch.
-   - `nrmflat.txt`: feeds neutral `(128,128,255,255)` for `UBYTE4` `TANGENT`/`NORMAL` to test Adreno `USCALED` fetch.
-   - `flatcube.txt`: replaces cubemaps (`dim == 3`) with `dummycube`.
-3. **Run on device & fix root cause:** Test one switch at a time, check `[VKR] diag switches:` in `iat_trace.log`, fix the isolated layer, then remove diagnostic switches and continue menu/HUD + 60 FPS work.
+1. **Ruled out:** `preTransform` rotation, dynamic shadow map (`rt3_768x768` clean), `lightstream BAD=0` & `flatlight.txt`, `d3d9_resources.cpp` layout/pitch math, `DecorationInvariant = 18`, `mip0.txt`, `zless.txt`, `nrmflat.txt`, and `flatcube.txt`.
+2. **`flatdiff=1` breakthrough (2026-12-29):** Car interior & bushes/trees turned smooth and clean, while the **courtyard ground and asylum facade turned solid `#000000` black with sharp plank/triangle cuts** — even with every 2D texture replaced by pure white.
+3. **Real shader bug fixed (`sm3_spirv.cpp`):** Main world base-pass shaders (`ps_a73df68e`, `ps_99bfae51`, `vs_d23f98a7`, `vs_f02dca48`) call `log2()` directly on `_sat` dot products and per-vertex lightmap coefficients that can be `0.0`. `D_LOG` and `D_RSQ` had no `max(..., eps)` clamp (unlike `D_POW`), allowing `log2(0)` / `inversesqrt(0)` -> `NaN` UB on Adreno. Clamped `D_LOG` to `>= 1e-6f` and `D_RSQ` to `>= 1e-12f`.
+4. **Next:** Test the new APK **with all diagnostic switches OFF** first (to see the real textured scene with the `D_LOG`/`D_RSQ` fix). If the ground/wall planks remain, isolate `vs_d23f98a7` / `ps_a73df68e` (`TXC5`/`TXC6` per-vertex lightmap) directly.
 
 ## Shadow observation + shader diff (2026-12-26, Claude)
 - User: ground is clean in direct light and distorts where the player's shadow covers it.
