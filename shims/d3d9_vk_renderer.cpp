@@ -716,6 +716,12 @@ struct Renderer {
     uint32_t trace_lines = 0;
     uint32_t max_draw = 0;
     std::vector<DumpItem> dumps;
+    // pick.txt: record which draws change the pixel in the middle of the screen
+    static constexpr uint32_t kPickMax = 8192;
+    struct PickItem { GpuImage* img; uint32_t fmt, draw; std::string info; };
+    GpuBuffer pick_buf;
+    std::vector<PickItem> picks;
+    bool picking = false;
     bool frame_drew = false;
     VkPipeline bound_pipeline = VK_NULL_HANDLE;
     bool bound_vp_valid = false;
@@ -1380,6 +1386,14 @@ struct Renderer {
                 if (std::fscanf(mf, "%u", &v) == 1) max_draw = v;
                 std::fclose(mf);
             }
+        }
+        picking = false;
+        picks.clear();
+        if (frame_no % 150 == 0 && access("/sdcard/Outlast/pick.txt", F_OK) == 0) {
+            if (pick_buf.buf == VK_NULL_HANDLE &&
+                !make_buffer(kPickMax * 16ull, VK_BUFFER_USAGE_TRANSFER_DST_BIT, pick_buf, true))
+                retire_buffer(pick_buf);
+            picking = pick_buf.buf != VK_NULL_HANDLE;
         }
         frame_drew = false;
         used_colors.clear();
@@ -2940,6 +2954,68 @@ struct Renderer {
         } else {
             vkCmdDraw(cb, vcount, 1, up ? 0 : rec.start_vertex, 0);
         }
+
+        if (__builtin_expect(picking, 0) && picks.size() < kPickMax &&
+            color->w >= outlast::shims::render_size().w && vk_bpp(color->fmt) != 0 && vk_bpp(color->fmt) <= 16) {
+            char line[900];
+            int o = std::snprintf(line, sizeof(line), "ps=%08x vs=%08x blend=%u/%u/%u zt=%u zw=%u zf=%u st=%u decl:",
+                                  static_cast<uint32_t>(rec.pixel_shader_hash), static_cast<uint32_t>(rec.vertex_shader_hash),
+                                  rec.rs.alpha_blend_enable, rec.rs.src_blend, rec.rs.dest_blend, rec.rs.zenable,
+                                  rec.rs.z_write_enable, rec.rs.zfunc, rec.rs.stencil_enable);
+            for (uint32_t ei = 0; ei < elem_count && o < 450; ++ei)
+                o += std::snprintf(line + o, sizeof(line) - o, " %u.%u:s%uo%ut%u", elems[ei].usage, elems[ei].index,
+                                   elems[ei].stream, elems[ei].offset, elems[ei].type);
+            if (o < 500) o += std::snprintf(line + o, sizeof(line) - o, " tex:");
+            for (uint32_t r = 0; r < 16 && o < 640; ++r) {
+                if (tex[r] == nullptr) continue;
+                o += std::snprintf(line + o, sizeof(line) - o, " s%u=%ux%u/f%u%s", r, tex[r]->w, tex[r]->h,
+                                   tex[r]->d3d_format, tex[r]->drawn_frame == frame_no ? "/RT" : "");
+            }
+            const uint32_t nreg = std::min<uint32_t>(ps->info.max_f_const, 10u);
+            if (o < 660) o += std::snprintf(line + o, sizeof(line) - o, " c:");
+            for (uint32_t r = 0; r < nreg && o < 830; ++r) {
+                const float* f = reinterpret_cast<const float*>(fs->ring_map + ps_o) + r * 4;
+                o += std::snprintf(line + o, sizeof(line) - o, " [%.3g %.3g %.3g %.3g]", f[0], f[1], f[2], f[3]);
+            }
+            const float cx = rec.viewport_width > 0 ? rec.viewport_x + rec.viewport_width * 0.5f : color->w * 0.5f;
+            const float cy = rec.viewport_height > 0 ? rec.viewport_y + rec.viewport_height * 0.5f : color->h * 0.5f;
+            VkBufferImageCopy c{};
+            c.bufferOffset = picks.size() * 16ull;
+            c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            c.imageOffset = {static_cast<int32_t>(std::min<float>(cx, color->w - 1.0f)),
+                             static_cast<int32_t>(std::min<float>(cy, color->h - 1.0f)), 0};
+            c.imageExtent = {1, 1, 1};
+            end_rendering();
+            barrier(cb, *color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            vkCmdCopyImageToBuffer(cb, color->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, pick_buf.buf, 1, &c);
+            picks.push_back({color, static_cast<uint32_t>(color->fmt), frame_draw_idx, line});
+        }
+    }
+
+    // Logs the draws of a picked frame that changed the middle pixel (last 80 changes).
+    void finish_picks() {
+        vkWaitForFences(dev, 1, &fs->fence, VK_TRUE, 2000000000ull);
+        std::vector<std::string> out;
+        std::unordered_map<GpuImage*, std::array<uint8_t, 16>> last;
+        for (size_t i = 0; i < picks.size(); ++i) {
+            const PickItem& p = picks[i];
+            std::array<uint8_t, 16> v{};
+            std::memcpy(v.data(), static_cast<const uint8_t*>(pick_buf.map) + i * 16, vk_bpp(static_cast<VkFormat>(p.fmt)));
+            auto it = last.find(p.img);
+            if (it != last.end() && it->second == v) continue;
+            last[p.img] = v;
+            float c[4];
+            decode_vk_pixel(v.data(), static_cast<VkFormat>(p.fmt), c);
+            char head[160];
+            std::snprintf(head, sizeof(head), "d#%u rt=%ux%u/%p px=%.3g %.3g %.3g %.3g ", p.draw, p.img->w, p.img->h,
+                          static_cast<void*>(p.img), c[0], c[1], c[2], c[3]);
+            out.push_back(head + p.info);
+        }
+        const size_t first = out.size() > 80 ? out.size() - 80 : 0;
+        logf("pick frame=%llu draws=%zu changed=%zu", static_cast<unsigned long long>(frame_no), picks.size(), out.size());
+        for (size_t i = first; i < out.size(); ++i) logf("pick %s", out[i].c_str());
+        picks.clear();
+        picking = false;
     }
 
     void compute_binding_map(ShaderMod* vs, const Elem* elems, uint32_t elem_count) {
@@ -3088,6 +3164,7 @@ struct Renderer {
         const bool ok = be->submit_present_external(idx, cbs, 2, fs->fence);
         fs->submitted = ok;
         if (dump && ok) finish_dumps();
+        if (picking && ok) finish_picks();
         if (!ok) {
             // fence never signalled: avoid waiting on it forever
             fs->submitted = false;

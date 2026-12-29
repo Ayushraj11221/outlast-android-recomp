@@ -47,6 +47,12 @@ Device: Snapdragon 7s Gen 3 / Adreno 810. Goal: 60 fps.
    - `nobias.txt`: zeros `depth_bias` and `slope_scale_bias`.
    - `skipps.txt`: skips draws matching the hex `ps` hash inside (e.g. `a73df68e` or `99bfae51`) to isolate the exact shader.
 
+## Pixel pick tool (2026-12-29, Claude) - use this before adding more switches
+- Create empty `/sdcard/Outlast/pick.txt`, start the game, keep the centre dot on a broken spot
+  for ~20 s, then delete the file. Every 150th frame `iat_trace.log` gets `pick ...` lines: each
+  draw that changed the centre pixel (value, ps/vs hash, blend/z state, vertex decl, textures,
+  ps constants). That names the draw that paints the broken pixels. Not yet run on device.
+
 ## Additional test results & indoor asylum comparison (2026-12-29, later)
 - **`nobias.txt`:** mostly the same image; depth bias / slope bias ruled out.
 - **`skipps.txt` (`a73df68e` and `99bfae51`):** both confirmed active in `iat_trace.log` (`skipps=a73df68e` in prev, `skipps=99bfae51` in latest), and the zebra/chevron rings persisted — so the pattern is NOT solely from those two pixel shaders.
