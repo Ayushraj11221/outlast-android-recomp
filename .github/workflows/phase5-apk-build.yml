@@ -278,11 +278,17 @@ jobs:
           ' _ {}
 
           mkdir -p android-shell/app/src/main/jniLibs/arm64-v8a
-          ls -1 build/obj/*.o > build/objs.rsp
+          # Shard objects go last: the profiler relies on lifted code being one block at the end.
+          { ls -1 build/obj/*.o | grep -v '/shard_'; ls -1 build/obj/shard_*.o; } > build/objs.rsp
           "$CXX" --target=aarch64-linux-android28 -shared -static-libstdc++ \
             -Wl,--no-undefined \
             -o android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so \
             @build/objs.rsp -lvulkan -landroid -ldl -llog
+
+          echo "::group::shim symbol offsets (for profiler liboutlast+0x lines)"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -C -n --defined-only \
+            android-shell/app/src/main/jniLibs/arm64-v8a/liboutlast.so | grep -i ' t ' | grep -v ' sub_' | cut -c1-200
+          echo "::endgroup::"
 
           LIBCPP_SO="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
           if [ -f "$LIBCPP_SO" ]; then

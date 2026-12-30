@@ -1740,12 +1740,37 @@ static std::string sym_of(uint64_t a) {
 }
 // Profiler naming: lifted/shim symbols by name, unresolved addresses grouped by library (or "anon") so
 // driver code without symbols collapses into one line instead of thousands of 1-sample addresses.
+// Lifted functions are not in the dynamic symbol table, so name them from the dispatch table.
+// CI links the shard objects last, so every address from the first lifted function on is lifted.
+static const char* lifted_name(uint64_t a, char (&buf)[32]) {
+    using Slot = outlast::FuncDispatchTable::Slot;
+    static const std::vector<std::pair<uint64_t, uint64_t>> funcs = [] {
+        std::vector<std::pair<uint64_t, uint64_t>> v;
+        const auto* slots = reinterpret_cast<const Slot*>(&outlast::g_func_table);  // its only member
+        for (size_t i = 0; i < outlast::FuncDispatchTable::kTableCapacity; ++i)
+            if (slots[i].va != 0) v.emplace_back(reinterpret_cast<uint64_t>(slots[i].fn), slots[i].va);
+        std::sort(v.begin(), v.end());
+        return v;
+    }();
+    auto it = std::upper_bound(funcs.begin(), funcs.end(), std::make_pair(a, ~uint64_t{0}));
+    if (it == funcs.begin() || a - std::prev(it)->first > 0x40000) return nullptr;
+    std::snprintf(buf, sizeof(buf), "sub_%016llx", static_cast<unsigned long long>(std::prev(it)->second));
+    return buf;
+}
 static std::string prof_name(uint64_t a) {
     Dl_info di{};
     if (a > 1 && ::dladdr(reinterpret_cast<void*>(a), &di)) {
         if (di.dli_sname) return di.dli_sname;
         if (di.dli_fname) {
             const char* b = std::strrchr(di.dli_fname, '/');
+            if (std::strstr(di.dli_fname, "liboutlast") != nullptr) {
+                char buf[32];
+                if (const char* n = lifted_name(a, buf)) return n;
+                // Shim code with no exported symbol: the CI log lists the offsets (llvm-nm).
+                std::snprintf(buf, sizeof(buf), "liboutlast+0x%llx",
+                              static_cast<unsigned long long>((a - reinterpret_cast<uint64_t>(di.dli_fbase)) & ~0x7full));
+                return buf;
+            }
             return std::string("[lib ") + (b ? b + 1 : di.dli_fname) + "]";
         }
     }
@@ -1832,6 +1857,13 @@ extern "C" void outlast_profile_start(uint32_t seconds) noexcept {
             }
             for (size_t i = 0; i < v.size() && i < 34; ++i) {
                 trace_shim_msg("PROFILE", std::to_string(v[i].second * 1000 / std::max<uint64_t>(total, 1)) + "/1000 " + v[i].first);
+            }
+            // The render thread's own list, so the other threads cannot push its functions out.
+            size_t shown = 0;
+            for (size_t i = 0; i < v.size() && shown < 60; ++i) {
+                if (v[i].first.compare(0, 6, "t1021 ") != 0 || v[i].first.find("CATEGORY") != std::string::npos) continue;
+                ++shown;
+                trace_shim_msg("PROFILE", "R " + std::to_string(v[i].second) + " " + v[i].first.substr(6));
             }
         };
         while (true) {
