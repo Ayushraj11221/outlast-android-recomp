@@ -64,6 +64,7 @@ void update_gamepad_state(uint16_t buttons, uint8_t lt, uint8_t rt,
 }  // namespace xinput
 }  // namespace outlast::shims
 
+extern "C" const char* outlast_lifted_name(uint64_t a, char (*buf)[32]) noexcept;
 extern "C" void outlast_dump_waits() noexcept;
 extern "C" void outlast_sample_thread_pcs() noexcept;
 extern "C" void outlast_profile_start(uint32_t seconds) noexcept;
@@ -454,6 +455,11 @@ void outlast_crash_signal_handler(int sig, siginfo_t* info, void* uctx) noexcept
                 for (int i = 0; i < bt.n; ++i) {
                     char sym[160]{};
                     format_dl_symbol(bt.pcs[i], sym, sizeof(sym));
+                    char lifted[32]{};
+                    if (const char* name = outlast_lifted_name(bt.pcs[i], &lifted)) {
+                        const size_t used = std::strlen(sym);
+                        std::snprintf(sym + used, sizeof(sym) - used, " %s", name);
+                    }
                     char bl[260];
                     const int bn = std::snprintf(bl, sizeof(bl), "[CRASH_BT] #%d 0x%llx %s\n", i,
                                                  static_cast<unsigned long long>(bt.pcs[i]), sym);
@@ -1240,6 +1246,10 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     if (outlast::register_all_lifted_functions != nullptr) {
         outlast::register_all_lifted_functions();
         outlast::shims::graphics::install_gfx_hooks();
+        {
+            char name[32];
+            (void)outlast_lifted_name(0, &name);  // build the crash log's name table now
+        }
         LOGI("Registered lifted OLGame function table");
     }
 

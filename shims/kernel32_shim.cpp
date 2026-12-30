@@ -1757,6 +1757,11 @@ static const char* lifted_name(uint64_t a, char (&buf)[32]) {
     std::snprintf(buf, sizeof(buf), "sub_%016llx", static_cast<unsigned long long>(std::prev(it)->second));
     return buf;
 }
+// For the crash log: "sub_<va>" of the lifted function holding `a`. Call once early (a == 0) to
+// build the table outside the signal handler.
+extern "C" const char* outlast_lifted_name(uint64_t a, char (*buf)[32]) noexcept {
+    return lifted_name(a, *buf);
+}
 static std::string prof_name(uint64_t a) {
     Dl_info di{};
     if (a > 1 && ::dladdr(reinterpret_cast<void*>(a), &di)) {

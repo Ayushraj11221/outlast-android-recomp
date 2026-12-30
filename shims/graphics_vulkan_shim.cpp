@@ -1055,7 +1055,9 @@ uint64_t g_pending_hal = 0;                    // HAL object whose InitHAL was s
 alignas(16) uint8_t g_pending_hal_params[0x80];  // copy of its parameter block (was on the stack)
 
 void gfx_init_hal_hook(CPUContext* ctx) {
-    if (!g_device_created.load(std::memory_order_acquire) && g_orig_gfx_create_rt != nullptr && ctx->rdx != 0) {
+    // Opt-in while the menu path still crashes: without menu.txt the game runs as before (no menu).
+    static const bool enabled = ::access("/sdcard/Outlast/menu.txt", F_OK) == 0;
+    if (enabled && !g_device_created.load(std::memory_order_acquire) && g_orig_gfx_create_rt != nullptr && ctx->rdx != 0) {
         std::memcpy(g_pending_hal_params, mem_translate(ctx->rdx), sizeof(g_pending_hal_params));
         g_pending_hal = ctx->rcx;
         ctx->rax = 1;
