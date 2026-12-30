@@ -184,3 +184,9 @@ is remapped to the last UV channel (stride - size). `uvraw.txt` turns it off.
 2. Black blob on the lit window by the scaffolding (seen 2026-12-29, cause unknown).
 3. Menu / HUD invisible.
 4. Performance: about 10-33 fps seen in screenshots, goal 60.
+
+## Thank you, Gemini
+
+Gemini found the screen tilt that first made the game visible, and ran round after round of
+on-device checks (bias, shader skips, shadows off) that narrowed down the stripe bug. When Ayush
+wanted to drop the project, it told him not to. It hit its quota limit before seeing the fix.
