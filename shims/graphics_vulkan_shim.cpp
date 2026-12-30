@@ -7,8 +7,6 @@
 
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <thread>
 #include <unistd.h>
 #include <cmath>
 #include <cstdint>
@@ -1045,29 +1043,44 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
 }
 
 // Scaleform's D3D9 renderer (HAL::InitHAL, OLGame.exe 0x140b6afc0) creates its vertex buffers
-// through the engine. On Android it can run before the D3D9 device exists; it then fails once
-// and the menu and HUD are never drawn. Hold it until the device is there.
+// through the engine. On Android it runs before the D3D9 device exists, fails once, and the
+// menu and HUD are never drawn. The game thread that creates the device waits for this call, so
+// it cannot be held: skip it, and run it from the next CreateRenderTarget (0x140b2ae30), which
+// the render thread calls on the same object once the device is there.
 constexpr uint64_t kGfxInitHalVa = 0x140b6afc0ULL;
+constexpr uint64_t kGfxCreateRtVa = 0x140b2ae30ULL;
 LiftedFunc g_orig_gfx_init_hal = nullptr;
+LiftedFunc g_orig_gfx_create_rt = nullptr;
+uint64_t g_pending_hal = 0;                    // HAL object whose InitHAL was skipped
+alignas(16) uint8_t g_pending_hal_params[0x80];  // copy of its parameter block (was on the stack)
 
 void gfx_init_hal_hook(CPUContext* ctx) {
-    const bool early = !g_device_created.load(std::memory_order_acquire);
-    int waited_ms = 0;
-    // Bounded: if this is the thread that creates the device, waiting cannot help.
-    while (!g_device_created.load(std::memory_order_acquire) && waited_ms < 8000) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        waited_ms += 10;
+    if (!g_device_created.load(std::memory_order_acquire) && g_orig_gfx_create_rt != nullptr && ctx->rdx != 0) {
+        std::memcpy(g_pending_hal_params, mem_translate(ctx->rdx), sizeof(g_pending_hal_params));
+        g_pending_hal = ctx->rcx;
+        ctx->rax = 1;
+        trace_shim_msg("GFX.InitHAL", "no device yet: deferred");
+        return;
     }
-    if (early && g_device_created.load(std::memory_order_acquire)) {
-        // The engine stores the device pointer after CreateDevice returns.
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    }
-    const bool have_device = g_device_created.load(std::memory_order_acquire);
     g_orig_gfx_init_hal(ctx);
-    char line[160];
-    std::snprintf(line, sizeof(line), "tid=%d early=%d waited=%dms device=%d result=%u", static_cast<int>(::gettid()),
-                  early ? 1 : 0, waited_ms, have_device ? 1 : 0, static_cast<unsigned>(ctx->rax & 0xffu));
-    trace_shim_msg("GFX.InitHAL", line);
+    trace_shim_msg("GFX.InitHAL", (ctx->rax & 0xffu) != 0 ? "ran directly: ok" : "ran directly: failed");
+}
+
+void gfx_create_rt_hook(CPUContext* ctx) {
+    if (g_pending_hal != 0 && ctx->rcx == g_pending_hal && g_device_created.load(std::memory_order_acquire)) {
+        g_pending_hal = 0;
+        const CPUContext saved = *ctx;
+        // A fresh frame below the caller's stack, with a return slot for the callee to pop.
+        ctx->rsp = ((ctx->rsp - 0x400) & ~0xfULL) - 8;
+        mem_write<uint64_t>(ctx->rsp, 0);
+        ctx->rcx = saved.rcx;
+        ctx->rdx = reinterpret_cast<uint64_t>(g_pending_hal_params);
+        g_orig_gfx_init_hal(ctx);
+        const bool ok = (ctx->rax & 0xffu) != 0;
+        *ctx = saved;
+        trace_shim_msg("GFX.InitHAL", ok ? "deferred init: ok" : "deferred init: failed");
+    }
+    g_orig_gfx_create_rt(ctx);
 }
 
 void d3d9_Direct3DCreate9(CPUContext* ctx) noexcept {
@@ -1317,7 +1330,10 @@ void d3d_compile_stub(CPUContext* ctx) noexcept {
 // Call after the lifted functions are registered: replaces entries in their dispatch table.
 void install_gfx_hooks() {
     g_orig_gfx_init_hal = g_func_table.lookup(kGfxInitHalVa);
-    if (g_orig_gfx_init_hal != nullptr) register_lifted_func(kGfxInitHalVa, &gfx_init_hal_hook);
+    g_orig_gfx_create_rt = g_func_table.lookup(kGfxCreateRtVa);
+    if (g_orig_gfx_init_hal == nullptr || g_orig_gfx_create_rt == nullptr) return;
+    register_lifted_func(kGfxInitHalVa, &gfx_init_hal_hook);
+    register_lifted_func(kGfxCreateRtVa, &gfx_create_rt_hook);
 }
 
 void register_graphics_vulkan_shims() {
