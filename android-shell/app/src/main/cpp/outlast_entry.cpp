@@ -42,6 +42,7 @@
 
 namespace outlast {
 void register_all_lifted_functions() __attribute__((weak));
+namespace shims::graphics { void install_gfx_hooks(); }
 }  // namespace outlast
 
 namespace outlast::shims {
@@ -1238,6 +1239,7 @@ extern "C" int32_t Game_Init(ANativeWindow* window,
     outlast::shims::xinput::register_xinput_shims();
     if (outlast::register_all_lifted_functions != nullptr) {
         outlast::register_all_lifted_functions();
+        outlast::shims::graphics::install_gfx_hooks();
         LOGI("Registered lifted OLGame function table");
     }
 

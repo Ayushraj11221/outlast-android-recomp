@@ -7,6 +7,9 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <thread>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -79,6 +82,7 @@ struct D3D11ContextObject {
 // Device and IDirect3D9 objects: the guest holds these pointers for the whole run.
 // g_d3d9_device is declared here so every vtable method can hand it back (GetDevice).
 D3D9DeviceObject g_d3d9_device{};
+std::atomic<bool> g_device_created{false};  // set once CreateDevice has succeeded
 D3D9Object g_d3d9{};
 
 // Lifted code reaches vtable methods through the dispatch table, so each method
@@ -1031,12 +1035,39 @@ void d3d9_create_device(CPUContext* ctx) noexcept {
     }
     {
         char line[128];
-        std::snprintf(line, sizeof(line), "ppDevice=0x%llx dev=0x%llx",
+        std::snprintf(line, sizeof(line), "ppDevice=0x%llx dev=0x%llx tid=%d",
                       static_cast<unsigned long long>(out_ptr_va),
-                      static_cast<unsigned long long>(dev_va));
+                      static_cast<unsigned long long>(dev_va), static_cast<int>(::gettid()));
         trace_shim_msg("D3D9.CreateDevice", line);
     }
+    g_device_created.store(true, std::memory_order_release);
     ctx->rax = kS_OK;
+}
+
+// Scaleform's D3D9 renderer (HAL::InitHAL, OLGame.exe 0x140b6afc0) creates its vertex buffers
+// through the engine. On Android it can run before the D3D9 device exists; it then fails once
+// and the menu and HUD are never drawn. Hold it until the device is there.
+constexpr uint64_t kGfxInitHalVa = 0x140b6afc0ULL;
+LiftedFunc g_orig_gfx_init_hal = nullptr;
+
+void gfx_init_hal_hook(CPUContext* ctx) {
+    const bool early = !g_device_created.load(std::memory_order_acquire);
+    int waited_ms = 0;
+    // Bounded: if this is the thread that creates the device, waiting cannot help.
+    while (!g_device_created.load(std::memory_order_acquire) && waited_ms < 8000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        waited_ms += 10;
+    }
+    if (early && g_device_created.load(std::memory_order_acquire)) {
+        // The engine stores the device pointer after CreateDevice returns.
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+    const bool have_device = g_device_created.load(std::memory_order_acquire);
+    g_orig_gfx_init_hal(ctx);
+    char line[160];
+    std::snprintf(line, sizeof(line), "tid=%d early=%d waited=%dms device=%d result=%u", static_cast<int>(::gettid()),
+                  early ? 1 : 0, waited_ms, have_device ? 1 : 0, static_cast<unsigned>(ctx->rax & 0xffu));
+    trace_shim_msg("GFX.InitHAL", line);
 }
 
 void d3d9_Direct3DCreate9(CPUContext* ctx) noexcept {
@@ -1282,6 +1313,12 @@ void d3d_compile_stub(CPUContext* ctx) noexcept {
 }
 
 }  // namespace
+
+// Call after the lifted functions are registered: replaces entries in their dispatch table.
+void install_gfx_hooks() {
+    g_orig_gfx_init_hal = g_func_table.lookup(kGfxInitHalVa);
+    if (g_orig_gfx_init_hal != nullptr) register_lifted_func(kGfxInitHalVa, &gfx_init_hal_hook);
+}
 
 void register_graphics_vulkan_shims() {
     // D3D9.DLL (4)
